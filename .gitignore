@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.DS_Store
+.env
+.env.local
+apps/macos/.build
+apps/macos/.swiftpm
+apps/macos/Engram.app
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.engram-dev-data/

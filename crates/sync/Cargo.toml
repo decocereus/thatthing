@@ -1,0 +1,26 @@
+[package]
+name = "engram-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engram-protocol.workspace = true
+engram-crypto.workspace = true
+engram-core.workspace = true
+engram-index.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+notify.workspace = true
+notify-debouncer-mini.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+engram-server = { path = "../server" }
+tempfile.workspace = true

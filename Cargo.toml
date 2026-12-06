@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/crypto",
+    "crates/core",
+    "crates/index",
+    "crates/sync",
+    "crates/mcp",
+    "crates/server",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/engram-ai/engram"
+
+[workspace.dependencies]
+engram-protocol = { path = "crates/protocol" }
+engram-crypto = { path = "crates/crypto" }
+engram-core = { path = "crates/core" }
+engram-index = { path = "crates/index" }
+engram-sync = { path = "crates/sync" }
+engram-mcp = { path = "crates/mcp" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+toml_edit = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+ulid = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+blake3 = "1"
+base64 = "0.22"
+hex = "0.4"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+dirs = "6"
+walkdir = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+axum = { version = "0.8", features = ["macros"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+clap = { version = "4", features = ["derive", "env"] }
+notify = "7"
+notify-debouncer-mini = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+url = "2"
+hmac = "0.12"
+sha2 = "0.10"
+async-trait = "0.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono"] }

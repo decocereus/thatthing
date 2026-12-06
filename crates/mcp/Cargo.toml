@@ -1,0 +1,18 @@
+[package]
+name = "engram-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engram-protocol.workspace = true
+engram-core.workspace = true
+engram-index.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

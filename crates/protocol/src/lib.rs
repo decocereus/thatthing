@@ -1,0 +1,512 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Built-in and custom harness identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessId {
+    ClaudeCode,
+    Codex,
+    OpenCode,
+    Antigravity,
+    Custom(String),
+}
+
+impl HarnessId {
+    pub fn as_str(&self) -> &str {
+        match self {
+            HarnessId::ClaudeCode => "claude-code",
+            HarnessId::Codex => "codex",
+            HarnessId::OpenCode => "opencode",
+            HarnessId::Antigravity => "antigravity",
+            HarnessId::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        match self {
+            HarnessId::ClaudeCode => "Claude Code",
+            HarnessId::Codex => "Codex",
+            HarnessId::OpenCode => "OpenCode",
+            HarnessId::Antigravity => "Antigravity",
+            HarnessId::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" | "claudecode" => HarnessId::ClaudeCode,
+            "codex" => HarnessId::Codex,
+            "opencode" | "open-code" => HarnessId::OpenCode,
+            "antigravity" | "gemini" => HarnessId::Antigravity,
+            other => HarnessId::Custom(other.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for HarnessId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How an entry is linked into a harness directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Symlink { target: String },
+    Directory,
+    File,
+    BrokenSymlink { target: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredSkill {
+    pub name: String,
+    pub path: String,
+    pub kind: LinkKind,
+    /// Canonical parent source root if symlinked to an external repo (e.g. agent-toolkit).
+    pub source_root: Option<String>,
+    pub has_skill_md: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredRules {
+    pub path: String,
+    pub exists: bool,
+    pub kind: Option<LinkKind>,
+    pub content_hash: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum McpTransport {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        /// Environment variables with sensitive values scrubbed to `${SECRET:...}` placeholders.
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerDef {
+    pub name: String,
+    pub transport: McpTransport,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_file: Option<String>,
+    /// Names of fields that looked like secrets and were scrubbed.
+    #[serde(default)]
+    pub scrubbed_secrets: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessReport {
+    pub id: HarnessId,
+    pub display_name: String,
+    pub detected: bool,
+    pub root_dir: String,
+    pub rules: Option<DiscoveredRules>,
+    pub skills: Vec<DiscoveredSkill>,
+    pub mcps: Vec<McpServerDef>,
+    pub plugins: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedSourceMount {
+    pub path: String,
+    pub kind: String,
+    pub skill_count: usize,
+    pub referenced_by: Vec<HarnessId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriftItem {
+    pub category: String, // "rules" | "skill" | "mcp"
+    pub name: String,
+    pub present_in: Vec<HarnessId>,
+    pub missing_in: Vec<HarnessId>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub scanned_at: DateTime<Utc>,
+    pub harnesses: Vec<HarnessReport>,
+    pub detected_sources: Vec<DetectedSourceMount>,
+    pub shared_agents_skills_count: usize,
+    pub drift: Vec<DriftItem>,
+}
+
+/// Top-level Engram vault configuration (`engram.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngramConfig {
+    pub version: u32,
+    pub vault_dir: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub spaces: Vec<SpaceDef>,
+    #[serde(default)]
+    pub sources: Vec<SourceMountConfig>,
+    #[serde(default)]
+    pub harnesses: BTreeMap<String, HarnessConfig>,
+    #[serde(default)]
+    pub classifier: ClassifierConfig,
+    #[serde(default)]
+    pub sync: SyncConfig,
+    /// Optional bearer token required by the daemon's Streamable HTTP `/mcp` endpoint (for remote/tunneled MCP clients like Grok Bot).
+    #[serde(default)]
+    pub mcp_http_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceDef {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceMountConfig {
+    pub name: String,
+    pub path: String,
+    #[serde(default = "default_mount_kind")]
+    pub kind: String, // "skills_repo" | "obsidian_vault" | "folder"
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_mount_kind() -> String {
+    "skills_repo".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sync_rules: bool,
+    #[serde(default)]
+    pub sync_skills: bool,
+    #[serde(default)]
+    pub sync_mcps: bool,
+    /// Optional explicit allowlist of skills for this harness; empty means all managed skills.
+    #[serde(default)]
+    pub enabled_skills: Vec<String>,
+    /// Optional explicit denylist of skills for this harness.
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
+    /// Optional custom root override.
+    #[serde(default)]
+    pub root_override: Option<String>,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sync_rules: true,
+            sync_skills: true,
+            sync_mcps: true,
+            enabled_skills: Vec::new(),
+            disabled_skills: Vec::new(),
+            root_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassifierConfig {
+    /// "local" | "jev"
+    #[serde(default = "default_classifier_provider")]
+    pub provider: String,
+    /// API base URL (e.g. https://api.typesafe.ai/v1/systemone or https://openrouter.ai/api/v1)
+    #[serde(default = "default_jev_endpoint")]
+    pub endpoint: String,
+    /// Model slug (e.g. typesafe/jev-router)
+    #[serde(default = "default_jev_model")]
+    pub model: String,
+    /// Environment variable name holding the API key (never store raw keys in config).
+    #[serde(default = "default_jev_key_env")]
+    pub api_key_env: String,
+    /// Confidence threshold for auto-filing out of inbox.
+    #[serde(default = "default_confidence_threshold")]
+    pub confidence_threshold: f32,
+}
+
+fn default_classifier_provider() -> String {
+    "local".to_string()
+}
+fn default_jev_endpoint() -> String {
+    "https://api.typesafe.ai/v1/systemone".to_string()
+}
+fn default_jev_model() -> String {
+    "typesafe/jev-router".to_string()
+}
+fn default_jev_key_env() -> String {
+    "TYPESAFE_API_KEY".to_string()
+}
+fn default_confidence_threshold() -> f32 {
+    0.75
+}
+
+impl Default for ClassifierConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_classifier_provider(),
+            endpoint: default_jev_endpoint(),
+            model: default_jev_model(),
+            api_key_env: default_jev_key_env(),
+            confidence_threshold: default_confidence_threshold(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncConfig {
+    pub enabled: bool,
+    pub server_url: Option<String>,
+    pub vault_id: Option<String>,
+    pub auth_token: Option<String>,
+    /// Base64 salt used with user passphrase to derive E2EE vault key.
+    pub key_salt_b64: Option<String>,
+    #[serde(default = "default_poll_secs")]
+    pub poll_interval_secs: u64,
+}
+
+fn default_poll_secs() -> u64 {
+    15
+}
+
+/// Capture type auto-detected from URL/content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureType {
+    Video,
+    Tweet,
+    Article,
+    Link,
+    Note,
+    Screenshot,
+}
+
+impl CaptureType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CaptureType::Video => "video",
+            CaptureType::Tweet => "tweet",
+            CaptureType::Article => "article",
+            CaptureType::Link => "link",
+            CaptureType::Note => "note",
+            CaptureType::Screenshot => "screenshot",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "video" => CaptureType::Video,
+            "tweet" | "post" | "x" => CaptureType::Tweet,
+            "article" | "essay" | "longform" => CaptureType::Article,
+            "link" | "url" => CaptureType::Link,
+            "screenshot" | "image" => CaptureType::Screenshot,
+            _ => CaptureType::Note,
+        }
+    }
+}
+
+/// YAML frontmatter stored at top of every capture markdown file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureFrontmatter {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub capture_type: CaptureType,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_path: Option<String>,
+    pub captured_at: DateTime<Utc>,
+    pub space: String,
+    pub intent: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default = "default_status_active")]
+    pub status: String,
+}
+
+fn default_status_active() -> String {
+    "active".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureItem {
+    pub frontmatter: CaptureFrontmatter,
+    pub body: String,
+    pub rel_path: String,
+}
+
+/// Compact search hit returned to CLI, Mac app, and MCP `brain_search` (~35 tokens/item).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub capture_type: CaptureType,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub space: String,
+    pub intent: String,
+    pub tags: Vec<String>,
+    pub source_url: Option<String>,
+    pub captured_at: DateTime<Utc>,
+    pub confidence: f32,
+    pub status: String,
+    pub score: f64,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceCount {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureRequest {
+    pub content: String,
+    pub intent: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub space: Option<String>,
+    #[serde(default)]
+    pub capture_type: Option<CaptureType>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub attachment_path: Option<String>,
+}
+
+// ============================================================================
+// Sync API Protocol (shared between `engram-sync` client and `engram-server`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub device_id: String,
+    pub device_name: String,
+    pub vault_id: String,
+    pub key_salt_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceResponse {
+    pub auth_token: String,
+    pub vault_id: String,
+    pub key_salt_b64: String,
+    pub latest_rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncEntryMeta {
+    pub rel_path: String,
+    pub rev: i64,
+    pub blob_key: String,
+    pub ciphertext_hash: String,
+    pub plaintext_hash: String,
+    pub size_bytes: u64,
+    pub deleted: bool,
+    pub device_id: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullChangesResponse {
+    pub latest_rev: i64,
+    pub entries: Vec<SyncEntryMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushCommitRequest {
+    pub rel_path: String,
+    pub base_rev: i64,
+    pub blob_key: String,
+    pub ciphertext_hash: String,
+    pub plaintext_hash: String,
+    pub size_bytes: u64,
+    pub deleted: bool,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PushCommitResponse {
+    Committed { entry: SyncEntryMeta },
+    Conflict { server_entry: SyncEntryMeta },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadUrlRequest {
+    pub blob_key: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobUrlResponse {
+    pub url: String,
+    pub method: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncStatusSummary {
+    pub enabled: bool,
+    pub server_url: Option<String>,
+    pub vault_id: Option<String>,
+    pub last_synced_rev: i64,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub pending_changes: usize,
+    pub conflicts: Vec<String>,
+}
+
+/// Daemon status payload exposed to the SwiftUI Mac app & CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub version: String,
+    pub vault_dir: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub capture_count: usize,
+    pub space_counts: Vec<SpaceCount>,
+    pub sync: SyncStatusSummary,
+}
