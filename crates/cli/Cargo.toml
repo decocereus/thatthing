@@ -31,6 +31,7 @@ futures-util.workspace = true
 notify-debouncer-mini.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

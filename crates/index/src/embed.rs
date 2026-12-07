@@ -108,23 +108,33 @@ pub fn l2_normalize(v: &mut [f32]) -> bool {
     true
 }
 
-/// Canonical text embedded for a capture: title, intent, tags, space, summary and the start of
-/// the body. Built from the same fields the SQLite index stores, so the index can rebuild it.
-pub fn embedding_text(
-    title: &str,
-    intent: &str,
-    tags: &[String],
-    space: &str,
-    summary: Option<&str>,
-    body: &str,
-) -> String {
-    let body = collapse_ws(body);
+/// Fields of a capture that go into its embedding. Links, pins and activity are left out on
+/// purpose: changing them must not re-embed the capture (auto-linking runs after embedding).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmbeddingFields<'a> {
+    pub title: &'a str,
+    pub intent: &'a str,
+    pub tags: &'a [String],
+    pub space: &'a str,
+    pub group: Option<&'a str>,
+    pub media_category: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub body: &'a str,
+}
+
+/// Canonical text embedded for a capture: title, intent, tags, space, group, media category,
+/// summary and the start of the body. Built from the same fields the SQLite index stores, so the
+/// index can rebuild it. A capture without a group or media category embeds exactly as before.
+pub fn embedding_text(f: EmbeddingFields<'_>) -> String {
+    let body = collapse_ws(f.body);
     [
-        collapse_ws(title),
-        collapse_ws(intent),
-        tags.join(", "),
-        space.replace('-', " "),
-        summary.map(collapse_ws).unwrap_or_default(),
+        collapse_ws(f.title),
+        collapse_ws(f.intent),
+        f.tags.join(", "),
+        f.space.replace('-', " "),
+        f.group.map(|g| g.replace(['/', '-'], " ")).unwrap_or_default(),
+        f.media_category.map(|m| m.replace('-', " ")).unwrap_or_default(),
+        f.summary.map(collapse_ws).unwrap_or_default(),
         truncate_chars(&body, BODY_PREFIX_CHARS).to_string(),
     ]
     .into_iter()
@@ -141,14 +151,16 @@ pub fn embedding_hash(text: &str) -> String {
 /// Canonical embedding text and its hash; an unchanged hash means the stored vector is current.
 pub fn embedding_text_and_hash(item: &CaptureItem) -> (String, String) {
     let fm = &item.frontmatter;
-    let text = embedding_text(
-        &fm.title,
-        &fm.intent,
-        &fm.tags,
-        &fm.space,
-        fm.summary.as_deref(),
-        &item.body,
-    );
+    let text = embedding_text(EmbeddingFields {
+        title: &fm.title,
+        intent: &fm.intent,
+        tags: &fm.tags,
+        space: &fm.space,
+        group: fm.group.as_deref(),
+        media_category: fm.media_category.as_deref(),
+        summary: fm.summary.as_deref(),
+        body: &item.body,
+    });
     let hash = embedding_hash(&text);
     (text, hash)
 }
@@ -461,6 +473,13 @@ impl SemanticEngine {
         }
     }
 
+    /// Minimum cosine similarity for an automatic link: a quarter of the way from the search
+    /// floor to 1, so auto-links are stricter than search admission.
+    pub fn auto_link_floor(&self) -> f32 {
+        let floor = self.embedder.semantic_floor();
+        floor + (1.0 - floor) * 0.25
+    }
+
     /// Embedding of a search query, served from the cache when the same query ran recently.
     pub async fn query_vector(&self, query: &str) -> Result<Arc<[f32]>> {
         let collapsed = collapse_ws(query);
@@ -623,8 +642,17 @@ pub(crate) mod tests {
     fn canonical_text_is_stable_and_capped() {
         let tags = vec!["hooks".to_string(), "pacing".to_string()];
         let body = "é".repeat(5_000);
-        let a = embedding_text("Title", "why  it\nmatters", &tags, "video-editing", Some("sum"), &body);
-        let b = embedding_text("Title", "why it matters", &tags, "video-editing", Some("sum"), &body);
+        let fields = |intent| EmbeddingFields {
+            title: "Title",
+            intent,
+            tags: &tags,
+            space: "video-editing",
+            summary: Some("sum"),
+            body: &body,
+            ..Default::default()
+        };
+        let a = embedding_text(fields("why  it\nmatters"));
+        let b = embedding_text(fields("why it matters"));
         assert_eq!(a, b);
         assert!(a.starts_with("Title\nwhy it matters\nhooks, pacing\nvideo editing\nsum\n"));
         assert_eq!(a.lines().last().unwrap().chars().count(), BODY_PREFIX_CHARS);
@@ -632,6 +660,14 @@ pub(crate) mod tests {
         assert_ne!(embedding_hash(&a), embedding_hash("Title"));
         assert_eq!(embedding_hash(&a).len(), 64);
         assert_eq!(truncate_chars("héllo", 2), "hé");
+
+        // Group and media category join the text after the space; absent, nothing changes.
+        let grouped = embedding_text(EmbeddingFields {
+            group: Some("storytelling/cold-open"),
+            media_category: Some("ui-design"),
+            ..fields("why it matters")
+        });
+        assert!(grouped.starts_with("Title\nwhy it matters\nhooks, pacing\nvideo editing\nstorytelling cold open\nui design\nsum\n"));
     }
 
     #[test]

@@ -444,10 +444,120 @@ pub struct CaptureFrontmatter {
     /// `None` for captures that never had background enrichment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichment_status: Option<String>,
+    /// Slash-delimited nested group inside `space`, e.g. `storytelling/hooks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// What the saved thing looks like: `ui-design`, `code`, `tweet`, `diagram`, `slide`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_category: Option<String>,
+    /// Outgoing links to other captures or spaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<CaptureLink>,
+    /// Agent threads this capture was handed off to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<CaptureHandoff>,
 }
 
 fn default_status_active() -> String {
     "active".to_string()
+}
+
+/// What a [`CaptureLink`] points at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTargetKind {
+    #[default]
+    Capture,
+    Space,
+}
+
+impl LinkTargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::Space => "space",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "capture" | "item" => Some(Self::Capture),
+            "space" | "area" => Some(Self::Space),
+            _ => None,
+        }
+    }
+}
+
+/// Who made a link. Higher ranks win: `user` > `agent` > `auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkSource {
+    /// Found by Engram (embedding similarity). Never overwrites `agent` or `user` links.
+    Auto,
+    /// Made by an AI agent over MCP. Never overwritten by `auto` links.
+    Agent,
+    /// Made by the user. Only the user can change it.
+    #[default]
+    User,
+}
+
+impl LinkSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Agent => "agent",
+            Self::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "agent" | "mcp" => Some(Self::Agent),
+            "user" | "manual" => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    /// Precedence used when two links to the same target meet.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Agent => 1,
+            Self::User => 2,
+        }
+    }
+}
+
+fn default_link_weight() -> f32 {
+    1.0
+}
+
+/// An edge from one capture to another capture or to a space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureLink {
+    /// Capture ID or space slug.
+    pub target: String,
+    #[serde(default)]
+    pub target_kind: LinkTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub source: LinkSource,
+    /// Strength in `[0, 1]` (cosine similarity for `auto` links).
+    #[serde(default = "default_link_weight")]
+    pub weight: f32,
+}
+
+/// A record that a capture was sent to an agent thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureHandoff {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_url: Option<String>,
+    pub started_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +601,16 @@ pub struct SearchHit {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrichment_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_category: Option<String>,
+    /// Links touching this capture (outgoing + incoming); `None` when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_count: Option<usize>,
+    /// Times this capture was opened (app + agents); `None` when never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,6 +661,117 @@ pub struct CaptureRequest {
     /// under a `## Text in Image` section so search and agents can read it.
     #[serde(default)]
     pub ocr_text: Option<String>,
+    /// Nested group path inside the space (`storytelling/hooks`).
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub media_category: Option<String>,
+    #[serde(default)]
+    pub links: Vec<CaptureLink>,
+}
+
+// ============================================================================
+// Brain graph (`GET /api/brain/graph`): a UI-agnostic 3D layout of spaces, groups and captures
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrainNodeKind {
+    Space,
+    Group,
+    Capture,
+}
+
+/// One node with a deterministic position. Coordinates are in `[-1, 1]`; `x`/`y` form the
+/// zoomed plane and `z` is depth. Space nodes have ids `space:<slug>`, group nodes
+/// `group:<slug>/<path>`, capture nodes the capture id. A space or group id is also the
+/// `root` that zooms into it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrainNode {
+    pub id: String,
+    pub kind: BrainNodeKind,
+    pub label: String,
+    pub space: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_type: Option<CaptureType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_category: Option<String>,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// How established this node is, in `[0, 1]`; grows with reads, agent reads and links.
+    pub maturity: f32,
+    /// Captures this node stands for (1 for a capture).
+    pub item_count: usize,
+    pub access_count: u64,
+    pub agent_reads: u64,
+    pub link_count: usize,
+    /// Zooming in shows more (sub-groups or captures).
+    pub has_children: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+}
+
+/// A link between two nodes of the view. At zoomed levels a `target` of `space:<slug>` that is
+/// not a node resolves to the [`CrossAreaAnchor`] for that space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrainEdge {
+    pub source: String,
+    pub target: String,
+    pub target_kind: LinkTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub link_source: LinkSource,
+    pub weight: f32,
+    /// The two ends live in different spaces.
+    pub cross_area: bool,
+}
+
+/// Where to draw a line toward an area outside the zoomed view (just past the `[-1, 1]` edge,
+/// in the direction that area sits in the whole-brain view).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrossAreaAnchor {
+    pub space: String,
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub edge_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrainBreadcrumb {
+    pub root: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrainGraph {
+    /// `brain`, `space:<slug>` or `group:<slug>/<path>`.
+    pub root: String,
+    pub breadcrumbs: Vec<BrainBreadcrumb>,
+    pub total_captures: usize,
+    pub total_links: usize,
+    /// `seed` (<15 captures), `sprouting` (<100), `forming` (<500) or `dense`.
+    pub growth_stage: String,
+    pub nodes: Vec<BrainNode>,
+    pub edges: Vec<BrainEdge>,
+    #[serde(default)]
+    pub cross_area_anchors: Vec<CrossAreaAnchor>,
+}
+
+/// A capture related to another one, by explicit link and/or embedding similarity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedHit {
+    pub hit: SearchHit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_link: Option<CaptureLink>,
 }
 
 /// Lightweight link preview request used by the capture sheet before saving.

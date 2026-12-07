@@ -23,16 +23,17 @@ use engram_core::{
 use engram_core::adapters::McpRegistration;
 use engram_crypto::VaultKey;
 use engram_index::{
-    apply_enrichment_to_item, build_classifier, capture_with_enrichment,
+    apply_auto_links, apply_enrichment_to_item, build_classifier, capture_with_enrichment,
     capture_without_enrichment, enrich_capture_by_id, enrich_url, enrichment_target,
-    initial_capture_type, preview_url, update_capture, update_loaded_capture, BrainIndex,
-    CaptureFilter, ClassifyInput, LocalClassifier, SemanticEngine, ENRICHMENT_PENDING,
+    initial_capture_type, link_capture, preview_url, resolve_link_target, unlink_capture,
+    update_capture, update_loaded_capture, BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter,
+    ClassifyInput, LocalClassifier, SemanticEngine, ENRICHMENT_PENDING, MAX_BRAIN_POINTS,
 };
 use engram_mcp::{apply_capture_edits, McpServer};
 use engram_protocol::{
-    CaptureItem, CaptureRequest, CaptureType, DaemonEvent, DaemonEventKind, DaemonStatus,
-    HarnessId, PreviewRequest,
-    PreviewResponse, SearchHit, SourceMountConfig, SpaceCount, SpaceDef,
+    BrainGraph, CaptureItem, CaptureLink, CaptureRequest, CaptureType, DaemonEvent, DaemonEventKind,
+    DaemonStatus, HarnessId, LinkSource, LinkTargetKind, PreviewRequest, PreviewResponse, RelatedHit,
+    SearchHit, SourceMountConfig, SpaceCount, SpaceDef,
 };
 use engram_sync::SyncEngine;
 use serde::Deserialize;
@@ -804,17 +805,47 @@ impl DaemonState {
         });
     }
 
-    /// Embed one capture in the background if its vector is missing or stale. Never blocks.
+    /// Embed one capture in the background if its vector is missing or stale, then auto-link it
+    /// to its nearest neighbors. Never blocks.
+    ///
+    /// Auto-linking runs only when a new vector was written. Links are not part of the embedded
+    /// text, so the link write it may cause never queues another embedding.
     fn queue_embedding(&self, id: String) {
         let Some(engine) = self.semantic() else {
             return;
         };
-        let index_db = VaultPaths::from_root(&self.vault_root).index_db;
+        let state = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = engine.embed_capture(&index_db, &id).await {
-                tracing::debug!("could not embed capture {id}: {e:#}");
+            let paths = VaultPaths::from_root(&state.vault_root);
+            match engine.embed_capture(&paths.index_db, &id).await {
+                Ok(true) => state.auto_link(&engine, id).await,
+                Ok(false) => {}
+                Err(e) => tracing::debug!("could not embed capture {id}: {e:#}"),
             }
         });
+    }
+
+    /// Tier 1 offline auto-linking for a freshly embedded capture. Emits `capture_updated` only
+    /// when its links changed.
+    async fn auto_link(&self, engine: &SemanticEngine, id: String) {
+        let paths = VaultPaths::from_root(&self.vault_root);
+        let model = engine.model_id().to_string();
+        let floor = engine.auto_link_floor();
+        let target = id.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Option<CaptureItem>> {
+            let idx = BrainIndex::open(&paths.index_db)?;
+            apply_auto_links(&paths, &idx, &target, &model, floor)
+        })
+        .await;
+        match result {
+            Ok(Ok(Some(item))) => {
+                tracing::debug!("auto-linked {id} ({} link(s))", item.frontmatter.links.len());
+                self.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id));
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::debug!("auto-linking {id} failed: {e:#}"),
+            Err(e) => tracing::debug!("auto-linking {id} panicked: {e}"),
+        }
     }
 
     fn emit(&self, kind: DaemonEventKind, id: Option<String>) {
@@ -951,6 +982,11 @@ fn local_api_router() -> Router<DaemonState> {
             get(api_get_capture).patch(api_patch_capture).delete(api_delete_capture),
         )
         .route("/api/captures/{id}/enrich", post(api_enrich_capture))
+        .route("/api/captures/{id}/related", get(api_related))
+        .route("/api/captures/{id}/links", post(api_add_link))
+        .route("/api/captures/{id}/links/{target}", axum::routing::delete(api_remove_link))
+        .route("/api/captures/{id}/access", post(api_record_access))
+        .route("/api/brain/graph", get(api_brain_graph))
         .route("/api/search", get(api_search))
         .route("/api/capture", post(api_capture))
         .route("/api/preview", post(api_preview))
@@ -1228,6 +1264,9 @@ struct SearchParams {
     sort: Option<String>,
     #[serde(default = "default_limit")]
     limit: usize,
+    /// Group path; also matches every group nested under it.
+    group: Option<String>,
+    media_category: Option<String>,
 }
 fn default_limit() -> usize {
     50
@@ -1242,6 +1281,8 @@ impl SearchParams {
             include_archived: self.include_archived,
             limit: self.limit,
             pinned_first: self.sort.as_deref() == Some("pinned"),
+            group_prefix: self.group.clone().filter(|s| !s.is_empty()),
+            media_category: self.media_category.clone().filter(|s| !s.is_empty() && s != "all"),
         }
     }
 }
@@ -1286,10 +1327,20 @@ async fn api_patch_capture(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "expected a JSON object"));
     }
     let (paths, _cfg, idx) = open_vault(&st)?;
+    let resolved_id = idx
+        .resolve_id(&id)?
+        .ok_or_else(|| ApiError::not_found("capture"))?;
+    let validated = engram_mcp::validate_and_resolve_edit_args(
+        &idx,
+        &resolved_id,
+        &patch,
+        engram_protocol::LinkSource::User,
+    )
+    .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
     let mut changed = false;
     let mut empty_title = false;
-    let item = update_capture(&paths, &idx, &id, |item| {
-        changed = apply_capture_edits(item, &patch);
+    let item = update_capture(&paths, &idx, &resolved_id, |item| {
+        changed = apply_capture_edits(item, &validated);
         empty_title = item.frontmatter.title.trim().is_empty();
         Ok(changed && !empty_title)
     })?
@@ -1330,6 +1381,142 @@ async fn api_enrich_capture(
     st.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id.clone()));
     st.queue_embedding(item.frontmatter.id.clone());
     Ok(Json(item))
+}
+
+#[derive(Deserialize)]
+struct GraphParams {
+    #[serde(default)]
+    root: String,
+    #[serde(default = "default_true")]
+    include_captures: bool,
+    #[serde(default = "default_max_points")]
+    max_points: usize,
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_points() -> usize {
+    500
+}
+
+/// `GET /api/brain/graph?root=brain|space:<slug>|group:<slug>/<path>&include_captures=&max_points=`
+async fn api_brain_graph(
+    State(st): State<DaemonState>,
+    Query(p): Query<GraphParams>,
+) -> ApiResult<BrainGraph> {
+    let root = BrainRoot::parse(&p.root).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let (_paths, cfg, idx) = open_vault(&st)?;
+    let opts = BrainGraphOptions {
+        include_captures: p.include_captures,
+        max_points: p.max_points.min(MAX_BRAIN_POINTS),
+    };
+    let graph = idx.brain_graph(&cfg.spaces, &root, &opts)?.ok_or_else(|| ApiError::not_found(&root.key()))?;
+    Ok(Json(graph))
+}
+
+/// The full id of an indexed capture (exact id or unique prefix), else 404.
+fn resolve_capture(idx: &BrainIndex, id: &str) -> Result<String, ApiError> {
+    idx.resolve_id(id)?.ok_or_else(|| ApiError::not_found("capture"))
+}
+
+#[derive(Deserialize)]
+struct RelatedParams {
+    #[serde(default = "default_related_limit")]
+    limit: usize,
+}
+fn default_related_limit() -> usize {
+    8
+}
+
+/// `GET /api/captures/{id}/related`: explicit links plus nearest neighbors under the active
+/// embedder (explicit links only when no embedder is loaded).
+async fn api_related(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+    Query(p): Query<RelatedParams>,
+) -> ApiResult<Vec<RelatedHit>> {
+    let (_paths, _cfg, idx) = open_vault(&st)?;
+    let id = resolve_capture(&idx, &id)?;
+    let engine = st.semantic();
+    let related = idx.related_captures(
+        &id,
+        engine.as_ref().map(|e| e.model_id()),
+        engine.as_ref().map(|e| e.embedder().semantic_floor()).unwrap_or(1.0),
+        p.limit.clamp(1, 50),
+    )?;
+    Ok(Json(related))
+}
+
+#[derive(Deserialize)]
+struct AddLinkReq {
+    target: String,
+    target_kind: Option<LinkTargetKind>,
+    reason: Option<String>,
+    source: Option<LinkSource>,
+    weight: Option<f32>,
+}
+
+/// `POST /api/captures/{id}/links`: add or update one link (as the user unless `source` says
+/// otherwise) and return the capture.
+async fn api_add_link(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+    Json(req): Json<AddLinkReq>,
+) -> ApiResult<CaptureItem> {
+    let (paths, _cfg, idx) = open_vault(&st)?;
+    let id = resolve_capture(&idx, &id)?;
+    let link = CaptureLink {
+        target: req.target,
+        target_kind: req.target_kind.unwrap_or_default(),
+        reason: req.reason,
+        source: req.source.unwrap_or(LinkSource::User),
+        weight: req.weight.unwrap_or(1.0),
+    };
+    let link = resolve_link_target(&idx, &id, link).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let (item, changed) = link_capture(&paths, &idx, &id, link)?.ok_or_else(|| ApiError::not_found("capture"))?;
+    if changed {
+        st.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+    }
+    Ok(Json(item))
+}
+
+#[derive(Deserialize)]
+struct RemoveLinkParams {
+    target_kind: Option<LinkTargetKind>,
+}
+
+/// `DELETE /api/captures/{id}/links/{target}?target_kind=capture|space`: remove a link shown on
+/// this capture, whichever end stores it. 404 when there is no such link.
+async fn api_remove_link(
+    State(st): State<DaemonState>,
+    AxPath((id, target)): AxPath<(String, String)>,
+    Query(p): Query<RemoveLinkParams>,
+) -> ApiResult<CaptureItem> {
+    let (paths, _cfg, idx) = open_vault(&st)?;
+    let id = resolve_capture(&idx, &id)?;
+    let (item, changed) = unlink_capture(&paths, &idx, &id, &target, p.target_kind)?
+        .ok_or_else(|| ApiError::not_found("capture"))?;
+    if changed.is_empty() {
+        return Err(ApiError::not_found("link"));
+    }
+    for changed_id in changed {
+        st.emit(DaemonEventKind::CaptureUpdated, Some(changed_id));
+    }
+    Ok(Json(item))
+}
+
+/// `POST /api/captures/{id}/access`: count one open from the app. SQLite only, no file write.
+async fn api_record_access(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let (_paths, _cfg, idx) = open_vault(&st)?;
+    let id = resolve_capture(&idx, &id)?;
+    if !idx.record_access(&id, false, None)? {
+        return Err(ApiError::not_found("capture"));
+    }
+    let (access_count, agent_reads) = idx.activity(&id)?;
+    Ok(Json(serde_json::json!({ "id": id, "access_count": access_count, "agent_reads": agent_reads })))
 }
 
 async fn api_capture(
@@ -2116,6 +2303,287 @@ mod tests {
         assert!(tail.unwrap().is_none(), "expected EOF after EventBus drop");
     }
 
+
+    #[tokio::test]
+    async fn graph_links_access_and_group_filters_over_http() {
+        let (_tmp, app, _paths) = test_app();
+        let save = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let (st, item) = send_json(&app, "POST", "/api/capture", Some(body)).await;
+                assert_eq!(st, StatusCode::OK, "{item}");
+                item["frontmatter"]["id"].as_str().unwrap().to_string()
+            }
+        };
+        let hook = save(serde_json::json!({
+            "content": "Cold open hook", "intent": "hooks", "space": "video-editing",
+            "group": "Storytelling/Hooks", "media_category": "Tweet", "skip_enrich": true
+        }))
+        .await;
+        let pricing = save(serde_json::json!({
+            "content": "Pricing grid", "intent": "pricing", "space": "building", "skip_enrich": true,
+            "links": [{"target": hook, "reason": "same pattern"}]
+        }))
+        .await;
+
+        // Group and media category filters on list and search.
+        let (_, listed) = send_json(&app, "GET", "/api/captures?group=storytelling", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["group"], "storytelling/hooks");
+        assert_eq!(listed[0]["link_count"], 1);
+        let (_, listed) = send_json(&app, "GET", "/api/captures?media_category=tweet", None).await;
+        assert_eq!(listed[0]["id"], hook.as_str());
+        let (_, hits) = send_json(&app, "GET", "/api/search?q=cold&group=storytelling/hooks", None).await;
+        assert_eq!(hits[0]["id"], hook.as_str());
+        let (_, hits) = send_json(&app, "GET", "/api/search?q=cold&group=color", None).await;
+        assert!(hits.as_array().unwrap().is_empty());
+
+        // Access telemetry is SQLite-only.
+        let (st, acc) = send_json(&app, "POST", &format!("/api/captures/{hook}/access"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!((acc["access_count"].as_u64(), acc["agent_reads"].as_u64()), (Some(1), Some(0)));
+        let (st, _) = send_json(&app, "POST", "/api/captures/NOPE/access", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Graph at all three zoom levels; bad roots are 400, empty ones 404.
+        let (st, g) = send_json(&app, "GET", "/api/brain/graph", None).await;
+        assert_eq!(st, StatusCode::OK, "{g}");
+        assert_eq!((g["root"].as_str(), g["total_links"].as_u64()), (Some("brain"), Some(1)));
+        let node = |g: &serde_json::Value, id: &str| g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).cloned().unwrap();
+        assert_eq!(node(&g, &hook)["access_count"], 1);
+        let (_, g) = send_json(&app, "GET", "/api/brain/graph?root=space:video-editing&include_captures=false", None).await;
+        assert_eq!(g["nodes"][0]["id"], "group:video-editing/storytelling");
+        assert_eq!(g["cross_area_anchors"][0]["space"], "building");
+        let (_, g) = send_json(&app, "GET", "/api/brain/graph?root=group:video-editing/storytelling/hooks", None).await;
+        assert_eq!(g["nodes"][0]["id"], hook.as_str());
+        assert_eq!(g["breadcrumbs"].as_array().unwrap().len(), 4);
+        let (st, _) = send_json(&app, "GET", "/api/brain/graph?root=lobe:x", None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send_json(&app, "GET", "/api/brain/graph?root=space:nope", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Links: add (user by default), refuse self and unknown targets, remove from either end.
+        let (st, item) = send_json(&app, "POST", &format!("/api/captures/{hook}/links"), Some(serde_json::json!({"target": "building", "target_kind": "space"}))).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        assert_eq!(item["frontmatter"]["links"][0]["source"], "user");
+        let (st, _) = send_json(&app, "POST", &format!("/api/captures/{hook}/links"), Some(serde_json::json!({"target": hook}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send_json(&app, "POST", &format!("/api/captures/{hook}/links"), Some(serde_json::json!({"target": "NOPE"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (_, related) = send_json(&app, "GET", &format!("/api/captures/{hook}/related"), None).await;
+        assert_eq!(related[0]["hit"]["id"], pricing.as_str());
+        assert_eq!(related[0]["explicit_link"]["reason"], "same pattern");
+        let (st, item) = send_json(&app, "DELETE", &format!("/api/captures/{hook}/links/{pricing}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        let (_, got) = send_json(&app, "GET", &format!("/api/captures/{pricing}"), None).await;
+        assert!(got["frontmatter"].get("links").is_none(), "{got}");
+        let (st, _) = send_json(&app, "DELETE", &format!("/api/captures/{hook}/links/{pricing}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = send_json(&app, "DELETE", &format!("/api/captures/{hook}/links/building?target_kind=space"), None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // PATCH edits group, media category and links; empty strings clear.
+        let (st, patched) = send_json(&app, "PATCH", &format!("/api/captures/{pricing}"), Some(serde_json::json!({
+            "group": "Plans / Annual", "media_category": "UI Design", "links": [hook]
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["frontmatter"]["group"], "plans/annual");
+        assert_eq!(patched["frontmatter"]["media_category"], "ui-design");
+        assert_eq!(patched["frontmatter"]["links"][0]["target"], hook.as_str());
+        let (_, patched) = send_json(&app, "PATCH", &format!("/api/captures/{pricing}"), Some(serde_json::json!({"group": "", "media_category": ""}))).await;
+        assert!(patched["frontmatter"].get("group").is_none() && patched["frontmatter"].get("media_category").is_none());
+    }
+
+    /// Deterministic concept-axis embedder: each concept lights up one axis.
+    struct AxisEmbedder;
+
+    const AXES: &[&[&str]] = &[&["hook", "retention", "cold open"], &["pricing", "billing"], &["sourdough", "bread"]];
+
+    #[async_trait::async_trait]
+    impl engram_index::Embedder for AxisEmbedder {
+        fn model_id(&self) -> &str {
+            "test-axes"
+        }
+        fn dim(&self) -> usize {
+            AXES.len() + 1
+        }
+        fn semantic_floor(&self) -> f32 {
+            0.35
+        }
+        fn semantic_margin(&self) -> f32 {
+            0.12
+        }
+        async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+            let lower = text.to_lowercase();
+            let mut v: Vec<f32> = AXES
+                .iter()
+                .map(|words| words.iter().filter(|w| lower.contains(*w)).count() as f32)
+                .collect();
+            v.push(0.2);
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            Ok(v.into_iter().map(|x| x / norm).collect())
+        }
+    }
+
+    /// Wait until `check` returns `Some`, polling the live daemon (5s budget).
+    async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(v) = check().await {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn live_daemon_auto_links_and_serves_the_brain_graph() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let state = DaemonState::new(paths.root.clone(), None);
+        assert!(state.semantic.set(Arc::new(SemanticEngine::new(Arc::new(AxisEmbedder)))).is_ok());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = build_app(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let http = reqwest::Client::new();
+        let get = |path: String| {
+            let (http, base) = (http.clone(), base.clone());
+            async move {
+                let resp = http.get(format!("{base}{path}")).send().await.unwrap();
+                (resp.status().as_u16(), resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let post = |path: String, body: serde_json::Value| {
+            let (http, base) = (http.clone(), base.clone());
+            async move {
+                let resp = http.post(format!("{base}{path}")).json(&body).send().await.unwrap();
+                (resp.status().as_u16(), resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let mcp = |id: u64, tool: &'static str, args: serde_json::Value| {
+            async move {
+                let (st, resp) = post(
+                    "/mcp".into(),
+                    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": args}}),
+                )
+                .await;
+                assert_eq!(st, 200);
+                assert!(resp["result"]["isError"].is_null(), "{resp}");
+                serde_json::from_str::<serde_json::Value>(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+            }
+        };
+        let embedded = |n: u64| {
+            async move { (get("/api/status".into()).await.1["embedded_count"].as_u64() == Some(n)).then_some(()) }
+        };
+
+        let (st, a) = post("/api/capture".into(), serde_json::json!({
+            "content": "Cold open hook with a retention spike", "intent": "hook reference",
+            "space": "video-editing", "group": "storytelling/hooks", "media_category": "tweet", "skip_enrich": true
+        })).await;
+        assert_eq!(st, 200, "{a}");
+        let a = a["frontmatter"]["id"].as_str().unwrap().to_string();
+        eventually("first capture embedded", || embedded(1)).await;
+
+        let (mut events, _) = state.events.subscribe_with_revision();
+        let (_, b) = post("/api/capture".into(), serde_json::json!({
+            "content": "Onboarding checklist that opens with a hook for retention", "intent": "activation",
+            "space": "building", "skip_enrich": true
+        })).await;
+        let b = b["frontmatter"]["id"].as_str().unwrap().to_string();
+        let (_, c) = post("/api/capture".into(), serde_json::json!({
+            "content": "Sourdough bread starter schedule", "intent": "weekend", "space": "personal", "skip_enrich": true
+        })).await;
+        let c = c["frontmatter"]["id"].as_str().unwrap().to_string();
+
+        // Tier 1: once B is embedded it gets an auto link to A in another area, on disk too.
+        let links = eventually("auto link on B", || {
+            let b = b.clone();
+            async move {
+                let (_, item) = get(format!("/api/captures/{b}")).await;
+                item["frontmatter"]["links"].as_array().filter(|l| !l.is_empty()).cloned()
+            }
+        })
+        .await;
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0]["target"], a.as_str());
+        assert_eq!(links[0]["source"], "auto");
+        assert_eq!(links[0]["reason"], "similar idea in video-editing");
+        assert!(links[0]["weight"].as_f64().unwrap() > 0.9);
+        let on_disk = engram_core::read_capture_by_id(&paths, &b).unwrap().unwrap();
+        assert_eq!(on_disk.frontmatter.links[0].source, LinkSource::Auto);
+        eventually("capture_updated for the auto link", || {
+            let found = std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| e.kind == DaemonEventKind::CaptureUpdated && e.id.as_deref() == Some(b.as_str()));
+            async move { found.then_some(()) }
+        })
+        .await;
+        eventually("all captures embedded", || embedded(3)).await;
+        // The unrelated capture got no links; the link write did not re-embed B.
+        let (_, item) = get(format!("/api/captures/{c}")).await;
+        assert!(item["frontmatter"].get("links").is_none(), "{item}");
+        assert!(BrainIndex::open(&paths.index_db).unwrap().embedding_job(&b, "test-axes").unwrap().is_none());
+
+        // Brain → area → group.
+        let (st, g) = get("/api/brain/graph?root=brain".into()).await;
+        assert_eq!(st, 200, "{g}");
+        assert_eq!((g["total_captures"].as_u64(), g["total_links"].as_u64()), (Some(3), Some(1)));
+        assert!(g["edges"].as_array().unwrap().iter().any(|e| e["source"] == "space:building" && e["target"] == "space:video-editing" && e["cross_area"] == true));
+        assert!(g["edges"].as_array().unwrap().iter().any(|e| e["source"] == b.as_str() && e["target"] == a.as_str() && e["link_source"] == "auto"));
+        let (_, g) = get("/api/brain/graph?root=space:video-editing".into()).await;
+        assert_eq!(g["nodes"][0]["id"], "group:video-editing/storytelling");
+        assert_eq!(g["nodes"][0]["has_children"], true);
+        assert_eq!(g["cross_area_anchors"][0]["space"], "building");
+        let (_, g) = get("/api/brain/graph?root=group:video-editing/storytelling/hooks".into()).await;
+        assert_eq!(g["nodes"][0]["id"], a.as_str());
+        assert_eq!(g["breadcrumbs"][3]["label"], "Hooks");
+        assert_eq!(g["cross_area_anchors"][0]["edge_count"], 1);
+
+        // Related: the auto link is explicit and semantic; the bread capture is not related.
+        let (_, rel) = get(format!("/api/captures/{a}/related?limit=5")).await;
+        let rel = rel.as_array().unwrap();
+        assert_eq!(rel.len(), 1, "{rel:?}");
+        assert_eq!(rel[0]["hit"]["id"], b.as_str());
+        assert!(rel[0]["similarity"].as_f64().unwrap() > 0.9);
+        assert_eq!(rel[0]["explicit_link"]["source"], "auto");
+
+        // A user link outranks it; deleting it works over HTTP.
+        let (st, item) = post(format!("/api/captures/{a}/links"), serde_json::json!({"target": c, "reason": "weekend hook"})).await;
+        assert_eq!(st, 200, "{item}");
+        let (_, rel) = get(format!("/api/captures/{a}/related")).await;
+        assert_eq!(rel[0]["hit"]["id"], c.as_str());
+        let resp = http.delete(format!("{base}/api/captures/{a}/links/{c}")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let resp = http.delete(format!("{base}/api/captures/{a}/links/{c}")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+
+        // MCP over the daemon's /mcp endpoint.
+        let got = mcp(1, "brain_get", serde_json::json!({"id": a})).await;
+        assert_eq!(got["activity"]["agent_reads"], 1);
+        assert_eq!(got["links"][0]["target"], b.as_str());
+        let linked = mcp(2, "brain_link", serde_json::json!({"source_id": c, "target": "building", "target_kind": "space", "reason": "bread for the team"})).await;
+        assert_eq!(linked["link"]["source"], "agent");
+        let related = mcp(3, "brain_related", serde_json::json!({"id": b})).await;
+        assert_eq!(related["semantic"], true);
+        assert_eq!(related["results"][0]["id"], a.as_str());
+        let graph = mcp(4, "brain_graph", serde_json::json!({"root": "brain"})).await;
+        assert_eq!(graph["total_links"], 2);
+        let (_, acc) = post(format!("/api/captures/{a}/access"), serde_json::json!({})).await;
+        assert_eq!((acc["access_count"].as_u64(), acc["agent_reads"].as_u64()), (Some(2), Some(1)));
+        let (_, g) = get("/api/brain/graph".into()).await;
+        let node_a = g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == a.as_str()).unwrap().clone();
+        let node_c = g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == c.as_str()).unwrap().clone();
+        assert_eq!(node_a["agent_reads"], 1);
+        assert!(node_a["maturity"].as_f64().unwrap() > node_c["maturity"].as_f64().unwrap());
+
+        server.abort();
+    }
 
     #[test]
     fn connect_all_only_touches_installed_apps() {

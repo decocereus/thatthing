@@ -1,7 +1,9 @@
 use crate::config::VaultPaths;
 use anyhow::{Context, Result};
 use chrono::Utc;
-use engram_protocol::{CaptureFrontmatter, CaptureItem, CaptureRequest, CaptureType};
+use engram_protocol::{
+    CaptureFrontmatter, CaptureItem, CaptureLink, CaptureRequest, CaptureType, LinkTargetKind,
+};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -133,6 +135,111 @@ pub fn slugify(s: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+const MAX_GROUP_DEPTH: usize = 6;
+const MAX_GROUP_CHARS: usize = 120;
+const MAX_MEDIA_CATEGORY_CHARS: usize = 32;
+
+/// Clean a nested group path (`" Storytelling//Hooks/ "` → `storytelling/hooks`).
+///
+/// Each segment is slugified (`a-z0-9-`). Duplicate and edge slashes are dropped. `None` for an
+/// empty path, a `..` segment, or a segment with nothing usable in it. Deeper paths keep their
+/// first 6 segments, and segments that would pass 120 characters are dropped.
+pub fn normalize_group_path(raw: &str) -> Option<String> {
+    let mut segments = Vec::new();
+    for segment in raw.split(['/', '\\']).map(str::trim).filter(|s| !s.is_empty()) {
+        if segment == ".." || segment == "." {
+            return None;
+        }
+        let slug = slugify(segment);
+        if slug.is_empty() {
+            return None;
+        }
+        segments.push(slug);
+    }
+    let mut out = String::new();
+    for slug in segments.into_iter().take(MAX_GROUP_DEPTH) {
+        let extra = if out.is_empty() { slug.len() } else { slug.len() + 1 };
+        if out.len() + extra > MAX_GROUP_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&slug);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Clean a media category to a short lowercase slug (`"UI Design"` → `ui-design`).
+pub fn normalize_media_category(raw: &str) -> Option<String> {
+    let slug = slugify(raw);
+    let capped: String = slug.chars().take(MAX_MEDIA_CATEGORY_CHARS).collect();
+    let capped = capped.trim_end_matches('-').to_string();
+    (!capped.is_empty()).then_some(capped)
+}
+
+/// Trim a link's target, normalize a space target to its slug, and clamp its weight to `[0, 1]`.
+/// `None` when there is no target left.
+pub fn sanitize_link(mut link: CaptureLink) -> Option<CaptureLink> {
+    link.target = match link.target_kind {
+        LinkTargetKind::Capture => link.target.trim().to_string(),
+        LinkTargetKind::Space => slugify(link.target.trim()),
+    };
+    if link.target.is_empty() {
+        return None;
+    }
+    link.reason = link
+        .reason
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|r| !r.is_empty())
+        .map(|r| truncate_chars(&r, 200));
+    link.weight = if link.weight.is_finite() { link.weight.clamp(0.0, 1.0) } else { 1.0 };
+    Some(link)
+}
+
+/// Merge `incoming` links into `existing`, one link per `(target, target_kind)`.
+///
+/// A link replaces an existing one to the same target only if its source ranks at least as
+/// high (`user` > `agent` > `auto`): `auto` never touches `agent` or `user` links, `agent`
+/// never touches `user` links, and `user` can update anything. Nothing is ever removed.
+/// Returns whether `existing` changed.
+pub fn merge_links(existing: &mut Vec<CaptureLink>, incoming: Vec<CaptureLink>) -> bool {
+    let mut changed = false;
+    for link in incoming.into_iter().filter_map(sanitize_link) {
+        match existing
+            .iter_mut()
+            .find(|e| e.target == link.target && e.target_kind == link.target_kind)
+        {
+            Some(current) => {
+                if link.source.rank() >= current.source.rank() && *current != link {
+                    *current = link;
+                    changed = true;
+                }
+            }
+            None => {
+                existing.push(link);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Remove links to `target` (of `kind`, or any kind when `None`). Returns whether any was removed.
+pub fn remove_link(existing: &mut Vec<CaptureLink>, target: &str, kind: Option<LinkTargetKind>) -> bool {
+    let target = target.trim();
+    let before = existing.len();
+    existing.retain(|l| {
+        let kind_matches = kind.is_none_or(|k| k == l.target_kind);
+        let target_matches = match l.target_kind {
+            LinkTargetKind::Capture => l.target == target,
+            LinkTargetKind::Space => l.target == target || l.target == slugify(target),
+        };
+        !(kind_matches && target_matches)
+    });
+    existing.len() != before
 }
 
 pub fn render_capture_markdown(frontmatter: &CaptureFrontmatter, body: &str) -> Result<String> {
@@ -594,7 +701,7 @@ pub fn write_capture_with_status(
         .map(|s| first_sentences(&s.split_whitespace().collect::<Vec<_>>().join(" "), 2, 320))
         .or_else(|| derive_summary(&body));
 
-    let frontmatter = CaptureFrontmatter {
+    let mut frontmatter = CaptureFrontmatter {
         id: id.clone(),
         capture_type,
         title: title.clone(),
@@ -614,7 +721,19 @@ pub fn write_capture_with_status(
         summary,
         pinned: false,
         enrichment_status,
+        group: req.group.as_deref().and_then(normalize_group_path),
+        media_category: req.media_category.as_deref().and_then(normalize_media_category),
+        links: Vec::new(),
+        handoffs: Vec::new(),
     };
+    merge_links(
+        &mut frontmatter.links,
+        req.links
+            .iter()
+            .filter(|l| !(l.target_kind == LinkTargetKind::Capture && l.target.trim() == id))
+            .cloned()
+            .collect(),
+    );
 
     let slug = slugify(&title);
     let file_name = if slug.is_empty() {
@@ -1032,5 +1151,137 @@ mod tests {
         let read = read_capture_by_id(&paths, &live.frontmatter.id).unwrap().unwrap();
         assert_eq!(read.rel_path, live.rel_path);
         assert_eq!(read.body, "live body");
+    }
+
+    fn link(target: &str, source: engram_protocol::LinkSource, weight: f32) -> CaptureLink {
+        CaptureLink {
+            target: target.into(),
+            target_kind: LinkTargetKind::Capture,
+            reason: None,
+            source,
+            weight,
+        }
+    }
+
+    #[test]
+    fn group_paths_and_media_categories_normalize() {
+        assert_eq!(normalize_group_path(" Storytelling//Hooks/ ").as_deref(), Some("storytelling/hooks"));
+        assert_eq!(normalize_group_path("/a/b c/D_E/").as_deref(), Some("a/b-c/d-e"));
+        assert_eq!(normalize_group_path("a\\b").as_deref(), Some("a/b"));
+        for bad in ["", "  ", "///", "a/../b", "..", "a/./b", "a/!!!/b"] {
+            assert_eq!(normalize_group_path(bad), None, "{bad:?}");
+        }
+        assert_eq!(normalize_group_path("1/2/3/4/5/6/7/8").as_deref(), Some("1/2/3/4/5/6"));
+        let long = ["x".repeat(50), "y".repeat(50), "z".repeat(50)].join("/");
+        let capped = normalize_group_path(&long).unwrap();
+        assert_eq!(capped, format!("{}/{}", "x".repeat(50), "y".repeat(50)));
+        assert!(capped.len() <= 120);
+
+        assert_eq!(normalize_media_category(" UI Design ").as_deref(), Some("ui-design"));
+        assert_eq!(normalize_media_category("!!"), None);
+        assert!(normalize_media_category(&"long-category-".repeat(5)).unwrap().len() <= 32);
+        assert!(!normalize_media_category(&"long-category-".repeat(5)).unwrap().ends_with('-'));
+    }
+
+    #[test]
+    fn merge_links_respects_user_over_agent_over_auto() {
+        use engram_protocol::LinkSource::{Agent, Auto, User};
+        let mut links = vec![link("A", User, 1.0), link("B", Agent, 0.8)];
+
+        // Auto never overwrites user or agent links, but adds new targets.
+        assert!(merge_links(&mut links, vec![link("A", Auto, 0.9), link("B", Auto, 0.9), link("C", Auto, 0.7)]));
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0], link("A", User, 1.0));
+        assert_eq!(links[1], link("B", Agent, 0.8));
+        assert_eq!(links[2], link("C", Auto, 0.7));
+
+        // Re-merging the same auto link is a no-op; a fresher auto weight updates it.
+        assert!(!merge_links(&mut links, vec![link("C", Auto, 0.7)]));
+        assert!(merge_links(&mut links, vec![link("C", Auto, 0.75)]));
+        assert_eq!(links[2].weight, 0.75);
+
+        // Agent can't overwrite user, but can take over an auto link.
+        assert!(!merge_links(&mut links, vec![link("A", Agent, 0.1)]));
+        assert!(merge_links(&mut links, vec![link("C", Agent, 1.0)]));
+        assert_eq!(links[2].source, Agent);
+
+        // User updates anything.
+        assert!(merge_links(&mut links, vec![link("B", User, 0.5)]));
+        assert_eq!(links[1], link("B", User, 0.5));
+
+        // Space and capture targets with the same name are different links; junk is dropped.
+        let space = CaptureLink { target_kind: LinkTargetKind::Space, target: " Video Editing ".into(), ..link("x", User, 5.0) };
+        assert!(merge_links(&mut links, vec![space, link("  ", User, 1.0)]));
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[3].target, "video-editing");
+        assert_eq!(links[3].weight, 1.0);
+
+        assert!(remove_link(&mut links, "video editing", Some(LinkTargetKind::Space)));
+        assert!(!remove_link(&mut links, "A", Some(LinkTargetKind::Space)));
+        assert!(remove_link(&mut links, "A", None));
+        assert_eq!(links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), vec!["B", "C"]);
+    }
+
+    #[test]
+    fn graph_fields_roundtrip_through_markdown() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let req = CaptureRequest {
+            content: "Open on the payoff.".into(),
+            intent: "hook reference".into(),
+            group: Some("Storytelling / Hooks".into()),
+            media_category: Some("Tweet".into()),
+            links: vec![link("01TARGET", engram_protocol::LinkSource::User, 1.0)],
+            ..Default::default()
+        };
+        let mut item = write_capture(&paths, &req, "video-editing".into(), vec![], 1.0).unwrap();
+        assert_eq!(item.frontmatter.group.as_deref(), Some("storytelling/hooks"));
+        assert_eq!(item.frontmatter.media_category.as_deref(), Some("tweet"));
+        assert_eq!(item.frontmatter.links.len(), 1);
+
+        item.frontmatter.handoffs.push(engram_protocol::CaptureHandoff {
+            harness: "claude-code".into(),
+            thread_id: Some("t-1".into()),
+            thread_url: None,
+            started_at: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z").unwrap().with_timezone(&Utc),
+        });
+        item.frontmatter.links.push(CaptureLink {
+            target: "building".into(),
+            target_kind: LinkTargetKind::Space,
+            reason: Some("same idea".into()),
+            source: engram_protocol::LinkSource::Auto,
+            weight: 0.875,
+        });
+        save_capture_item(&paths, &item).unwrap();
+        let raw = fs::read_to_string(paths.root.join(&item.rel_path)).unwrap();
+        assert!(raw.contains("group: storytelling/hooks"), "{raw}");
+        assert!(raw.contains("media_category: tweet"), "{raw}");
+        let loaded = read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
+        assert_eq!(loaded.frontmatter.group, item.frontmatter.group);
+        assert_eq!(loaded.frontmatter.media_category, item.frontmatter.media_category);
+        assert_eq!(loaded.frontmatter.links, item.frontmatter.links);
+        assert_eq!(loaded.frontmatter.handoffs, item.frontmatter.handoffs);
+        // Rendering what we parsed reproduces the file byte for byte.
+        assert_eq!(render_capture_markdown(&loaded.frontmatter, &loaded.body).unwrap(), raw);
+
+        // A hand-written link with only a target defaults to a user capture link of weight 1.
+        let hand = "---\nid: 01H\ntype: note\ntitle: T\ncaptured_at: 2024-01-01T00:00:00Z\nspace: inbox\nintent: ''\nlinks:\n- target: 01OTHER\n---\n\nbody";
+        let parsed = parse_capture_markdown(hand, "captures/h.md").unwrap();
+        assert_eq!(parsed.frontmatter.links, vec![link("01OTHER", engram_protocol::LinkSource::User, 1.0)]);
+    }
+
+    #[test]
+    fn legacy_markdown_renders_without_new_keys() {
+        let raw = "---\nid: 01HLEGACY\ntype: link\ntitle: Old\ncaptured_at: 2024-01-01T00:00:00Z\nspace: inbox\nintent: ''\n---\n\nhello";
+        let item = parse_capture_markdown(raw, "captures/old.md").unwrap();
+        assert!(item.frontmatter.group.is_none());
+        assert!(item.frontmatter.media_category.is_none());
+        assert!(item.frontmatter.links.is_empty());
+        assert!(item.frontmatter.handoffs.is_empty());
+        let rendered = render_capture_markdown(&item.frontmatter, &item.body).unwrap();
+        for key in ["group:", "media_category:", "links:", "handoffs:"] {
+            assert!(!rendered.contains(key), "{key} leaked into {rendered}");
+        }
     }
 }

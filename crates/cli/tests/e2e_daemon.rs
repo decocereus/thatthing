@@ -1108,3 +1108,180 @@ async fn live_daemon_semantic_hybrid_search_over_http_and_mcp() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// Concept axes the embeddings stub scores text on.
+const STUB_AXES: &[&[&str]] = &[&["hook", "retention", "cold open"], &["pricing", "billing"], &["sourdough", "bread"]];
+
+/// A local OpenAI-compatible `/v1/embeddings` endpoint returning concept-axis vectors, so the
+/// real daemon embeds (and auto-links) deterministically.
+async fn spawn_embeddings_stub() -> String {
+    async fn embeddings(axum::Json(req): axum::Json<Value>) -> axum::Json<Value> {
+        let text = req["input"].as_str().unwrap_or_default().to_lowercase();
+        let mut v: Vec<f32> = STUB_AXES
+            .iter()
+            .map(|words| words.iter().filter(|w| text.contains(*w)).count() as f32)
+            .collect();
+        v.push(0.2);
+        axum::Json(json!({ "data": [{ "embedding": v }] }))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind embeddings stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let app = axum::Router::new().route("/v1/embeddings", axum::routing::post(embeddings));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/v1/embeddings")
+}
+
+async fn get_json(http: &reqwest::Client, url: String) -> (u16, Value) {
+    let resp = http.get(url).send().await.expect("GET");
+    (resp.status().as_u16(), resp.json().await.unwrap_or(Value::Null))
+}
+
+async fn post_json(http: &reqwest::Client, url: String, body: Value) -> (u16, Value) {
+    let resp = http.post(url).json(&body).send().await.expect("POST");
+    (resp.status().as_u16(), resp.json().await.unwrap_or(Value::Null))
+}
+
+async fn mcp_tool(http: &reqwest::Client, base: &str, tool: &str, args: Value) -> Value {
+    let (status, resp) = post_json(
+        http,
+        format!("{base}/mcp"),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(resp["result"]["isError"].is_null(), "{tool}: {resp}");
+    serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("tool text")).expect("tool json")
+}
+
+/// Poll `GET {url}` until `ready` accepts the body (10s budget).
+async fn wait_for(http: &reqwest::Client, url: String, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, body) = get_json(http, url.clone()).await;
+        if ready(&body) {
+            return body;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}: {body}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The real daemon binary: groups and media categories on save, Tier 1 cross-area auto-linking
+/// after background embedding (with the file watcher running), the brain graph at every zoom
+/// level, link and access endpoints, and the graph MCP tools over `/mcp`.
+#[tokio::test]
+async fn live_daemon_brain_graph_auto_links_and_mcp_graph_tools() {
+    let vault = TempDir::new().expect("temp vault");
+    let mut cfg = engram_core::init_vault(vault.path(), vec![]).expect("init vault");
+    cfg.embeddings.provider = "openai".into();
+    cfg.embeddings.endpoint = spawn_embeddings_stub().await;
+    cfg.embeddings.model = "stub-axes".into();
+    let paths = engram_core::VaultPaths::from_root(&cfg.vault_dir);
+    engram_core::save_config(&paths, &cfg).expect("save config");
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("reqwest client");
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
+    wait_for(&http, format!("{base}/api/status"), "embedder", |s| s["embedding_model"] == "stub-axes").await;
+
+    let save = |body: Value| {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let (status, item) = post_json(&http, format!("{base}/api/capture"), body).await;
+            assert_eq!(status, 200, "{item}");
+            item
+        }
+    };
+    let a = save(json!({
+        "content": "Cold open hook with a retention spike", "intent": "hook reference",
+        "space": "video-editing", "group": "Storytelling/Hooks", "media_category": "Tweet", "skip_enrich": true
+    }))
+    .await;
+    assert_eq!(a["frontmatter"]["group"], "storytelling/hooks");
+    assert_eq!(a["frontmatter"]["media_category"], "tweet");
+    let a = a["frontmatter"]["id"].as_str().expect("id").to_string();
+    wait_for(&http, format!("{base}/api/status"), "first embedding", |s| s["embedded_count"] == 1).await;
+
+    let b = save(json!({
+        "content": "Onboarding checklist that opens with a hook for retention", "intent": "activation",
+        "space": "building", "skip_enrich": true
+    }))
+    .await["frontmatter"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let c = save(json!({
+        "content": "Sourdough bread starter schedule", "intent": "weekend", "space": "personal", "skip_enrich": true
+    }))
+    .await["frontmatter"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // B is auto-linked to A across areas once it is embedded.
+    let item = wait_for(&http, format!("{base}/api/captures/{b}"), "auto link", |i| {
+        i["frontmatter"]["links"].as_array().is_some_and(|l| !l.is_empty())
+    })
+    .await;
+    let links = item["frontmatter"]["links"].as_array().expect("links");
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!((links[0]["target"].as_str(), links[0]["source"].as_str()), (Some(a.as_str()), Some("auto")));
+    let raw = std::fs::read_to_string(vault.path().join(item["rel_path"].as_str().expect("rel_path"))).expect("read md");
+    assert!(raw.contains("source: auto"), "{raw}");
+    // The link write (seen by the watcher) does not set off another embed or more links.
+    wait_for(&http, format!("{base}/api/status"), "all embedded", |s| s["embedded_count"] == 3).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (_, again) = get_json(&http, format!("{base}/api/captures/{b}")).await;
+    assert_eq!(again["frontmatter"]["links"], item["frontmatter"]["links"]);
+    let (_, unrelated) = get_json(&http, format!("{base}/api/captures/{c}")).await;
+    assert!(unrelated["frontmatter"].get("links").is_none(), "{unrelated}");
+
+    // Filters by group (nested) and media category.
+    let (_, listed) = get_json(&http, format!("{base}/api/captures?group=storytelling&media_category=tweet")).await;
+    assert_eq!(listed.as_array().map(|l| l.len()), Some(1));
+    assert_eq!(listed[0]["link_count"], 1);
+
+    // Brain → area → group.
+    let (status, g) = get_json(&http, format!("{base}/api/brain/graph?root=brain")).await;
+    assert_eq!(status, 200, "{g}");
+    assert_eq!((g["total_captures"].as_u64(), g["total_links"].as_u64(), g["growth_stage"].as_str()), (Some(3), Some(1), Some("seed")));
+    assert!(g["edges"].as_array().expect("edges").iter().any(|e| e["source"] == "space:building" && e["target"] == "space:video-editing"));
+    for n in g["nodes"].as_array().expect("nodes") {
+        for axis in ["x", "y", "z"] {
+            assert!(n[axis].as_f64().expect("coord").abs() <= 1.0, "{n}");
+        }
+    }
+    let (_, again) = get_json(&http, format!("{base}/api/brain/graph?root=brain")).await;
+    assert_eq!(again, g, "layout is deterministic");
+    let (_, area) = get_json(&http, format!("{base}/api/brain/graph?root=space:video-editing")).await;
+    assert_eq!(area["nodes"][0]["id"], "group:video-editing/storytelling");
+    assert_eq!(area["cross_area_anchors"][0]["space"], "building");
+    let (_, hooks) = get_json(&http, format!("{base}/api/brain/graph?root=group:video-editing/storytelling/hooks")).await;
+    assert_eq!(hooks["nodes"][0]["id"], a.as_str());
+    assert_eq!(hooks["breadcrumbs"].as_array().map(|b| b.len()), Some(4));
+    let (status, _) = get_json(&http, format!("{base}/api/brain/graph?root=group:video-editing/missing")).await;
+    assert_eq!(status, 404);
+
+    // Related, links and access over HTTP.
+    let (_, related) = get_json(&http, format!("{base}/api/captures/{a}/related?limit=5")).await;
+    assert_eq!(related[0]["hit"]["id"], b.as_str());
+    assert!(related[0]["similarity"].as_f64().expect("similarity") > 0.9);
+    let (status, _) = post_json(&http, format!("{base}/api/captures/{a}/links"), json!({"target": c, "reason": "weekend hook"})).await;
+    assert_eq!(status, 200);
+    let (_, related) = get_json(&http, format!("{base}/api/captures/{a}/related")).await;
+    assert_eq!(related[0]["hit"]["id"], c.as_str());
+    let deleted = http.delete(format!("{base}/api/captures/{a}/links/{c}")).send().await.expect("DELETE");
+    assert_eq!(deleted.status().as_u16(), 200);
+
+    // MCP graph tools; agent reads count toward maturity.
+    let got = mcp_tool(&http, &base, "brain_get", json!({"id": a})).await;
+    assert_eq!(got["activity"]["agent_reads"], 1);
+    let linked = mcp_tool(&http, &base, "brain_link", json!({"source_id": c, "target": "building", "target_kind": "space", "reason": "team snacks"})).await;
+    assert_eq!(linked["link"]["source"], "agent");
+    let rel = mcp_tool(&http, &base, "brain_related", json!({"id": b})).await;
+    assert_eq!(rel["results"][0]["id"], a.as_str());
+    let graph = mcp_tool(&http, &base, "brain_graph", json!({})).await;
+    assert_eq!(graph["total_links"], 2);
+    let (_, acc) = post_json(&http, format!("{base}/api/captures/{a}/access"), json!({})).await;
+    assert_eq!((acc["access_count"].as_u64(), acc["agent_reads"].as_u64()), (Some(2), Some(1)));
+}

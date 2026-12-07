@@ -1,11 +1,16 @@
-use crate::embed::{embedding_hash, embedding_text, embedding_text_and_hash};
+use crate::embed::{embedding_hash, embedding_text, EmbeddingFields};
 use crate::hybrid::{
     admit_semantic, focused_snippet, fts_match_expr, plan_query, rerank, rrf_fuse, Candidate, QueryPlan,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use engram_core::{list_captures, normalize_url_for_dedup, VaultPaths};
-use engram_protocol::{CaptureItem, CaptureType, SearchHit, SpaceCount, SpaceDef};
+use engram_core::{
+    list_captures, normalize_group_path, normalize_media_category, normalize_url_for_dedup, VaultPaths,
+};
+use engram_protocol::{
+    CaptureItem, CaptureLink, CaptureType, LinkSource, LinkTargetKind, RelatedHit, SearchHit, SpaceCount,
+    SpaceDef,
+};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,6 +26,10 @@ pub struct CaptureFilter {
     pub limit: usize,
     /// List pinned captures before the rest (listing only; search ranks by relevance).
     pub pinned_first: bool,
+    /// Captures in this group or any group nested under it (`storytelling` matches
+    /// `storytelling` and `storytelling/hooks`).
+    pub group_prefix: Option<String>,
+    pub media_category: Option<String>,
 }
 
 impl Default for CaptureFilter {
@@ -32,6 +41,8 @@ impl Default for CaptureFilter {
             include_archived: false,
             limit: 50,
             pinned_first: false,
+            group_prefix: None,
+            media_category: None,
         }
     }
 }
@@ -54,15 +65,75 @@ impl CaptureFilter {
             binds.push(SqlValue::Text(CaptureType::parse(ct).as_str().to_string()));
             sql.push_str(&format!(" AND c.capture_type = ?{}", binds.len()));
         }
+        if let Some(raw) = self.group_prefix.as_deref().filter(|s| !s.trim().is_empty()) {
+            match normalize_group_path(raw) {
+                Some(group) => {
+                    binds.push(SqlValue::Text(format!("{}/%", escape_like(&group))));
+                    binds.push(SqlValue::Text(group));
+                    let n = binds.len();
+                    sql.push_str(&format!(
+                        " AND (c.group_path = ?{n} OR c.group_path LIKE ?{} ESCAPE '\\')",
+                        n - 1
+                    ));
+                }
+                None => sql.push_str(" AND 0"),
+            }
+        }
+        if let Some(raw) = self.media_category.as_deref().filter(|s| !s.trim().is_empty()) {
+            match normalize_media_category(raw) {
+                Some(cat) => {
+                    binds.push(SqlValue::Text(cat));
+                    sql.push_str(&format!(" AND c.media_category = ?{}", binds.len()));
+                }
+                None => sql.push_str(" AND 0"),
+            }
+        }
         sql
     }
 }
 
+/// Escape `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern.
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// Map a link row's `(target_kind, link_source)` text back to enums (unknown text → defaults).
+fn link_from_row(target: String, kind: &str, reason: Option<String>, source: &str, weight: f64) -> CaptureLink {
+    CaptureLink {
+        target,
+        target_kind: LinkTargetKind::parse(kind).unwrap_or_default(),
+        reason,
+        source: LinkSource::parse(source).unwrap_or_default(),
+        weight: weight as f32,
+    }
+}
+
+/// Stable order for related captures: explicit links first (user > agent > auto, then weight),
+/// then by similarity, then by id.
+fn related_order(a: &RelatedHit, b: &RelatedHit) -> std::cmp::Ordering {
+    let key = |r: &RelatedHit| {
+        (
+            r.explicit_link.as_ref().map(|l| l.source.rank() as i32 + 1).unwrap_or(0),
+            r.explicit_link.as_ref().map(|l| l.weight).unwrap_or(0.0),
+            r.similarity.unwrap_or(f32::NEG_INFINITY),
+        )
+    };
+    let (ka, kb) = (key(a), key(b));
+    kb.0.cmp(&ka.0)
+        .then(kb.1.partial_cmp(&ka.1).unwrap_or(std::cmp::Ordering::Equal))
+        .then(kb.2.partial_cmp(&ka.2).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| a.hit.id.cmp(&b.hit.id))
+}
+
 const HIT_COLUMNS: &str = "c.id, c.capture_type, c.title, c.author, c.space, c.intent, c.tags_json, \
      c.source_url, c.captured_at, c.confidence, c.status, c.body, c.domain, c.thumbnail_url, \
-     c.duration_secs, c.word_count, c.summary, c.attachment_path, c.pinned, c.enrichment_status";
+     c.duration_secs, c.word_count, c.summary, c.attachment_path, c.pinned, c.enrichment_status, \
+     c.group_path, c.media_category, \
+     (SELECT COUNT(*) FROM capture_links l WHERE l.source_id = c.id) \
+       + (SELECT COUNT(*) FROM capture_links l WHERE l.target_id = c.id AND l.target_kind = 'capture'), \
+     (SELECT a.access_count FROM capture_activity a WHERE a.capture_id = c.id)";
 /// Index of the first column after `HIT_COLUMNS`.
-const EXTRA_COL: usize = 20;
+const EXTRA_COL: usize = 24;
 const FTS_CANDIDATES: usize = 200;
 const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
@@ -109,25 +180,30 @@ fn blob_to_vector(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
 }
 
 /// Columns `embedding_source` reads, in order.
-const EMBED_SOURCE_COLUMNS: &str = "c.id, c.title, c.intent, c.tags_json, c.space, c.summary, c.body";
+const EMBED_SOURCE_COLUMNS: &str =
+    "c.id, c.title, c.intent, c.tags_json, c.space, c.summary, c.body, c.group_path, c.media_category";
 
 /// `(id, canonical text)` from a row selected with `EMBED_SOURCE_COLUMNS`.
 fn embedding_source(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
     let tags: Vec<String> = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
     let summary: Option<String> = r.get(5)?;
-    let text = embedding_text(
-        &r.get::<_, String>(1)?,
-        &r.get::<_, String>(2)?,
-        &tags,
-        &r.get::<_, String>(4)?,
-        summary.as_deref(),
-        &r.get::<_, String>(6)?,
-    );
+    let group: Option<String> = r.get(7)?;
+    let media_category: Option<String> = r.get(8)?;
+    let text = embedding_text(EmbeddingFields {
+        title: &r.get::<_, String>(1)?,
+        intent: &r.get::<_, String>(2)?,
+        tags: &tags,
+        space: &r.get::<_, String>(4)?,
+        group: group.as_deref(),
+        media_category: media_category.as_deref(),
+        summary: summary.as_deref(),
+        body: &r.get::<_, String>(6)?,
+    });
     Ok((r.get(0)?, text))
 }
 
 pub struct BrainIndex {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl BrainIndex {
@@ -188,6 +264,27 @@ impl BrainIndex {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_capture_embeddings_model ON capture_embeddings(model);
+
+            -- Mirror of every capture's `links` frontmatter, rebuilt from Markdown on reindex.
+            CREATE TABLE IF NOT EXISTS capture_links (
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                target_kind TEXT NOT NULL,
+                reason TEXT,
+                link_source TEXT NOT NULL,
+                weight REAL NOT NULL,
+                PRIMARY KEY (source_id, target_id, target_kind)
+            );
+            CREATE INDEX IF NOT EXISTS idx_capture_links_target ON capture_links(target_id, target_kind);
+
+            -- Local usage telemetry. Never written to Markdown, so reads never cause sync churn.
+            CREATE TABLE IF NOT EXISTS capture_activity (
+                capture_id TEXT PRIMARY KEY,
+                access_count INTEGER NOT NULL DEFAULT 0,
+                agent_reads INTEGER NOT NULL DEFAULT 0,
+                last_accessed_at TEXT,
+                last_agent TEXT
+            );
             "#,
         )?;
 
@@ -209,6 +306,10 @@ impl BrainIndex {
             ("enrichment_status", "TEXT"),
             // BLAKE3 of the canonical embedding text; a stored vector is current iff it matches.
             ("embed_hash", "TEXT"),
+            ("group_path", "TEXT"),
+            ("media_category", "TEXT"),
+            ("links_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("handoffs_json", "TEXT NOT NULL DEFAULT '[]'"),
         ] {
             if !existing.contains(col) {
                 self.conn
@@ -218,7 +319,9 @@ impl BrainIndex {
         }
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_captures_normalized_url ON captures(normalized_url);
-             CREATE INDEX IF NOT EXISTS idx_captures_pinned ON captures(pinned);",
+             CREATE INDEX IF NOT EXISTS idx_captures_pinned ON captures(pinned);
+             CREATE INDEX IF NOT EXISTS idx_captures_group_path ON captures(group_path);
+             CREATE INDEX IF NOT EXISTS idx_captures_media_category ON captures(media_category);",
         )?;
 
         // Backfill dedup keys for rows indexed before `normalized_url` existed.
@@ -268,20 +371,46 @@ impl BrainIndex {
 
     fn upsert_capture_inner(conn: &Connection, item: &CaptureItem) -> Result<()> {
         let fm = &item.frontmatter;
+        let group = fm.group.as_deref().and_then(normalize_group_path);
+        let media_category = fm.media_category.as_deref().and_then(normalize_media_category);
+        let mut normalized_links = Vec::new();
+        let cleaned_incoming: Vec<CaptureLink> = fm
+            .links
+            .iter()
+            .cloned()
+            .filter_map(engram_core::sanitize_link)
+            .filter(|l| !(l.target_kind == LinkTargetKind::Capture && l.target == fm.id))
+            .collect();
+        engram_core::merge_links(&mut normalized_links, cleaned_incoming);
+
         let tags_json = serde_json::to_string(&fm.tags)?;
         // Author and domain ride along in the `tags` FTS column; the summary in `body`.
+        // So are the group path and media category, so `hooks` or `ui-design` match lexically.
         let tags_text = [
             fm.tags.join(" "),
             fm.author.clone().unwrap_or_default(),
             fm.domain.clone().unwrap_or_default(),
+            group.as_deref().map(|g| g.replace('/', " ")).unwrap_or_default(),
+            media_category.clone().unwrap_or_default(),
         ]
         .join(" ");
+        let links_json = serde_json::to_string(&normalized_links)?;
+        let handoffs_json = serde_json::to_string(&fm.handoffs)?;
         let fts_body = match &fm.summary {
             Some(s) if !item.body.contains(s.as_str()) => format!("{s}\n\n{}", item.body),
             _ => item.body.clone(),
         };
         let normalized_url = fm.source_url.as_deref().map(normalize_url_for_dedup);
-        let (_, embed_hash) = embedding_text_and_hash(item);
+        let embed_hash = embedding_hash(&embedding_text(EmbeddingFields {
+            title: &fm.title,
+            intent: &fm.intent,
+            tags: &fm.tags,
+            space: &fm.space,
+            group: group.as_deref(),
+            media_category: media_category.as_deref(),
+            summary: fm.summary.as_deref(),
+            body: &item.body,
+        }));
 
         conn.execute(
             r#"
@@ -289,9 +418,9 @@ impl BrainIndex {
                 id, capture_type, title, author, source_url, attachment_path,
                 captured_at, space, intent, tags_json, confidence, status, rel_path, body,
                 domain, thumbnail_url, duration_secs, word_count, summary, pinned, normalized_url,
-                enrichment_status, embed_hash
+                enrichment_status, embed_hash, group_path, media_category, links_json, handoffs_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
             ON CONFLICT(id) DO UPDATE SET
                 capture_type = excluded.capture_type,
                 title = excluded.title,
@@ -314,7 +443,11 @@ impl BrainIndex {
                 pinned = excluded.pinned,
                 normalized_url = excluded.normalized_url,
                 enrichment_status = excluded.enrichment_status,
-                embed_hash = excluded.embed_hash
+                embed_hash = excluded.embed_hash,
+                group_path = excluded.group_path,
+                media_category = excluded.media_category,
+                links_json = excluded.links_json,
+                handoffs_json = excluded.handoffs_json
             "#,
             params![
                 fm.id,
@@ -340,6 +473,10 @@ impl BrainIndex {
                 normalized_url,
                 fm.enrichment_status,
                 embed_hash,
+                group,
+                media_category,
+                links_json,
+                handoffs_json,
             ],
         )?;
         // A vector for older content would surface this capture for text it no longer has.
@@ -353,15 +490,37 @@ impl BrainIndex {
             "INSERT INTO captures_fts (id, intent, title, tags, space, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![fm.id, fm.intent, fm.title, tags_text, fm.space, fts_body],
         )?;
+
+        conn.execute("DELETE FROM capture_links WHERE source_id = ?1", params![fm.id])?;
+        let mut insert = conn.prepare_cached(
+            "INSERT OR REPLACE INTO capture_links (source_id, target_id, target_kind, reason, link_source, weight)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for link in &normalized_links {
+            insert.execute(params![
+                fm.id,
+                link.target,
+                link.target_kind.as_str(),
+                link.reason,
+                link.source.as_str(),
+                f64::from(link.weight),
+            ])?;
+        }
         Ok(())
     }
 
-    /// Remove a capture row, its FTS entry and its embedding atomically.
+    /// Remove a capture row, its FTS entry, its embedding, its links (both directions) and its
+    /// activity atomically.
     pub fn delete_capture(&self, id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
         tx.execute("DELETE FROM captures_fts WHERE id = ?1", params![id])?;
         tx.execute("DELETE FROM capture_embeddings WHERE capture_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM capture_links WHERE source_id = ?1 OR (target_id = ?1 AND target_kind = 'capture')",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM capture_activity WHERE capture_id = ?1", params![id])?;
         tx.commit()?;
         Ok(())
     }
@@ -403,16 +562,23 @@ impl BrainIndex {
 
     /// Rebuild the entire local SQLite index from markdown files on disk.
     /// Embeddings survive for captures whose content is unchanged; the rest are dropped.
+    /// Links are rebuilt from each file's frontmatter. Activity counts survive for captures that
+    /// still exist.
     pub fn reindex_from_vault(&self, paths: &VaultPaths) -> Result<usize> {
         let items = list_captures(paths)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM captures", [])?;
         tx.execute("DELETE FROM captures_fts", [])?;
+        tx.execute("DELETE FROM capture_links", [])?;
         for item in &items {
             Self::upsert_capture_inner(&tx, item)?;
         }
         tx.execute(
             "DELETE FROM capture_embeddings WHERE capture_id NOT IN (SELECT id FROM captures)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM capture_activity WHERE capture_id NOT IN (SELECT id FROM captures)",
             [],
         )?;
         tx.commit()?;
@@ -566,6 +732,274 @@ impl BrainIndex {
             }
         }
         Ok(out)
+    }
+
+    /// The full id of the capture matching `id` exactly, or by a prefix that matches exactly one.
+    pub fn resolve_id(&self, id: &str) -> Result<Option<String>> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let exact: Option<String> = self
+            .conn
+            .query_row("SELECT id FROM captures WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM captures WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2")?;
+        let matches: Vec<String> = stmt
+            .query_map(params![format!("{}%", escape_like(id))], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(if matches.len() == 1 { matches.into_iter().next() } else { None })
+    }
+
+    /// Count one open of a capture. Agent reads (`is_agent`) also bump `agent_reads` and record
+    /// `agent_name`. Only SQLite is touched. Returns `false` when no such capture is indexed.
+    pub fn record_access(&self, capture_id: &str, is_agent: bool, agent_name: Option<&str>) -> Result<bool> {
+        let agent = if is_agent { agent_name.map(str::trim).filter(|a| !a.is_empty()) } else { None };
+        let n = self.conn.execute(
+            "INSERT INTO capture_activity (capture_id, access_count, agent_reads, last_accessed_at, last_agent)
+             SELECT ?1, 1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM captures WHERE id = ?1)
+             ON CONFLICT(capture_id) DO UPDATE SET
+                access_count = access_count + 1,
+                agent_reads = agent_reads + excluded.agent_reads,
+                last_accessed_at = excluded.last_accessed_at,
+                last_agent = COALESCE(excluded.last_agent, last_agent)",
+            params![capture_id, is_agent as i64, Utc::now().to_rfc3339(), agent],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// `(access_count, agent_reads)` for one capture (zeros when never opened).
+    pub fn activity(&self, capture_id: &str) -> Result<(u64, u64)> {
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT access_count, agent_reads FROM capture_activity WHERE capture_id = ?1",
+                params![capture_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(a, g)| (a.max(0) as u64, g.max(0) as u64)).unwrap_or((0, 0)))
+    }
+
+    /// `capture_id → (access_count, agent_reads)` for every capture opened at least once.
+    pub fn activity_map(&self) -> Result<HashMap<String, (u64, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT capture_id, access_count, agent_reads FROM capture_activity")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, a, g) = row?;
+            out.insert(id, (a.max(0) as u64, g.max(0) as u64));
+        }
+        Ok(out)
+    }
+
+    /// Every link touching a capture: its own outgoing links, then links other captures make to
+    /// it (as a capture link pointing back at that other capture). One link per other end.
+    pub fn links_for_capture(&self, capture_id: &str) -> Result<Vec<CaptureLink>> {
+        let mut out: Vec<CaptureLink> = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT target_id, target_kind, reason, link_source, weight FROM capture_links
+             WHERE source_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![capture_id], |r| {
+            Ok(link_from_row(r.get(0)?, &r.get::<_, String>(1)?, r.get(2)?, &r.get::<_, String>(3)?, r.get(4)?))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id, reason, link_source, weight FROM capture_links
+             WHERE target_id = ?1 AND target_kind = 'capture' AND source_id != ?1 ORDER BY source_id",
+        )?;
+        let rows = stmt.query_map(params![capture_id], |r| {
+            Ok(link_from_row(r.get(0)?, "capture", r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?))
+        })?;
+        for row in rows {
+            let link = row?;
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|l| l.target_kind == LinkTargetKind::Capture && l.target == link.target)
+            {
+                if link.source.rank() > existing.source.rank()
+                    || (link.source.rank() == existing.source.rank() && link.weight > existing.weight)
+                {
+                    *existing = link;
+                }
+            } else {
+                out.push(link);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The stored vector for `capture_id` under `model`, if it is current.
+    fn current_embedding(&self, capture_id: &str, model: &str) -> Result<Option<Vec<f32>>> {
+        let row: Option<(i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT e.dim, e.embedding FROM capture_embeddings e JOIN captures c ON c.id = e.capture_id
+                 WHERE e.capture_id = ?1 AND e.model = ?2 AND e.content_hash = c.embed_hash",
+                params![capture_id, model],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(dim, blob)| blob_to_vector(&blob, dim.max(0) as usize)))
+    }
+
+    /// Cosine similarity of every other active, embedded capture to `capture_id`, best first.
+    /// Empty when the capture has no current vector for `model`.
+    fn neighbors(&self, capture_id: &str, model: &str) -> Result<Vec<(String, f32)>> {
+        let Some(vector) = self.current_embedding(capture_id, model)? else {
+            return Ok(Vec::new());
+        };
+        let sq = SemanticQuery { model, vector: &vector, floor: 0.0, margin: 0.0 };
+        let mut scores: Vec<(String, f32)> = self
+            .semantic_scores(&sq, &CaptureFilter::default())?
+            .into_iter()
+            .filter(|(id, _)| id != capture_id)
+            .collect();
+        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+        Ok(scores)
+    }
+
+    /// Captures related to `capture_id`: explicit capture links (either direction) plus the
+    /// nearest embedded neighbors with cosine `>= floor` under `model`. Archived captures and
+    /// the capture itself are left out. Explicit links rank first, then by similarity.
+    pub fn related_captures(
+        &self,
+        capture_id: &str,
+        model: Option<&str>,
+        floor: f32,
+        limit: usize,
+    ) -> Result<Vec<RelatedHit>> {
+        let limit = limit.clamp(1, 100);
+        let mut by_id: BTreeMap<String, (Option<f32>, Option<CaptureLink>)> = BTreeMap::new();
+        for link in self.links_for_capture(capture_id)? {
+            if link.target_kind == LinkTargetKind::Capture && link.target != capture_id {
+                let target = link.target.clone();
+                by_id.entry(target).or_default().1 = Some(link);
+            }
+        }
+        if let Some(model) = model {
+            // Over-fetch a little: some neighbors may turn out archived.
+            let mut semantic_only = 0;
+            for (id, sim) in self.neighbors(capture_id, model)? {
+                if !(sim >= floor) {
+                    break;
+                }
+                if let Some(entry) = by_id.get_mut(&id) {
+                    entry.0 = Some(sim);
+                } else if semantic_only < limit * 2 {
+                    by_id.insert(id, (Some(sim), None));
+                    semantic_only += 1;
+                }
+            }
+        }
+        let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
+        let mut out: Vec<RelatedHit> = self
+            .candidates_by_ids(&ids)?
+            .into_iter()
+            .filter(|c| c.hit.status != "archived")
+            .filter_map(|c| {
+                let (similarity, explicit_link) = by_id.get(&c.hit.id)?.clone();
+                let score = similarity.map(f64::from).or(explicit_link.as_ref().map(|l| f64::from(l.weight)));
+                let hit = finish_hit(c, None, score.unwrap_or(1.0));
+                Some(RelatedHit { hit, similarity, explicit_link })
+            })
+            .collect();
+        out.sort_by(related_order);
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Tier 1 offline link suggestions for `capture_id` from stored embeddings: up to
+    /// `max_links` `auto` links with `weight` = cosine similarity. Strong cross-area matches
+    /// (another space, cosine `>= floor + 0.03`) get half the slots first, nearest same-area
+    /// neighbors (`>= floor`) the rest; either side fills slots the other leaves empty.
+    /// Captures already linked to this one, in either direction, are skipped.
+    pub fn auto_link_candidates(
+        &self,
+        capture_id: &str,
+        model: &str,
+        floor: f32,
+        max_links: usize,
+    ) -> Result<Vec<CaptureLink>> {
+        if max_links == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(space): Option<String> = self
+            .conn
+            .query_row("SELECT space FROM captures WHERE id = ?1", params![capture_id], |r| r.get(0))
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        let linked: HashSet<String> = self
+            .links_for_capture(capture_id)?
+            .into_iter()
+            .filter(|l| l.target_kind == LinkTargetKind::Capture)
+            .map(|l| l.target)
+            .collect();
+        let neighbors: Vec<(String, f32)> = self
+            .neighbors(capture_id, model)?
+            .into_iter()
+            .take_while(|(_, sim)| *sim >= floor)
+            .filter(|(id, _)| !linked.contains(id))
+            .collect();
+        let ids: Vec<&str> = neighbors.iter().map(|(id, _)| id.as_str()).collect();
+        let spaces: HashMap<String, String> = self
+            .candidates_by_ids(&ids)?
+            .into_iter()
+            .map(|c| (c.hit.id, c.hit.space))
+            .collect();
+
+        let strong = floor + 0.03;
+        // (id, similarity, its space), best first.
+        let mut cross: Vec<(String, f32, String)> = Vec::new();
+        let mut same: Vec<(String, f32, String)> = Vec::new();
+        for (id, sim) in neighbors {
+            let Some(other_space) = spaces.get(&id) else { continue };
+            if *other_space != space {
+                if sim >= strong {
+                    cross.push((id, sim, other_space.clone()));
+                }
+            } else {
+                same.push((id, sim, other_space.clone()));
+            }
+        }
+        let cross_slots = max_links.div_ceil(2).min(cross.len());
+        let same_slots = (max_links - cross_slots).min(same.len());
+        let cross_slots = (max_links - same_slots).min(cross.len());
+        let mut picked: Vec<(String, f32, String, bool)> = cross
+            .into_iter()
+            .take(cross_slots)
+            .map(|(id, sim, sp)| (id, sim, sp, true))
+            .chain(same.into_iter().take(same_slots).map(|(id, sim, sp)| (id, sim, sp, false)))
+            .collect();
+        picked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+        Ok(picked
+            .into_iter()
+            .map(|(id, sim, other_space, is_cross)| CaptureLink {
+                target: id,
+                target_kind: LinkTargetKind::Capture,
+                reason: Some(if is_cross {
+                    format!("similar idea in {other_space}")
+                } else {
+                    "similar capture".to_string()
+                }),
+                source: LinkSource::Auto,
+                weight: sim.clamp(0.0, 1.0),
+            })
+            .collect())
     }
 
     pub fn count(&self) -> Result<usize> {
@@ -891,6 +1325,10 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
             attachment_path: r.get(17)?,
             pinned: r.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0,
             enrichment_status: r.get(19)?,
+            group: r.get(20)?,
+            media_category: r.get(21)?,
+            link_count: r.get::<_, Option<i64>>(22)?.filter(|n| *n > 0).map(|n| n as usize),
+            access_count: r.get::<_, Option<i64>>(23)?.filter(|n| *n > 0).map(|n| n as u64),
         },
         body,
         fts_score,
@@ -939,6 +1377,7 @@ fn make_snippet(body: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embedding_text_and_hash;
     use engram_core::{init_vault, save_capture_item, write_capture};
     use engram_protocol::CaptureRequest;
     use tempfile::TempDir;
@@ -1492,6 +1931,328 @@ mod tests {
         let hits = idx.search_hybrid("cat", &CaptureFilter::default(), Some(sq)).unwrap();
         assert_eq!(hits.len(), 1, "pure semantic must suppress spurious substring: {hits:?}");
         assert_eq!(hits[0].id, feline.frontmatter.id);
+    }
+
+    // ---- brain graph: links, activity, groups ----
+
+    fn grouped(paths: &VaultPaths, title: &str, space: &str, group: Option<&str>, media: Option<&str>, links: Vec<CaptureLink>) -> CaptureItem {
+        write_capture(
+            paths,
+            &CaptureRequest {
+                content: format!("{title} body"),
+                intent: format!("{title} intent"),
+                title: Some(title.into()),
+                group: group.map(str::to_string),
+                media_category: media.map(str::to_string),
+                links,
+                ..Default::default()
+            },
+            space.into(),
+            vec![],
+            0.9,
+        )
+        .unwrap()
+    }
+
+    fn to(target: &str, kind: LinkTargetKind, source: LinkSource) -> CaptureLink {
+        CaptureLink { target: target.into(), target_kind: kind, reason: Some("why".into()), source, weight: 1.0 }
+    }
+
+    fn hand_embed(idx: &BrainIndex, id: &str, v: &[f32]) {
+        let job = idx.embedding_job(id, "hand").unwrap().unwrap();
+        assert!(idx.upsert_embedding(id, "hand", &job.content_hash, v).unwrap());
+    }
+
+    #[test]
+    fn legacy_database_gains_graph_columns_and_tables() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE captures (id TEXT PRIMARY KEY, capture_type TEXT NOT NULL, title TEXT NOT NULL,
+                    source_url TEXT, attachment_path TEXT, captured_at TEXT NOT NULL, space TEXT NOT NULL,
+                    intent TEXT NOT NULL, tags_json TEXT NOT NULL, confidence REAL NOT NULL, status TEXT NOT NULL,
+                    rel_path TEXT NOT NULL, body TEXT NOT NULL);
+                 INSERT INTO captures VALUES ('01OLD', 'note', 'Old', NULL, NULL,
+                    '2024-01-01T00:00:00+00:00', 'inbox', 'keep', '[]', 0.5, 'active', 'captures/old.md', 'body');",
+            )
+            .unwrap();
+        }
+        let idx = BrainIndex::open(&db).unwrap();
+        let cols: HashSet<String> = idx
+            .conn
+            .prepare("PRAGMA table_info(captures)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for c in ["group_path", "media_category", "links_json", "handoffs_json"] {
+            assert!(cols.contains(c), "missing {c}");
+        }
+        let links_json: String = idx.conn.query_row("SELECT links_json FROM captures", [], |r| r.get(0)).unwrap();
+        assert_eq!(links_json, "[]");
+        let hit = idx.list_recent(None, 5).unwrap().remove(0);
+        assert!(hit.group.is_none() && hit.link_count.is_none() && hit.access_count.is_none());
+        assert!(idx.record_access("01OLD", false, None).unwrap());
+        assert_eq!(idx.activity("01OLD").unwrap(), (1, 0));
+        // The legacy row's embedding text is unchanged by the new (empty) fields.
+        assert!(idx.embedding_jobs("m", 1).unwrap()[0].text.starts_with("Old\nkeep\ninbox\nbody"));
+        drop(idx);
+        BrainIndex::open(&db).unwrap();
+    }
+
+    #[test]
+    fn links_and_activity_follow_upserts_reindex_and_deletes() {
+        let (_tmp, paths) = vault();
+        let b = grouped(&paths, "Pricing grid", "building", None, None, vec![]);
+        let c = grouped(&paths, "Color grade", "video-editing", Some("color"), None, vec![]);
+        let a = grouped(
+            &paths,
+            "Cold open hook",
+            "video-editing",
+            Some("storytelling/hooks"),
+            Some("tweet"),
+            vec![
+                to(&b.frontmatter.id, LinkTargetKind::Capture, LinkSource::User),
+                to("building", LinkTargetKind::Space, LinkSource::Agent),
+            ],
+        );
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        let (a_id, b_id, c_id) = (&a.frontmatter.id, &b.frontmatter.id, &c.frontmatter.id);
+
+        let out = idx.links_for_capture(a_id).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].target.as_str(), out[0].source), (b_id.as_str(), LinkSource::User));
+        assert_eq!((out[1].target.as_str(), out[1].target_kind), ("building", LinkTargetKind::Space));
+        let incoming = idx.links_for_capture(b_id).unwrap();
+        assert_eq!(incoming, vec![CaptureLink { target: a_id.clone(), ..to("", LinkTargetKind::Capture, LinkSource::User) }]);
+        let hit = |id: &str| idx.list_filtered(&CaptureFilter::default()).unwrap().into_iter().find(|h| h.id == id).unwrap();
+        assert_eq!(hit(a_id).link_count, Some(2));
+        assert_eq!(hit(b_id).link_count, Some(1));
+        assert_eq!(hit(a_id).group.as_deref(), Some("storytelling/hooks"));
+        assert_eq!(hit(a_id).media_category.as_deref(), Some("tweet"));
+
+        // Activity is SQLite-only and counts agent reads separately.
+        assert!(idx.record_access(a_id, false, None).unwrap());
+        assert!(idx.record_access(a_id, true, Some("mcp")).unwrap());
+        assert!(!idx.record_access("NOPE", true, Some("mcp")).unwrap());
+        assert_eq!(idx.activity(a_id).unwrap(), (2, 1));
+        assert_eq!(hit(a_id).access_count, Some(2));
+        let last_agent: Option<String> = idx
+            .conn
+            .query_row("SELECT last_agent FROM capture_activity WHERE capture_id = ?1", params![a_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last_agent.as_deref(), Some("mcp"));
+        assert!(idx.record_access(c_id, false, None).unwrap());
+        let map = idx.activity_map().unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[a_id.as_str()], (2, 1));
+        assert!(!std::fs::read_to_string(paths.root.join(&a.rel_path)).unwrap().contains("access"));
+
+        // Reindex rebuilds links from Markdown and keeps activity for surviving captures.
+        idx.conn.execute("DELETE FROM capture_links", []).unwrap();
+        assert!(idx.links_for_capture(a_id).unwrap().is_empty());
+        std::fs::remove_file(paths.root.join(&c.rel_path)).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        assert_eq!(idx.links_for_capture(a_id).unwrap().len(), 2);
+        assert_eq!(idx.activity(a_id).unwrap(), (2, 1));
+        assert_eq!(idx.activity(c_id).unwrap(), (0, 0), "activity of a capture gone from disk is pruned");
+        assert_eq!(idx.activity_map().unwrap().len(), 1);
+
+        // Deleting the link target drops the incoming row; deleting the source drops the rest.
+        idx.delete_capture(b_id).unwrap();
+        assert_eq!(idx.links_for_capture(a_id).unwrap().len(), 1);
+        idx.delete_capture(a_id).unwrap();
+        let rows: i64 = idx.conn.query_row("SELECT COUNT(*) FROM capture_links", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        assert!(idx.activity_map().unwrap().is_empty());
+
+        // Self-links never reach the table.
+        let mut selfish = grouped(&paths, "Loop", "inbox", None, None, vec![]);
+        selfish.frontmatter.links.push(to(&selfish.frontmatter.id, LinkTargetKind::Capture, LinkSource::User));
+        idx.upsert_capture(&selfish).unwrap();
+        assert!(idx.links_for_capture(&selfish.frontmatter.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_prefix_and_media_category_filter_and_search() {
+        let (_tmp, paths) = vault();
+        let hooks = grouped(&paths, "Hook list", "video-editing", Some("storytelling/hooks"), Some("tweet"), vec![]);
+        let story = grouped(&paths, "Story arcs", "video-editing", Some("storytelling"), Some("diagram"), vec![]);
+        let other = grouped(&paths, "Story tellingness", "video-editing", Some("storytelling-extra"), None, vec![]);
+        let _none = grouped(&paths, "Loose", "video-editing", None, Some("tweet"), vec![]);
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        let ids = |f: CaptureFilter| -> Vec<String> {
+            let mut v: Vec<String> = idx.list_filtered(&f).unwrap().into_iter().map(|h| h.id).collect();
+            v.sort();
+            v
+        };
+        let mut want = vec![hooks.frontmatter.id.clone(), story.frontmatter.id.clone()];
+        want.sort();
+        assert_eq!(ids(CaptureFilter { group_prefix: Some("Storytelling".into()), ..Default::default() }), want);
+        assert_eq!(
+            ids(CaptureFilter { group_prefix: Some("storytelling/hooks".into()), ..Default::default() }),
+            vec![hooks.frontmatter.id.clone()]
+        );
+        assert_eq!(
+            ids(CaptureFilter { group_prefix: Some("storytelling-extra".into()), ..Default::default() }),
+            vec![other.frontmatter.id.clone()]
+        );
+        assert!(ids(CaptureFilter { group_prefix: Some("../x".into()), ..Default::default() }).is_empty());
+        assert_eq!(ids(CaptureFilter { media_category: Some("TWEET".into()), ..Default::default() }).len(), 2);
+        assert_eq!(
+            ids(CaptureFilter {
+                group_prefix: Some("storytelling".into()),
+                media_category: Some("tweet".into()),
+                ..Default::default()
+            }),
+            vec![hooks.frontmatter.id.clone()]
+        );
+        // Group and media category are searchable words.
+        let filter = CaptureFilter { group_prefix: Some("storytelling".into()), ..Default::default() };
+        assert_eq!(idx.search_filtered("diagram", &filter).unwrap()[0].id, story.frontmatter.id);
+        assert_eq!(idx.search("hooks", None, None, 5).unwrap()[0].id, hooks.frontmatter.id);
+    }
+
+    #[test]
+    fn related_captures_and_auto_link_candidates_from_vectors() {
+        let (_tmp, paths) = vault();
+        let x = grouped(&paths, "Retention hook", "video-editing", None, None, vec![]);
+        let y = grouped(&paths, "Onboarding hook", "building", None, None, vec![]);
+        let z = grouped(&paths, "Jump cuts", "video-editing", None, None, vec![]);
+        let w = grouped(&paths, "Sourdough", "personal", None, None, vec![]);
+        let near = grouped(&paths, "Barely cross", "agency", None, None, vec![]);
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        let id = |c: &CaptureItem| c.frontmatter.id.clone();
+        hand_embed(&idx, &id(&x), &[1.0, 0.0, 0.0]);
+        hand_embed(&idx, &id(&y), &[0.98, 0.198_99, 0.0]);
+        hand_embed(&idx, &id(&z), &[0.9, 0.435_89, 0.0]);
+        hand_embed(&idx, &id(&w), &[0.0, 0.0, 1.0]);
+        // Cross-area but under floor + 0.03: not strong enough for an auto link.
+        hand_embed(&idx, &id(&near), &[0.51, 0.860_17, 0.0]);
+
+        let auto = idx.auto_link_candidates(&id(&x), "hand", 0.5, 4).unwrap();
+        let targets: Vec<&str> = auto.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, vec![id(&y).as_str(), id(&z).as_str()]);
+        assert!(auto.iter().all(|l| l.source == LinkSource::Auto && l.target_kind == LinkTargetKind::Capture));
+        assert!((auto[0].weight - 0.98).abs() < 1e-3);
+        assert_eq!(auto[0].reason.as_deref(), Some("similar idea in building"));
+        assert_eq!(auto[1].reason.as_deref(), Some("similar capture"));
+        assert_eq!(idx.auto_link_candidates(&id(&x), "hand", 0.5, 1).unwrap()[0].target, id(&y));
+        assert!(idx.auto_link_candidates(&id(&x), "other-model", 0.5, 4).unwrap().is_empty());
+        assert!(idx.auto_link_candidates("NOPE", "hand", 0.5, 4).unwrap().is_empty());
+
+        // Explicit links rank first; semantic neighbors follow by similarity; floor applies.
+        let mut xi = x.clone();
+        xi.frontmatter.links.push(to(&id(&w), LinkTargetKind::Capture, LinkSource::User));
+        idx.upsert_capture(&xi).unwrap();
+        let related = idx.related_captures(&id(&x), Some("hand"), 0.5, 8).unwrap();
+        let order: Vec<&str> = related.iter().map(|r| r.hit.id.as_str()).collect();
+        assert_eq!(order, vec![id(&w).as_str(), id(&y).as_str(), id(&z).as_str(), id(&near).as_str()]);
+        assert!(related[0].explicit_link.is_some() && related[0].similarity.is_none());
+        assert!((related[1].similarity.unwrap() - 0.98).abs() < 1e-3);
+        // Linked from either side counts as explicit, and is skipped by auto-linking.
+        assert_eq!(idx.related_captures(&id(&w), None, 0.5, 8).unwrap()[0].hit.id, id(&x));
+        let mut yi = y.clone();
+        yi.frontmatter.links.push(to(&id(&x), LinkTargetKind::Capture, LinkSource::Agent));
+        idx.upsert_capture(&yi).unwrap();
+        let auto: Vec<String> = idx.auto_link_candidates(&id(&x), "hand", 0.5, 4).unwrap().into_iter().map(|l| l.target).collect();
+        assert_eq!(auto, vec![id(&z)]);
+
+        // No model: explicit links only. Archived captures drop out. Limit applies.
+        let explicit = idx.related_captures(&id(&x), None, 0.5, 8).unwrap();
+        assert_eq!(explicit.iter().map(|r| r.hit.id.clone()).collect::<Vec<_>>(), vec![id(&w), id(&y)]);
+        let mut zi = z.clone();
+        zi.frontmatter.status = "archived".into();
+        idx.upsert_capture(&zi).unwrap();
+        let related = idx.related_captures(&id(&x), Some("hand"), 0.5, 3).unwrap();
+        assert_eq!(related.len(), 3);
+        assert!(related.iter().all(|r| r.hit.id != id(&z)));
+    }
+
+    #[test]
+    fn auto_links_merge_into_markdown_without_touching_user_links() {
+        let (_tmp, paths) = vault();
+        let x = grouped(&paths, "Retention hook", "video-editing", None, None, vec![]);
+        let y = grouped(&paths, "Onboarding hook", "building", None, None, vec![]);
+        let z = grouped(&paths, "Jump cuts", "video-editing", None, None, vec![]);
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        let (xi, yi, zi) = (x.frontmatter.id.clone(), y.frontmatter.id.clone(), z.frontmatter.id.clone());
+        hand_embed(&idx, &xi, &[1.0, 0.0]);
+        hand_embed(&idx, &yi, &[0.98, 0.198_99]);
+        hand_embed(&idx, &zi, &[0.9, 0.435_89]);
+        crate::link_capture(&paths, &idx, &xi, CaptureLink { weight: 0.4, ..to(&zi, LinkTargetKind::Capture, LinkSource::User) })
+            .unwrap()
+            .unwrap();
+
+        let updated = crate::apply_auto_links(&paths, &idx, &xi, "hand", 0.5).unwrap().unwrap();
+        let links = &updated.frontmatter.links;
+        assert_eq!(links.len(), 2);
+        assert_eq!((links[0].target.as_str(), links[0].source, links[0].weight), (zi.as_str(), LinkSource::User, 0.4));
+        assert_eq!((links[1].target.as_str(), links[1].source), (yi.as_str(), LinkSource::Auto));
+        // Links do not feed the embedding: the vector stays current, nothing re-embeds.
+        assert!(idx.embedding_job(&xi, "hand").unwrap().is_none());
+        // A second pass changes nothing.
+        assert!(crate::apply_auto_links(&paths, &idx, &xi, "hand", 0.5).unwrap().is_none());
+        let on_disk = engram_core::read_capture_by_id(&paths, &xi).unwrap().unwrap();
+        assert_eq!(on_disk.frontmatter.links, updated.frontmatter.links);
+
+        // Unlinking from the other end removes the stored link.
+        let (_, changed) = crate::unlink_capture(&paths, &idx, &yi, &xi, None).unwrap().unwrap();
+        assert_eq!(changed, vec![xi.clone()]);
+        assert!(idx.links_for_capture(&yi).unwrap().is_empty());
+        let (_, changed) = crate::unlink_capture(&paths, &idx, &yi, &xi, None).unwrap().unwrap();
+        assert!(changed.is_empty());
+        assert!(crate::resolve_link_target(&idx, &xi, to(&xi, LinkTargetKind::Capture, LinkSource::User)).is_err());
+        assert!(crate::resolve_link_target(&idx, &xi, to("NOPE", LinkTargetKind::Capture, LinkSource::User)).is_err());
+        let prefix = &yi[..yi.len() - 2];
+        assert_eq!(crate::resolve_link_target(&idx, &xi, to(prefix, LinkTargetKind::Capture, LinkSource::User)).unwrap().target, yi);
+    }
+
+    #[test]
+    fn brain_graph_from_index_grows_with_access() {
+        let (_tmp, paths) = vault();
+        let b = grouped(&paths, "Pricing grid", "building", None, None, vec![]);
+        let a = grouped(
+            &paths,
+            "Cold open",
+            "video-editing",
+            Some("storytelling/hooks"),
+            None,
+            vec![to(&b.frontmatter.id, LinkTargetKind::Capture, LinkSource::User)],
+        );
+        let mut gone = grouped(&paths, "Archived", "video-editing", None, None, vec![]);
+        gone.frontmatter.status = "archived".into();
+        engram_core::save_capture_item(&paths, &gone).unwrap();
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        let spaces = engram_core::default_spaces();
+        let opts = crate::BrainGraphOptions::default();
+        let graph = |root: &str| idx.brain_graph(&spaces, &crate::BrainRoot::parse(root).unwrap(), &opts).unwrap();
+
+        let before = graph("brain").unwrap();
+        assert_eq!(before.total_captures, 2);
+        assert_eq!(before.total_links, 1);
+        let maturity = |g: &engram_protocol::BrainGraph, id: &str| g.nodes.iter().find(|n| n.id == id).unwrap().maturity;
+        idx.record_access(&a.frontmatter.id, true, Some("mcp")).unwrap();
+        let after = graph("brain").unwrap();
+        assert!(maturity(&after, &a.frontmatter.id) > maturity(&before, &a.frontmatter.id));
+        assert_eq!(after.nodes.iter().find(|n| n.id == a.frontmatter.id).unwrap().agent_reads, 1);
+        assert_eq!(graph("brain").unwrap(), after);
+
+        let space = graph("space:video-editing").unwrap();
+        assert_eq!(space.nodes.len(), 1);
+        assert_eq!(space.nodes[0].id, "group:video-editing/storytelling");
+        assert_eq!(space.cross_area_anchors[0].space, "building");
+        let hooks = graph("group:video-editing/storytelling/hooks").unwrap();
+        assert_eq!(hooks.nodes[0].id, a.frontmatter.id);
+        assert!(graph("group:video-editing/nothing").is_none());
     }
 
     /// Real on-device inference through Apple's `NLContextualEmbedding`.

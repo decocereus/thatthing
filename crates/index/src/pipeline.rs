@@ -7,11 +7,13 @@ use crate::sqlite::BrainIndex;
 use anyhow::Result;
 use engram_core::{
     capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
-    extract_domain, extract_url_from_content, load_capture_file, read_capture_by_id,
-    refresh_derived_metadata, sanitize_attachment_ext, save_capture_item, write_capture,
-    write_capture_with_status, VaultPaths,
+    extract_domain, extract_url_from_content, load_capture_file, merge_links, read_capture_by_id,
+    refresh_derived_metadata, remove_link, sanitize_attachment_ext, sanitize_link, save_capture_item,
+    write_capture, write_capture_with_status, VaultPaths,
 };
-use engram_protocol::{CaptureItem, CaptureRequest, CaptureType, EngramConfig, SearchHit};
+use engram_protocol::{
+    CaptureItem, CaptureLink, CaptureRequest, CaptureType, EngramConfig, LinkTargetKind, SearchHit,
+};
 use std::time::Duration;
 
 /// `enrichment_status` values.
@@ -245,6 +247,117 @@ where
         index.upsert_capture(&item)?;
     }
     Ok(Some(item))
+}
+
+/// Most `auto` links one capture gets from a single auto-link pass.
+pub const MAX_AUTO_LINKS: usize = 4;
+
+/// Check and clean a link before saving it on `source_id`: a capture target must be an indexed
+/// capture other than `source_id` (a unique id prefix is expanded to the full id).
+pub fn resolve_link_target(index: &BrainIndex, source_id: &str, link: CaptureLink) -> Result<CaptureLink, String> {
+    let mut link = sanitize_link(link).ok_or("link target is empty")?;
+    if link.target_kind == LinkTargetKind::Capture {
+        link.target = index
+            .resolve_id(&link.target)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| format!("target capture not found: {}", link.target))?;
+        if link.target == source_id {
+            return Err("a capture cannot link to itself".into());
+        }
+    }
+    Ok(link)
+}
+
+/// Add or update one link on capture `source_id` (precedence as in [`merge_links`]).
+/// Returns the capture and whether its links changed, or `None` when it no longer exists.
+pub fn link_capture(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    source_id: &str,
+    link: CaptureLink,
+) -> Result<Option<(CaptureItem, bool)>> {
+    let mut changed = false;
+    let item = update_capture(paths, index, source_id, |item| {
+        if link.target_kind == LinkTargetKind::Capture && link.target.trim() == item.frontmatter.id {
+            return Ok(false);
+        }
+        changed = merge_links(&mut item.frontmatter.links, vec![link.clone()]);
+        Ok(changed)
+    })?;
+    Ok(item.map(|i| (i, changed)))
+}
+
+/// Remove the link between capture `source_id` and `target` (`kind` `None` matches either kind).
+/// Resolves unique capture-ID prefixes and removes matching links from BOTH ends if a bidirectional
+/// pair (`A -> B` and `B -> A`) exists.
+/// Returns the source capture and the ids of captures whose links changed (empty when no link
+/// matched), or `None` when the source capture no longer exists.
+pub fn unlink_capture(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    source_id: &str,
+    target: &str,
+    kind: Option<LinkTargetKind>,
+) -> Result<Option<(CaptureItem, Vec<String>)>> {
+    let resolved_other = if kind != Some(LinkTargetKind::Space) {
+        index.resolve_id(target)?
+    } else {
+        None
+    };
+    let mut removed = false;
+    let Some(item) = update_capture(paths, index, source_id, |item| {
+        if let Some(other) = resolved_other.as_deref() {
+            removed |= remove_link(&mut item.frontmatter.links, other, kind);
+        }
+        if resolved_other.as_deref() != Some(target) {
+            removed |= remove_link(&mut item.frontmatter.links, target, kind);
+        }
+        Ok(removed)
+    })?
+    else {
+        return Ok(None);
+    };
+    let source_id = item.frontmatter.id.clone();
+    let mut changed = Vec::new();
+    if removed {
+        changed.push(source_id.clone());
+    }
+    if let Some(other) = resolved_other.filter(|t| *t != source_id) {
+        let mut back = false;
+        update_capture(paths, index, &other, |o| {
+            back = remove_link(&mut o.frontmatter.links, &source_id, Some(LinkTargetKind::Capture));
+            Ok(back)
+        })?;
+        if back {
+            changed.push(other);
+        }
+    }
+    Ok(Some((item, changed)))
+}
+
+/// Tier 1 offline auto-linking: merge up to [`MAX_AUTO_LINKS`] embedding neighbors of
+/// `capture_id` into its links as `auto` links. `user` and `agent` links are never touched.
+/// Returns the capture only when its links changed.
+pub fn apply_auto_links(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    capture_id: &str,
+    model: &str,
+    floor: f32,
+) -> Result<Option<CaptureItem>> {
+    let candidates = index.auto_link_candidates(capture_id, model, floor, MAX_AUTO_LINKS)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut changed = false;
+    let item = update_capture(paths, index, capture_id, |item| {
+        if item.frontmatter.status == "archived" {
+            return Ok(false);
+        }
+        changed = merge_links(&mut item.frontmatter.links, candidates);
+        Ok(changed)
+    })?;
+    Ok(item.filter(|_| changed))
 }
 
 /// Permanently delete a capture's files and SQLite index row under the same per-capture write lock

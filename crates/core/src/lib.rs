@@ -10,10 +10,10 @@ pub use adapters::{
 pub use captures::{
     capture_write_lock, clean_ocr_text, count_words, delete_capture_by_id, derive_summary,
     derive_title, detect_capture_type, extract_domain, extract_url_from_content, first_sentences,
-    has_ocr_section, is_auxiliary_capture_file, list_captures, load_capture_file, merge_ocr_text,
-    normalize_url_for_dedup, parse_capture_markdown, read_capture_by_id,
-    refresh_derived_metadata, remove_capture_files_unlocked, render_capture_markdown,
-    sanitize_attachment_ext, save_capture_item, slugify, split_intent_hashtags, write_capture,
+    has_ocr_section, is_auxiliary_capture_file, list_captures, load_capture_file, merge_links,
+    merge_ocr_text, normalize_group_path, normalize_media_category, normalize_url_for_dedup, parse_capture_markdown, read_capture_by_id,
+    refresh_derived_metadata, remove_capture_files_unlocked, remove_link, render_capture_markdown,
+    sanitize_attachment_ext, sanitize_link, save_capture_item, slugify, split_intent_hashtags, write_capture,
     write_capture_with_status, OCR_HEADING,
 };
 pub use config::{
