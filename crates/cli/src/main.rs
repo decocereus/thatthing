@@ -26,7 +26,7 @@ use engram_index::{
     apply_enrichment_to_item, build_classifier, capture_with_enrichment,
     capture_without_enrichment, enrich_capture_by_id, enrich_url, enrichment_target,
     initial_capture_type, preview_url, update_capture, update_loaded_capture, BrainIndex,
-    CaptureFilter, ClassifyInput, LocalClassifier, ENRICHMENT_PENDING,
+    CaptureFilter, ClassifyInput, LocalClassifier, SemanticEngine, ENRICHMENT_PENDING,
 };
 use engram_mcp::{apply_capture_edits, McpServer};
 use engram_protocol::{
@@ -38,7 +38,7 @@ use engram_sync::SyncEngine;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex, Semaphore};
 use tower_http::cors::CorsLayer;
@@ -343,12 +343,24 @@ async fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let (paths, _cfg) = load_or_init_config(&vault_root)?;
-            let idx = BrainIndex::open(&paths.index_db)?;
-            if idx.count()? == 0 {
-                let _ = idx.reindex_from_vault(&paths);
-            }
-            let hits = idx.search_filtered(
+            let (paths, cfg) = load_or_init_config(&vault_root)?;
+            let has_embeddings = {
+                let idx = BrainIndex::open(&paths.index_db)?;
+                if idx.count()? == 0 {
+                    let _ = idx.reindex_from_vault(&paths);
+                }
+                idx.has_any_embeddings()?
+            };
+            let engine = match query.trim().is_empty() || !has_embeddings {
+                true => None,
+                false => load_semantic(&cfg).await,
+            };
+            let vector = match &engine {
+                Some(e) => e.query_vector_within(&query, CLI_EMBED_TIMEOUT).await,
+                None => None,
+            };
+            let semantic = engine.as_deref().zip(vector.as_deref()).map(|(e, v)| e.semantic_query(v));
+            let hits = BrainIndex::open(&paths.index_db)?.search_hybrid(
                 &query,
                 &CaptureFilter {
                     space,
@@ -357,6 +369,7 @@ async fn main() -> Result<()> {
                     limit,
                     ..Default::default()
                 },
+                semantic,
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
@@ -417,10 +430,19 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Reindex => {
-            let (paths, _cfg) = load_or_init_config(&vault_root)?;
-            let idx = BrainIndex::open(&paths.index_db)?;
-            let n = idx.reindex_from_vault(&paths)?;
+            let (paths, cfg) = load_or_init_config(&vault_root)?;
+            let n = BrainIndex::open(&paths.index_db)?.reindex_from_vault(&paths)?;
             println!("Reindexed {n} capture(s) into {}", paths.index_db.display());
+            if let Some(engine) = load_semantic(&cfg).await {
+                let model = engine.model_id();
+                match engine.backfill(&paths.index_db).await {
+                    Ok(written) => {
+                        let total = BrainIndex::open(&paths.index_db)?.embedding_count(model)?;
+                        println!("Embedded {written} capture(s) with {model} ({total}/{n} have embeddings)");
+                    }
+                    Err(e) => eprintln!("Embedding skipped: {e:#}"),
+                }
+            }
         }
         Commands::Enrich { reclassify } => {
             let (paths, cfg) = load_or_init_config(&vault_root)?;
@@ -534,6 +556,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Load the configured embedder on a blocking thread (Apple's model takes a moment).
+async fn load_semantic(cfg: &engram_protocol::EngramConfig) -> Option<Arc<SemanticEngine>> {
+    let embeddings = cfg.embeddings.clone();
+    tokio::task::spawn_blocking(move || SemanticEngine::from_config(&embeddings))
+        .await
+        .ok()
+        .flatten()
+}
+
 async fn perform_capture(vault_root: &PathBuf, req: CaptureRequest) -> Result<CaptureItem> {
     let (paths, cfg) = load_or_init_config(vault_root)?;
     Ok(capture_with_enrichment(&paths, &cfg, req).await?.item)
@@ -551,6 +582,8 @@ fn build_status(paths: &VaultPaths, cfg: &engram_protocol::EngramConfig, idx: &B
         sync: sync.status_summary(cfg),
         pinned_count: idx.pinned_count().unwrap_or(0),
         type_counts: idx.type_counts().unwrap_or_default(),
+        embedding_model: None,
+        embedded_count: None,
     }
 }
 
@@ -645,6 +678,11 @@ fn print_scan_report(report: &engram_protocol::ScanReport) {
 
 /// Background URL enrichments allowed to run at once, so a bulk drop can't flood the machine.
 const MAX_BACKGROUND_ENRICHMENTS: usize = 4;
+/// Searches fall back to lexical-only if the query cannot be embedded this fast
+/// (e.g. an unreachable Ollama/OpenAI endpoint).
+const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// The one-shot CLI can wait longer, e.g. for a local Ollama model to load.
+const CLI_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Events buffered per `GET /api/events` subscriber before a slow one is told to refresh.
 const EVENT_BUFFER: usize = 128;
@@ -715,6 +753,8 @@ struct DaemonState {
     vault_key: Arc<Mutex<Option<VaultKey>>>,
     enrich_slots: Arc<Semaphore>,
     events: EventBus,
+    /// Semantic embedder, set once it has loaded in the background. Empty means lexical-only.
+    semantic: Arc<OnceLock<Arc<SemanticEngine>>>,
 }
 
 impl DaemonState {
@@ -724,7 +764,54 @@ impl DaemonState {
             vault_key: Arc::new(Mutex::new(vault_key)),
             enrich_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_ENRICHMENTS)),
             events: EventBus::new(),
+            semantic: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn semantic(&self) -> Option<Arc<SemanticEngine>> {
+        self.semantic.get().cloned()
+    }
+
+    /// Load the configured embedder off the async workers, then embed whatever is missing or
+    /// stale. Searches stay lexical until it is ready; capture saves never wait on it.
+    fn init_semantic(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let Ok((paths, cfg)) = load_or_init_config(&state.vault_root) else {
+                return;
+            };
+            let loaded = tokio::task::spawn_blocking(move || SemanticEngine::from_config(&cfg.embeddings)).await;
+            let Ok(Some(engine)) = loaded else {
+                tracing::info!("semantic search disabled; using lexical + fuzzy search");
+                return;
+            };
+            if state.semantic.set(engine.clone()).is_err() {
+                return;
+            }
+            let started = std::time::Instant::now();
+            match engine.backfill(&paths.index_db).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(
+                    "embedded {n} capture(s) with {} in {:?}",
+                    engine.model_id(),
+                    started.elapsed()
+                ),
+                Err(e) => tracing::warn!("embedding backfill stopped: {e:#}"),
+            }
+        });
+    }
+
+    /// Embed one capture in the background if its vector is missing or stale. Never blocks.
+    fn queue_embedding(&self, id: String) {
+        let Some(engine) = self.semantic() else {
+            return;
+        };
+        let index_db = VaultPaths::from_root(&self.vault_root).index_db;
+        tokio::spawn(async move {
+            if let Err(e) = engine.embed_capture(&index_db, &id).await {
+                tracing::debug!("could not embed capture {id}: {e:#}");
+            }
+        });
     }
 
     fn emit(&self, kind: DaemonEventKind, id: Option<String>) {
@@ -742,7 +829,7 @@ impl DaemonState {
     fn spawn_enrichment(&self, id: String) {
         let slots = self.enrich_slots.clone();
         let vault_root = self.vault_root.clone();
-        let events = self.events.clone();
+        let state = self.clone();
         tokio::spawn(async move {
             let Ok(_slot) = slots.acquire_owned().await else {
                 return;
@@ -776,7 +863,8 @@ impl DaemonState {
                         "background enrichment of {id}: {:?}",
                         item.frontmatter.enrichment_status
                     );
-                    events.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id));
+                    state.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id.clone()));
+                    state.queue_embedding(item.frontmatter.id);
                 }
                 Ok(None) => tracing::debug!("capture {id} was deleted before enrichment finished"),
                 Err(e) => tracing::warn!("background enrichment of {id} failed: {e:#}"),
@@ -798,6 +886,7 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
     };
 
     let state = DaemonState::new(vault_root.clone(), initial_key);
+    state.init_semantic();
 
     // Finish enrichments a previous daemon run left pending (skipping archived items).
     for item in list_captures(&paths)? {
@@ -809,7 +898,7 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
     }
 
     // Keep the SQLite index live when captures are edited outside Engram (Obsidian, editors, sync).
-    match spawn_capture_watcher(paths.clone(), state.events.clone()) {
+    match spawn_capture_watcher(paths.clone(), state.clone()) {
         Ok(_) => tracing::info!("watching {} for external edits", paths.captures_dir.display()),
         Err(e) => tracing::warn!("capture watcher disabled: {e:#}"),
     }
@@ -882,14 +971,16 @@ fn build_app(state: DaemonState) -> Router {
 // ----------------------------------------------------------------------------
 
 /// Watch `<vault>/captures/` and upsert/remove index rows for externally changed `.md` files,
-/// then tell event subscribers. This is how stdio MCP, CLI, Obsidian, and sync writes reach the
-/// Mac app. The returned debouncer must stay alive; it is leaked into a dedicated thread.
-fn spawn_capture_watcher(paths: VaultPaths, bus: EventBus) -> Result<()> {
+/// then tell event subscribers and refresh embeddings. This is how stdio MCP, CLI, Obsidian, and
+/// sync writes reach the Mac app. The returned debouncer must stay alive; it is leaked into a
+/// dedicated thread. Must be called from inside the Tokio runtime.
+fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Result<()> {
     use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
 
     std::fs::create_dir_all(&paths.captures_dir)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut debouncer = new_debouncer(std::time::Duration::from_millis(400), tx)?;
+    let runtime = tokio::runtime::Handle::current();
     debouncer
         .watcher()
         .watch(&paths.captures_dir, RecursiveMode::Recursive)?;
@@ -898,6 +989,8 @@ fn spawn_capture_watcher(paths: VaultPaths, bus: EventBus) -> Result<()> {
         .name("engram-capture-watcher".into())
         .spawn(move || {
             let _keep_alive = debouncer;
+            let _runtime = runtime.enter();
+            let bus = &state.events;
             let idx = match BrainIndex::open(&paths.index_db) {
                 Ok(i) => i,
                 Err(e) => {
@@ -916,7 +1009,8 @@ fn spawn_capture_watcher(paths: VaultPaths, bus: EventBus) -> Result<()> {
                             match sync_capture_path(&paths, &idx, &ev.path) {
                                 Ok(PathChange::Ignored) => {}
                                 Ok(PathChange::Upserted(id)) => {
-                                    bus.emit(DaemonEventKind::CaptureUpdated, Some(id));
+                                    bus.emit(DaemonEventKind::CaptureUpdated, Some(id.clone()));
+                                    state.queue_embedding(id);
                                 }
                                 Ok(PathChange::Removed(ids)) if ids.is_empty() => {
                                     bus.emit(DaemonEventKind::CaptureDeleted, None);
@@ -1094,9 +1188,13 @@ async fn api_events(
 }
 
 async fn api_status(State(st): State<DaemonState>) -> ApiResult<DaemonStatus> {
-
     let (paths, cfg, idx) = open_vault(&st)?;
-    Ok(Json(build_status(&paths, &cfg, &idx)))
+    let mut status = build_status(&paths, &cfg, &idx);
+    if let Some(engine) = st.semantic() {
+        status.embedded_count = Some(idx.embedding_count(engine.model_id())?);
+        status.embedding_model = Some(engine.model_id().to_string());
+    }
+    Ok(Json(status))
 }
 
 async fn api_scan(State(st): State<DaemonState>) -> ApiResult<engram_protocol::ScanReport> {
@@ -1155,8 +1253,14 @@ async fn api_search(
     State(st): State<DaemonState>,
     Query(p): Query<SearchParams>,
 ) -> ApiResult<Vec<SearchHit>> {
+    let engine = st.semantic().filter(|_| !p.q.trim().is_empty());
+    let vector = match &engine {
+        Some(e) => e.query_vector_within(&p.q, SEARCH_EMBED_TIMEOUT).await,
+        None => None,
+    };
+    let semantic = engine.as_deref().zip(vector.as_deref()).map(|(e, v)| e.semantic_query(v));
     let (_paths, _cfg, idx) = open_vault(&st)?;
-    Ok(Json(idx.search_filtered(&p.q, &p.filter())?))
+    Ok(Json(idx.search_hybrid(&p.q, &p.filter(), semantic)?))
 }
 
 async fn api_get_capture(
@@ -1190,6 +1294,7 @@ async fn api_patch_capture(
     }
     if changed {
         st.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+        st.queue_embedding(item.frontmatter.id.clone());
     }
     Ok(Json(item))
 }
@@ -1218,6 +1323,7 @@ async fn api_enrich_capture(
         .await?
         .ok_or_else(|| ApiError::not_found("capture"))?;
     st.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id.clone()));
+    st.queue_embedding(item.frontmatter.id.clone());
     Ok(Json(item))
 }
 
@@ -1249,6 +1355,7 @@ async fn api_capture(
         }
     })?;
     st.emit(DaemonEventKind::CaptureCreated, Some(outcome.item.frontmatter.id.clone()));
+    st.queue_embedding(outcome.item.frontmatter.id.clone());
     if outcome.item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING) {
         st.spawn_enrichment(outcome.item.frontmatter.id.clone());
     }
@@ -1356,25 +1463,32 @@ async fn api_delete_space(
     let before = cfg.spaces.len();
     cfg.spaces.retain(|s| s.slug != slug);
     let idx = BrainIndex::open(&paths.index_db)?;
-    let mut moved = 0usize;
+    let mut moved_ids = Vec::new();
     for item in list_captures(&paths)? {
         if item.frontmatter.space != slug {
             continue;
         }
+        let mut did_move = false;
         update_loaded_capture(&paths, &idx, &item, |current| {
             let in_space = current.frontmatter.space == slug;
             if in_space {
                 current.frontmatter.space = "inbox".into();
-                moved += 1;
+                did_move = true;
             }
             Ok(in_space)
         })?;
+        if did_move {
+            moved_ids.push(item.frontmatter.id);
+        }
     }
-    if before == cfg.spaces.len() && moved == 0 {
+    if before == cfg.spaces.len() && moved_ids.is_empty() {
         return Err(ApiError::not_found("space"));
     }
     save_config(&paths, &cfg)?;
     idx.reindex_from_vault(&paths)?;
+    for id in moved_ids {
+        st.queue_embedding(id);
+    }
     st.emit(DaemonEventKind::SpacesChanged, None);
     Ok(Json(idx.space_counts(&cfg.spaces)?))
 }
@@ -1595,7 +1709,7 @@ async fn mcp_http_post(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Response, StatusCode> {
     let session_id = check_mcp_http_auth(&st.vault_root, &headers, &query)?;
-    let server = McpServer::new(st.vault_root.clone());
+    let server = McpServer::new(st.vault_root.clone()).with_semantic(st.semantic());
 
     match server.handle_value(payload).await {
         Some(reply) => {

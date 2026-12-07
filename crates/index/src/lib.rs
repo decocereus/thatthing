@@ -1,4 +1,5 @@
 pub mod classifier;
+pub mod embed;
 pub mod enrich;
 mod hybrid;
 pub mod pipeline;
@@ -14,4 +15,9 @@ pub use pipeline::{
     find_duplicate, initial_capture_type, update_capture, update_loaded_capture, CaptureOutcome,
     ENRICHMENT_DONE, ENRICHMENT_FAILED, ENRICHMENT_PENDING,
 };
-pub use sqlite::{BrainIndex, CaptureFilter};
+pub use embed::{
+    build_embedder, embedding_text_and_hash, Embedder, OpenAiCompatEmbedder, SemanticEngine, APPLE_MODEL_ID,
+};
+#[cfg(target_os = "macos")]
+pub use embed::AppleContextualEmbedder;
+pub use sqlite::{BrainIndex, CaptureFilter, PendingEmbedding, SemanticQuery};

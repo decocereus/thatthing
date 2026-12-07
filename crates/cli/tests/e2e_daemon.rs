@@ -1000,3 +1000,111 @@ async fn live_daemon_screenshot_ocr_text_is_searchable() {
     assert_eq!(search_ids(&http, &base, "narwhal").await, vec![second.clone()]);
     assert!(mcp_brain_search(&http, &base, "narwhal seat").await.contains(&second));
 }
+
+/// Real daemon + Apple's on-device `NLContextualEmbedding`: saves stay instant, vectors are
+/// built in the background, and conceptual queries with no shared keywords find the right
+/// capture over `GET /api/search` and Streamable HTTP MCP, while absent words still find nothing.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn live_daemon_semantic_hybrid_search_over_http_and_mcp() {
+    if tokio::task::spawn_blocking(engram_index::AppleContextualEmbedder::load)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        eprintln!("skipping: NLContextualEmbedding assets unavailable on this Mac");
+        return;
+    }
+    let vault = TempDir::new().expect("temp vault");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
+
+    let notes = [
+        "Late night homepage copy draft for SaaS launch",
+        "fast jump cut pacing and audience retention",
+        "Rust async mutex deadlock debugging guide",
+        "Homemade sourdough bread fermentation recipe",
+    ];
+    let mut ids = Vec::new();
+    for note in notes {
+        let started = Instant::now();
+        let saved: Value = http
+            .post(format!("{base}/api/capture"))
+            .json(&json!({ "content": note, "intent": "", "skip_enrich": true }))
+            .send()
+            .await
+            .expect("capture")
+            .error_for_status()
+            .expect("capture 200")
+            .json()
+            .await
+            .expect("capture json");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(300), "capture took {elapsed:?}");
+        ids.push(saved["frontmatter"]["id"].as_str().expect("id").to_string());
+    }
+
+    // Background embedding catches up and is reported by /api/status.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        let status: Value = http
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("status")
+            .json()
+            .await
+            .expect("status json");
+        if status["embedded_count"] == 4 {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "embeddings never caught up: {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status["embedding_model"], "apple-nl-contextual-en-v1");
+    assert_eq!(status["capture_count"], 4);
+
+    for (query, want) in [
+        ("hook viewers in first 3 seconds", 1),
+        ("midnight landing page idea", 0),
+        ("concurrency lock bug in backend code", 2),
+    ] {
+        let started = Instant::now();
+        let hits = search_ids(&http, &base, query).await;
+        eprintln!("GET /api/search {query:?}: {} hit(s) in {:?}", hits.len(), started.elapsed());
+        assert_eq!(hits.first(), Some(&ids[want]), "{query:?} -> {hits:?}");
+        let mcp: Value = serde_json::from_str(&mcp_brain_search(&http, &base, query).await).expect("mcp json");
+        assert_eq!(mcp["results"][0]["id"], ids[want].as_str(), "MCP {query:?}: {mcp}");
+    }
+
+    for absent in ["quokka", "narwhal"] {
+        assert!(search_ids(&http, &base, absent).await.is_empty(), "{absent:?} matched");
+        let mcp = mcp_brain_search(&http, &base, absent).await;
+        let results: Value = serde_json::from_str(&mcp).expect("mcp json");
+        assert_eq!(results["results"], json!([]), "{absent:?} matched over MCP");
+    }
+
+    // An edit refreshes the capture's vector in the background.
+    let patched = http
+        .patch(format!("{base}/api/captures/{}", ids[3]))
+        .json(&json!({
+            "title": "Annual pricing table with three plan tiers",
+            "body": "Annual pricing table with three plan tiers"
+        }))
+        .send()
+        .await
+        .expect("patch");
+    assert!(patched.status().is_success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let hits = search_ids(&http, &base, "subscription cost comparison grid").await;
+        if hits.first() == Some(&ids[3]) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "edited capture never re-embedded: {hits:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

@@ -204,6 +204,9 @@ pub struct EngramConfig {
     pub classifier: ClassifierConfig,
     #[serde(default)]
     pub sync: SyncConfig,
+    /// On-device / OpenAI-compatible semantic embeddings for hybrid search.
+    #[serde(default)]
+    pub embeddings: EmbeddingConfig,
     /// Optional bearer token required by the daemon's Streamable HTTP `/mcp` endpoint (for remote/tunneled MCP clients like Grok Bot).
     #[serde(default)]
     pub mcp_http_token: Option<String>,
@@ -308,6 +311,45 @@ impl Default for ClassifierConfig {
             model: default_jev_model(),
             api_key_env: default_jev_key_env(),
             confidence_threshold: default_confidence_threshold(),
+        }
+    }
+}
+
+/// Semantic embedding settings (`[embeddings]` in `engram.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingConfig {
+    /// `auto` (Apple `NLContextualEmbedding` on macOS 14+ when its assets are installed, else off),
+    /// `apple`, `openai` (any OpenAI-compatible `/v1/embeddings`: Ollama, LM Studio, OpenAI) or `none`.
+    #[serde(default = "default_embedding_provider")]
+    pub provider: String,
+    /// Embeddings URL for the `openai` provider.
+    #[serde(default = "default_embedding_endpoint")]
+    pub endpoint: String,
+    /// Model name for the `openai` provider. The Apple provider reports its own model id.
+    #[serde(default = "default_embedding_model")]
+    pub model: String,
+    /// Optional environment variable holding a bearer key (never store raw keys in config).
+    #[serde(default)]
+    pub api_key_env: String,
+}
+
+fn default_embedding_provider() -> String {
+    "auto".to_string()
+}
+fn default_embedding_endpoint() -> String {
+    "http://127.0.0.1:11434/v1/embeddings".to_string()
+}
+fn default_embedding_model() -> String {
+    "nomic-embed-text".to_string()
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_embedding_provider(),
+            endpoint: default_embedding_endpoint(),
+            model: default_embedding_model(),
+            api_key_env: String::new(),
         }
     }
 }
@@ -625,6 +667,12 @@ pub struct DaemonStatus {
     pub pinned_count: usize,
     #[serde(default)]
     pub type_counts: BTreeMap<String, usize>,
+    /// Active semantic embedding model, when one is loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
+    /// Captures with a current embedding for `embedding_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_count: Option<usize>,
 }
 
 /// What changed in the vault, as broadcast on the daemon's `GET /api/events` stream.

@@ -3,6 +3,8 @@
 //! FTS5 finds candidates fast; this module rescores them by combining the normalized
 //! BM25 score, a token-IDF cosine over weighted fields, character-trigram fuzzy matching
 //! (typos, partial words), a phrase bonus, a pinned boost and a mild recency tie-breaker.
+//! When a query embedding is available, [`admit_semantic`] and [`rrf_fuse`] merge that lexical
+//! ranking with dense cosine similarity through Reciprocal Rank Fusion.
 
 use chrono::{DateTime, Utc};
 use engram_protocol::SearchHit;
@@ -354,6 +356,80 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
     scored
 }
 
+/// RRF smoothing constant: rank differences matter less the larger it is.
+pub(crate) const RRF_K: f64 = 60.0;
+pub(crate) const RRF_LEXICAL_WEIGHT: f64 = 1.0;
+pub(crate) const RRF_SEMANTIC_WEIGHT: f64 = 0.85;
+/// The relative (top-minus-margin) gate only applies once this many captures are embedded.
+pub(crate) const RELATIVE_GATE_MIN_POOL: usize = 3;
+
+/// Semantic candidates that may contribute to fusion, best first.
+///
+/// Below `floor` a similarity is noise for the model, so nothing under it counts. A capture
+/// that also matched lexically needs only the floor. A pure-semantic capture (no lexical or
+/// fuzzy evidence) must additionally be within `margin` of the best similarity in the pool
+/// when the pool has [`RELATIVE_GATE_MIN_POOL`]+ captures, so a broad query cannot pull in
+/// every mediocre capture.
+pub(crate) fn admit_semantic(
+    sims: &[(String, f32)],
+    lexical: &HashSet<&str>,
+    floor: f32,
+    margin: f32,
+) -> Vec<(String, f32)> {
+    let mut finite_count = 0usize;
+    let mut top = f32::NEG_INFINITY;
+    for (_, s) in sims {
+        if s.is_finite() {
+            finite_count += 1;
+            if *s > top {
+                top = *s;
+            }
+        }
+    }
+    let relative = finite_count >= RELATIVE_GATE_MIN_POOL;
+    let mut admitted: Vec<(String, f32)> = sims
+        .iter()
+        .filter(|(id, sim)| {
+            sim.is_finite()
+                && *sim >= floor
+                && (lexical.contains(id.as_str()) || !relative || *sim >= top - margin)
+        })
+        .cloned()
+        .collect();
+    admitted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    admitted
+}
+
+/// Reciprocal Rank Fusion of a lexical ranking and admitted semantic candidates (both best
+/// first): `w_lex / (K + lex_rank) + w_sem / (K + sem_rank)`. Returns ids best first; ties keep
+/// lexical order.
+pub(crate) fn rrf_fuse(lexical: &[String], semantic: &[(String, f32)]) -> Vec<(String, f64)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    let mut add = |id: &String, contribution: f64| {
+        let slot = scores.entry(id.clone()).or_insert_with(|| {
+            order.push(id.clone());
+            0.0
+        });
+        *slot += contribution;
+    };
+    for (rank, id) in lexical.iter().enumerate() {
+        add(id, RRF_LEXICAL_WEIGHT / (RRF_K + (rank + 1) as f64));
+    }
+    for (rank, (id, _)) in semantic.iter().enumerate() {
+        add(id, RRF_SEMANTIC_WEIGHT / (RRF_K + (rank + 1) as f64));
+    }
+    let mut fused: Vec<(String, f64)> = order
+        .into_iter()
+        .map(|id| {
+            let s = scores[&id];
+            (id, s)
+        })
+        .collect();
+    fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    fused
+}
+
 /// A query-focused excerpt: a window around the first body match, else `None`.
 pub(crate) fn focused_snippet(body: &str, plan: &QueryPlan, max_chars: usize) -> Option<String> {
     let lower = body.to_lowercase();
@@ -405,6 +481,53 @@ mod tests {
         assert!(plan.expansions.contains(&"pacing".to_string()));
         assert!(!plan.expansions.contains(&"hook".to_string()));
         assert_eq!(fts_match_expr(&plan).split(" OR ").next(), Some("\"retention\"*"));
+    }
+
+    fn ids(v: &[(String, f64)]) -> Vec<&str> {
+        v.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    fn sims(pairs: &[(&str, f32)]) -> Vec<(String, f32)> {
+        pairs.iter().map(|(id, s)| (id.to_string(), *s)).collect()
+    }
+
+    #[test]
+    fn semantic_gate_rejects_noise_and_vague_matches() {
+        let none = HashSet::new();
+        // Rare absent word: every similarity sits under the floor.
+        let pool = sims(&[("a", 0.685), ("b", 0.62), ("c", 0.678), ("d", 0.62)]);
+        assert!(admit_semantic(&pool, &none, 0.83, 0.045).is_empty());
+
+        // Conceptual match: only the clear winner (and anything close to it) is admitted.
+        let pool = sims(&[("a", 0.877), ("b", 0.818), ("c", 0.81), ("d", 0.766)]);
+        let got = admit_semantic(&pool, &none, 0.83, 0.045);
+        assert_eq!(got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["a"]);
+
+        // Above the floor but far from the best: pure-semantic is dropped, lexical is kept.
+        let pool = sims(&[("a", 0.95), ("b", 0.86), ("c", 0.5)]);
+        assert_eq!(admit_semantic(&pool, &none, 0.83, 0.045).len(), 1);
+        let lex: HashSet<&str> = ["b"].into_iter().collect();
+        let got = admit_semantic(&pool, &lex, 0.83, 0.045);
+        assert_eq!(got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+
+        // Tiny pools only use the floor.
+        let pool = sims(&[("a", 0.95), ("b", 0.86)]);
+        assert_eq!(admit_semantic(&pool, &none, 0.83, 0.045).len(), 2);
+    }
+
+    #[test]
+    fn rrf_rewards_agreement_and_keeps_strong_lexical_first() {
+        let lexical: Vec<String> = vec!["lex-only".into(), "both".into()];
+        let semantic = sims(&[("sem-only", 0.9), ("both", 0.88)]);
+        let fused = rrf_fuse(&lexical, &semantic);
+        assert_eq!(ids(&fused), vec!["both", "lex-only", "sem-only"]);
+
+        // Top lexical match without semantic support still beats the best pure-semantic one.
+        let fused = rrf_fuse(&["lex".to_string()], &sims(&[("sem", 0.99)]));
+        assert_eq!(ids(&fused), vec!["lex", "sem"]);
+        // No lexical evidence at all: semantic order is the ranking.
+        let fused = rrf_fuse(&[], &sims(&[("x", 0.9), ("y", 0.85)]));
+        assert_eq!(ids(&fused), vec!["x", "y"]);
     }
 
     #[test]

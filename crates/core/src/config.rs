@@ -179,6 +179,7 @@ pub fn init_vault(vault_root: impl AsRef<Path>, mounts: Vec<SourceMountConfig>) 
             key_salt_b64: Some(VaultKey::generate_salt_b64()),
             poll_interval_secs: 15,
         },
+        embeddings: Default::default(),
         mcp_http_token: None,
     };
 
