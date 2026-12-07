@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_util::stream;
+use futures_util::{stream, Stream, StreamExt};
 use std::convert::Infallible;
 use uuid::Uuid;
 use clap::{Parser, Subcommand};
@@ -30,7 +30,8 @@ use engram_index::{
 };
 use engram_mcp::{apply_capture_edits, McpServer};
 use engram_protocol::{
-    CaptureItem, CaptureRequest, CaptureType, DaemonStatus, HarnessId, PreviewRequest,
+    CaptureItem, CaptureRequest, CaptureType, DaemonEvent, DaemonEventKind, DaemonStatus,
+    HarnessId, PreviewRequest,
     PreviewResponse, SearchHit, SourceMountConfig, SpaceCount, SpaceDef,
 };
 use engram_sync::SyncEngine;
@@ -38,7 +39,8 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, Semaphore};
+use std::time::Duration;
+use tokio::sync::{broadcast, Mutex, Semaphore};
 use tower_http::cors::CorsLayer;
 
 #[derive(Parser)]
@@ -644,11 +646,75 @@ fn print_scan_report(report: &engram_protocol::ScanReport) {
 /// Background URL enrichments allowed to run at once, so a bulk drop can't flood the machine.
 const MAX_BACKGROUND_ENRICHMENTS: usize = 4;
 
+/// Events buffered per `GET /api/events` subscriber before a slow one is told to refresh.
+const EVENT_BUFFER: usize = 128;
+
+/// Broadcasts vault changes to `GET /api/events` subscribers.
+#[derive(Clone)]
+struct EventBus {
+    tx: broadcast::Sender<DaemonEvent>,
+    /// The last revision sent. Bumped and sent under one lock so subscribers see revisions in order.
+    revision: Arc<std::sync::Mutex<u64>>,
+}
+
+impl EventBus {
+    fn new() -> Self {
+        Self {
+            tx: broadcast::channel(EVENT_BUFFER).0,
+            revision: Arc::new(std::sync::Mutex::new(0)),
+        }
+    }
+
+    fn lock_revision(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.revision.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Send an event to every subscriber. Having no subscribers is not an error.
+    fn emit(&self, kind: DaemonEventKind, id: Option<String>) {
+        let mut revision = self.lock_revision();
+        *revision += 1;
+        let _ = self.tx.send(DaemonEvent { kind, id, revision: *revision });
+    }
+
+    /// Atomically subscribe and snapshot the current revision under one lock so no event
+    /// can slip between the `connected` banner and the first broadcast item.
+    fn subscribe_with_revision(&self) -> (broadcast::Receiver<DaemonEvent>, u64) {
+        let revision = self.lock_revision();
+        (self.tx.subscribe(), *revision)
+    }
+
+    /// Weak handle held by active SSE streams so dropping `EventBus` closes all streams.
+    fn downgrade(&self) -> WeakEventBus {
+        WeakEventBus {
+            tx: self.tx.downgrade(),
+            revision: self.revision.clone(),
+        }
+    }
+}
+
+struct WeakEventBus {
+    tx: broadcast::WeakSender<DaemonEvent>,
+    revision: Arc<std::sync::Mutex<u64>>,
+}
+
+impl WeakEventBus {
+    /// Re-subscribe at the tail and snapshot the current revision atomically, or `None` if closed.
+    fn resubscribe_with_revision(&self) -> Option<(broadcast::Receiver<DaemonEvent>, u64)> {
+        let tx = self.tx.upgrade()?;
+        let revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some((tx.subscribe(), *revision))
+    }
+}
+
 #[derive(Clone)]
 struct DaemonState {
     vault_root: PathBuf,
     vault_key: Arc<Mutex<Option<VaultKey>>>,
     enrich_slots: Arc<Semaphore>,
+    events: EventBus,
 }
 
 impl DaemonState {
@@ -657,13 +723,26 @@ impl DaemonState {
             vault_root,
             vault_key: Arc::new(Mutex::new(vault_key)),
             enrich_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_ENRICHMENTS)),
+            events: EventBus::new(),
         }
     }
+
+    fn emit(&self, kind: DaemonEventKind, id: Option<String>) {
+        self.events.emit(kind, id);
+    }
+
+    fn emit_synced(&self, rep: &engram_sync::SyncCycleReport) {
+        if rep.pulled > 0 || rep.pushed > 0 {
+            self.emit(DaemonEventKind::Synced, None);
+        }
+    }
+
 
     /// Enrich a saved capture in the background, at most `MAX_BACKGROUND_ENRICHMENTS` at a time.
     fn spawn_enrichment(&self, id: String) {
         let slots = self.enrich_slots.clone();
         let vault_root = self.vault_root.clone();
+        let events = self.events.clone();
         tokio::spawn(async move {
             let Ok(_slot) = slots.acquire_owned().await else {
                 return;
@@ -692,10 +771,13 @@ impl DaemonState {
                 Err(e) => Err(e),
             };
             match result {
-                Ok(Some(item)) => tracing::debug!(
-                    "background enrichment of {id}: {:?}",
-                    item.frontmatter.enrichment_status
-                ),
+                Ok(Some(item)) => {
+                    tracing::debug!(
+                        "background enrichment of {id}: {:?}",
+                        item.frontmatter.enrichment_status
+                    );
+                    events.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id));
+                }
                 Ok(None) => tracing::debug!("capture {id} was deleted before enrichment finished"),
                 Err(e) => tracing::warn!("background enrichment of {id} failed: {e:#}"),
             }
@@ -727,7 +809,7 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
     }
 
     // Keep the SQLite index live when captures are edited outside Engram (Obsidian, editors, sync).
-    match spawn_capture_watcher(paths.clone()) {
+    match spawn_capture_watcher(paths.clone(), state.events.clone()) {
         Ok(_) => tracing::info!("watching {} for external edits", paths.captures_dir.display()),
         Err(e) => tracing::warn!("capture watcher disabled: {e:#}"),
     }
@@ -743,8 +825,9 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
                 if let Ok((paths, cfg)) = load_or_init_config(&bg_state.vault_root) {
                     if cfg.sync.enabled {
                         let engine = SyncEngine::new(paths);
-                        if let Err(e) = engine.sync_once(&cfg, &key).await {
-                            tracing::warn!("background sync error: {e}");
+                        match engine.sync_once(&cfg, &key).await {
+                            Ok(rep) => bg_state.emit_synced(&rep),
+                            Err(e) => tracing::warn!("background sync error: {e}"),
                         }
                     }
                 }
@@ -764,6 +847,7 @@ fn local_api_router() -> Router<DaemonState> {
     Router::new()
         .route("/api/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
         .route("/api/status", get(api_status))
+        .route("/api/events", get(api_events))
         .route("/api/scan", get(api_scan))
         .route("/api/spaces", get(api_spaces).post(api_add_space))
         .route("/api/spaces/{slug}", axum::routing::delete(api_delete_space))
@@ -797,9 +881,10 @@ fn build_app(state: DaemonState) -> Router {
 // Live filesystem watcher
 // ----------------------------------------------------------------------------
 
-/// Watch `<vault>/captures/` and upsert/remove index rows for externally changed `.md` files.
-/// The returned debouncer must stay alive; it is leaked into a dedicated thread.
-fn spawn_capture_watcher(paths: VaultPaths) -> Result<()> {
+/// Watch `<vault>/captures/` and upsert/remove index rows for externally changed `.md` files,
+/// then tell event subscribers. This is how stdio MCP, CLI, Obsidian, and sync writes reach the
+/// Mac app. The returned debouncer must stay alive; it is leaked into a dedicated thread.
+fn spawn_capture_watcher(paths: VaultPaths, bus: EventBus) -> Result<()> {
     use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
 
     std::fs::create_dir_all(&paths.captures_dir)?;
@@ -825,8 +910,23 @@ fn spawn_capture_watcher(paths: VaultPaths) -> Result<()> {
                     Ok(events) => {
                         let mut seen = std::collections::BTreeSet::new();
                         for ev in events {
-                            if seen.insert(ev.path.clone()) {
-                                if let Err(e) = sync_capture_path(&paths, &idx, &ev.path) {
+                            if !seen.insert(ev.path.clone()) {
+                                continue;
+                            }
+                            match sync_capture_path(&paths, &idx, &ev.path) {
+                                Ok(PathChange::Ignored) => {}
+                                Ok(PathChange::Upserted(id)) => {
+                                    bus.emit(DaemonEventKind::CaptureUpdated, Some(id));
+                                }
+                                Ok(PathChange::Removed(ids)) if ids.is_empty() => {
+                                    bus.emit(DaemonEventKind::CaptureDeleted, None);
+                                }
+                                Ok(PathChange::Removed(ids)) => {
+                                    for id in ids {
+                                        bus.emit(DaemonEventKind::CaptureDeleted, Some(id));
+                                    }
+                                }
+                                Err(e) => {
                                     tracing::debug!("watcher skipped {}: {e:#}", ev.path.display());
                                 }
                             }
@@ -849,25 +949,40 @@ fn vault_rel_path(paths: &VaultPaths, abs: &std::path::Path) -> Option<String> {
     Some(rel.to_string_lossy().replace('\\', "/"))
 }
 
-/// Reconcile one changed path into the index. Returns what happened, for logs/tests.
-fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &std::path::Path) -> Result<&'static str> {
+/// What `sync_capture_path` did with a changed path.
+#[derive(Debug, PartialEq, Eq)]
+enum PathChange {
+    Ignored,
+    Upserted(String),
+    /// The file is gone. Holds the IDs this call removed from the index; empty when another
+    /// writer (the API, a stdio MCP process) already removed them.
+    Removed(Vec<String>),
+}
+
+/// Reconcile one changed path into the index.
+fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &std::path::Path) -> Result<PathChange> {
     if abs.extension().and_then(|e| e.to_str()) != Some("md") {
-        return Ok("ignored");
+        return Ok(PathChange::Ignored);
     }
     let Some(rel) = vault_rel_path(paths, abs) else {
-        return Ok("ignored");
+        return Ok(PathChange::Ignored);
     };
     if !rel.starts_with("captures/") {
-        return Ok("ignored");
+        return Ok(PathChange::Ignored);
     }
     if !abs.exists() {
+        let mut removed = Vec::new();
         for old_id in idx.ids_for_rel_path(&rel)? {
             let _write = engram_core::capture_write_lock(&old_id);
             if !abs.exists() {
                 idx.delete_capture(&old_id)?;
+                removed.push(old_id);
             }
         }
-        return Ok("removed");
+        if removed.is_empty() && abs.exists() {
+            return Ok(PathChange::Ignored);
+        }
+        return Ok(PathChange::Removed(removed));
     }
     // Probe ID first, then re-read under that capture's write lock so we never overwrite newer
     // state from background enrichment/PATCH or resurrect a concurrently deleted capture.
@@ -876,7 +991,7 @@ fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &std::path::Path
     let _write = engram_core::capture_write_lock(&probe_item.frontmatter.id);
     if !abs.exists() {
         idx.delete_capture(&probe_item.frontmatter.id)?;
-        return Ok("removed");
+        return Ok(PathChange::Removed(vec![probe_item.frontmatter.id]));
     }
     let raw = std::fs::read_to_string(abs)?;
     let item = parse_capture_markdown(&raw, rel.clone())?;
@@ -887,7 +1002,7 @@ fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &std::path::Path
         }
     }
     idx.upsert_capture(&item)?;
-    Ok("upserted")
+    Ok(PathChange::Upserted(item.frontmatter.id))
 }
 
 // ----------------------------------------------------------------------------
@@ -940,7 +1055,46 @@ async fn require_localhost_host(req: Request, next: Next) -> Result<Response, St
     Ok(next.run(req).await)
 }
 
+/// `GET /api/events`: a server-sent event per vault change, starting with `connected`.
+/// A subscriber that falls more than `EVENT_BUFFER` events behind gets `vault_reindexed`
+/// snapped to the latest revision and re-subscribes at the tail so revisions stay monotonic.
+async fn api_events(
+    State(st): State<DaemonState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (rx, current_rev) = st.events.subscribe_with_revision();
+    let weak_bus = st.events.downgrade();
+    let connected = DaemonEvent {
+        kind: DaemonEventKind::Connected,
+        id: None,
+        revision: current_rev,
+    };
+    let live = stream::unfold((rx, weak_bus), |(mut rx, bus)| async move {
+        let event = match rx.recv().await {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let (new_rx, snapped_rev) = bus.resubscribe_with_revision()?;
+                rx = new_rx;
+                DaemonEvent {
+                    kind: DaemonEventKind::VaultReindexed,
+                    id: None,
+                    revision: snapped_rev,
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
+        };
+        Some((event, (rx, bus)))
+    });
+    let events = stream::once(async { connected }).chain(live).map(|event| {
+        Ok(Event::default()
+            .event(event.kind.as_str())
+            .json_data(&event)
+            .expect("DaemonEvent serializes to JSON"))
+    });
+    Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+}
+
 async fn api_status(State(st): State<DaemonState>) -> ApiResult<DaemonStatus> {
+
     let (paths, cfg, idx) = open_vault(&st)?;
     Ok(Json(build_status(&paths, &cfg, &idx)))
 }
@@ -1033,6 +1187,7 @@ async fn api_patch_capture(
     if empty_title {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "title cannot be empty"));
     }
+    st.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
     Ok(Json(item))
 }
 
@@ -1043,6 +1198,7 @@ async fn api_delete_capture(
     let (paths, _cfg, idx) = open_vault(&st)?;
     let item = engram_index::delete_capture_locked(&paths, &idx, &id)?
         .ok_or_else(|| ApiError::not_found("capture"))?;
+    st.emit(DaemonEventKind::CaptureDeleted, Some(item.frontmatter.id.clone()));
     Ok(Json(serde_json::json!({ "deleted": true, "id": item.frontmatter.id })))
 }
 
@@ -1058,6 +1214,7 @@ async fn api_enrich_capture(
     let item = enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id)
         .await?
         .ok_or_else(|| ApiError::not_found("capture"))?;
+    st.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id.clone()));
     Ok(Json(item))
 }
 
@@ -1088,6 +1245,7 @@ async fn api_capture(
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg)
         }
     })?;
+    st.emit(DaemonEventKind::CaptureCreated, Some(outcome.item.frontmatter.id.clone()));
     if outcome.item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING) {
         st.spawn_enrichment(outcome.item.frontmatter.id.clone());
     }
@@ -1179,6 +1337,7 @@ async fn api_add_space(
         description: req.description.trim().to_string(),
     });
     save_config(&paths, &cfg)?;
+    st.emit(DaemonEventKind::SpacesChanged, None);
     let idx = BrainIndex::open(&paths.index_db)?;
     Ok(Json(idx.space_counts(&cfg.spaces)?))
 }
@@ -1213,6 +1372,7 @@ async fn api_delete_space(
     }
     save_config(&paths, &cfg)?;
     idx.reindex_from_vault(&paths)?;
+    st.emit(DaemonEventKind::SpacesChanged, None);
     Ok(Json(idx.space_counts(&cfg.spaces)?))
 }
 
@@ -1296,6 +1456,7 @@ async fn api_sync(
         .sync_once(&cfg, &key)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    st.emit_synced(&rep);
     Ok(Json(rep))
 }
 
@@ -1638,7 +1799,7 @@ mod tests {
 
         let file = paths.captures_dir.join("01EXTERNAL-note.md");
         std::fs::write(&file, "---\nid: 01EXTERNAL\ntype: note\ntitle: Obsidian note\ncaptured_at: 2025-01-01T00:00:00Z\nspace: inbox\nintent: written in obsidian\n---\n\nfirst draft about kerning").unwrap();
-        assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), "upserted");
+        assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), PathChange::Upserted("01EXTERNAL".into()));
         assert_eq!(idx.search("kerning", None, None, 5).unwrap().len(), 1);
 
         std::fs::write(&file, "---\nid: 01EXTERNAL\ntype: note\ntitle: Obsidian note\ncaptured_at: 2025-01-01T00:00:00Z\nspace: inbox\nintent: written in obsidian\npinned: true\n---\n\nsecond draft about ligatures").unwrap();
@@ -1647,12 +1808,84 @@ mod tests {
         assert!(idx.search("ligatures", None, None, 5).unwrap()[0].pinned);
 
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), "removed");
+        assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), PathChange::Removed(vec!["01EXTERNAL".into()]));
         assert_eq!(idx.count().unwrap(), 0);
+        // A second report of the same deletion has nothing left to remove.
+        assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), PathChange::Removed(vec![]));
 
         let other = paths.root.join("engram.toml");
-        assert_eq!(sync_capture_path(&paths, &idx, &other).unwrap(), "ignored");
+        assert_eq!(sync_capture_path(&paths, &idx, &other).unwrap(), PathChange::Ignored);
     }
+
+    /// Reads SSE frames from `body` until `count` non-comment events have arrived.
+    async fn read_sse_events(body: &mut axum::body::BodyDataStream, count: usize) -> Vec<(String, DaemonEvent)> {
+        let mut buf = String::new();
+        let mut events = Vec::new();
+        while events.len() < count {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .expect("SSE event within 5s")
+                .expect("stream still open")
+                .unwrap();
+            buf.push_str(std::str::from_utf8(&chunk).unwrap());
+            while let Some(end) = buf.find("\n\n") {
+                let frame: String = buf.drain(..end + 2).collect();
+                let field = |name: &str| {
+                    frame.lines().find_map(|l| l.strip_prefix(name)).map(str::to_string)
+                };
+                if let (Some(kind), Some(data)) = (field("event: "), field("data: ")) {
+                    events.push((kind, serde_json::from_str(&data).unwrap()));
+                }
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn events_stream_starts_connected_and_recovers_from_lag() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let state = DaemonState::new(VaultPaths::from_root(&cfg.vault_dir).root, None);
+        let app = build_app(state.clone());
+        state.emit(DaemonEventKind::SpacesChanged, None);
+
+        let foreign = HttpRequest::get("/api/events").header("host", "evil.example").body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(foreign).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let req = HttpRequest::get("/api/events").header("host", "127.0.0.1:47821").body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        let mut body = resp.into_body().into_data_stream();
+
+        // Overflow the subscriber's buffer before it reads anything.
+        let total = EVENT_BUFFER as u64 + 10;
+        for i in 0..total {
+            state.emit(DaemonEventKind::CaptureUpdated, Some(format!("cap-{i}")));
+        }
+        let first_two = read_sse_events(&mut body, 2).await;
+        assert_eq!(first_two[0].0, "connected");
+        assert_eq!(
+            first_two[0].1,
+            DaemonEvent { kind: DaemonEventKind::Connected, id: None, revision: 1 }
+        );
+        assert_eq!(first_two[1].0, "vault_reindexed");
+        assert_eq!(first_two[1].1.revision, total + 1);
+
+        // Next emitted event after lag recovery must be strictly monotonic (revision = total + 2).
+        state.emit(DaemonEventKind::CaptureUpdated, Some("cap-fresh".into()));
+        let next = read_sse_events(&mut body, 1).await;
+        assert_eq!(next[0].0, "capture_updated");
+        assert_eq!(next[0].1.id.as_deref(), Some("cap-fresh"));
+        assert_eq!(next[0].1.revision, total + 2);
+
+        // Dropping DaemonState (the only strong Sender) must cleanly terminate the SSE stream.
+        drop(state);
+        let tail = tokio::time::timeout(Duration::from_secs(2), body.next()).await;
+        assert!(tail.is_ok(), "SSE stream should terminate once DaemonState is dropped");
+        assert!(tail.unwrap().is_none(), "expected EOF after EventBus drop");
+    }
+
 
     #[test]
     fn connect_all_only_touches_installed_apps() {

@@ -679,3 +679,176 @@ async fn live_daemon_async_capture_saves_instantly_and_enriches_in_background() 
     assert_eq!(sync_saved["frontmatter"]["title"], SLOW_ARTICLE_TITLE);
     assert!(sync_saved["frontmatter"].get("enrichment_status").is_none());
 }
+
+/// A client of the daemon's `GET /api/events` stream that checks revisions only ever increase.
+struct EventStream {
+    resp: reqwest::Response,
+    buf: String,
+    last_revision: Option<u64>,
+}
+
+impl EventStream {
+    async fn open(base: &str) -> Self {
+        // No overall timeout: the stream stays open for the whole test.
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/api/events"))
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .expect("open event stream")
+            .error_for_status()
+            .expect("event stream 200");
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        Self { resp, buf: String::new(), last_revision: None }
+    }
+
+    /// The next event as `(kind, data)`, or `None` if nothing arrives within `wait`.
+    /// Keep-alive comments are skipped.
+    async fn next_within(&mut self, wait: Duration) -> Option<(String, Value)> {
+        let deadline = Instant::now() + wait;
+        loop {
+            while let Some(end) = self.buf.find("\n\n") {
+                let frame: String = self.buf.drain(..end + 2).collect();
+                let field = |name: &str| frame.lines().find_map(|l| l.strip_prefix(name)).map(str::to_string);
+                let (Some(kind), Some(data)) = (field("event: "), field("data: ")) else {
+                    continue;
+                };
+                let data: Value = serde_json::from_str(&data).expect("event data is JSON");
+                assert_eq!(data["kind"], kind.as_str(), "SSE event name matches its kind");
+                let revision = data["revision"].as_u64().expect("event revision");
+                if let Some(last) = self.last_revision {
+                    assert!(revision > last, "revision went from {last} to {revision} ({kind})");
+                }
+                self.last_revision = Some(revision);
+                return Some((kind, data));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let chunk = tokio::time::timeout(left, self.resp.chunk()).await.ok()?;
+            let chunk = chunk.expect("read event stream").expect("event stream stays open");
+            self.buf.push_str(std::str::from_utf8(&chunk).expect("utf-8 event stream"));
+        }
+    }
+
+    /// Asserts the very next event is `kind` (with `id`, when given) and arrives within `wait`.
+    async fn expect_next(&mut self, kind: &str, id: Option<&str>, wait: Duration) -> Value {
+        let (got, data) = self
+            .next_within(wait)
+            .await
+            .unwrap_or_else(|| panic!("no `{kind}` event within {wait:?}"));
+        assert_eq!(got, kind, "unexpected event {data}");
+        if let Some(id) = id {
+            assert_eq!(data["id"], id, "event for the wrong capture: {data}");
+        }
+        data
+    }
+
+    /// Skips events until `kind` for `id` arrives within `wait`.
+    async fn expect_eventually(&mut self, kind: &str, id: &str, wait: Duration) -> Value {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.next_within(left).await {
+                Some((got, data)) if got == kind && data["id"] == id => return data,
+                Some(_) => {}
+                None => panic!("no `{kind}` event for {id} within {wait:?}"),
+            }
+        }
+    }
+
+    /// Reads until no event arrives for `quiet`, absorbing the file watcher's echoes of earlier writes.
+    async fn drain_until_quiet(&mut self, quiet: Duration) {
+        while self.next_within(quiet).await.is_some() {}
+    }
+}
+
+#[tokio::test]
+async fn live_daemon_streams_vault_changes_over_sse() {
+    // Long enough for the 400ms file watcher debounce to flush its echo of an API write.
+    const QUIET: Duration = Duration::from_millis(800);
+    const REALTIME: Duration = Duration::from_millis(500);
+
+    let vault = TempDir::new().expect("temp vault");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
+    let mock = spawn_slow_article_server().await;
+
+    // 1. The stream opens with `connected` right away.
+    let mut events = EventStream::open(&base).await;
+    let connected = events.expect_next("connected", None, REALTIME).await;
+    assert!(connected["revision"].is_u64());
+    assert!(connected.get("id").is_none());
+
+    // 2. An async capture announces itself as soon as it is saved, then again once enriched.
+    let started = Instant::now();
+    let saved: Value = http
+        .post(format!("{base}/api/capture"))
+        .json(&json!({ "content": format!("{mock}/live"), "intent": "watch live", "async_enrich": true }))
+        .send()
+        .await
+        .expect("async capture")
+        .error_for_status()
+        .expect("async capture 200")
+        .json()
+        .await
+        .expect("async capture json");
+    let id = saved["frontmatter"]["id"].as_str().expect("capture id").to_string();
+    events.expect_next("capture_created", Some(&id), REALTIME).await;
+    assert!(started.elapsed() < REALTIME, "capture_created took {:?}", started.elapsed());
+    events
+        .expect_eventually("capture_enriched", &id, SLOW_ARTICLE_DELAY + Duration::from_secs(3))
+        .await;
+    events.drain_until_quiet(QUIET).await;
+
+    // 3. PATCH, add a space, and DELETE each arrive as the next event, in real time.
+    let started = Instant::now();
+    http.patch(format!("{base}/api/captures/{id}"))
+        .json(&json!({ "title": "Live title" }))
+        .send()
+        .await
+        .expect("patch capture")
+        .error_for_status()
+        .expect("patch 200");
+    events.expect_next("capture_updated", Some(&id), REALTIME).await;
+    assert!(started.elapsed() < REALTIME, "capture_updated took {:?}", started.elapsed());
+    events.drain_until_quiet(QUIET).await;
+
+    let started = Instant::now();
+    http.post(format!("{base}/api/spaces"))
+        .json(&json!({ "name": "Live Space" }))
+        .send()
+        .await
+        .expect("add space")
+        .error_for_status()
+        .expect("add space 200");
+    let spaces = events.expect_next("spaces_changed", None, REALTIME).await;
+    assert!(spaces.get("id").is_none());
+    assert!(started.elapsed() < REALTIME, "spaces_changed took {:?}", started.elapsed());
+    events.drain_until_quiet(QUIET).await;
+
+    let started = Instant::now();
+    http.delete(format!("{base}/api/captures/{id}"))
+        .send()
+        .await
+        .expect("delete capture")
+        .error_for_status()
+        .expect("delete 200");
+    events.expect_next("capture_deleted", Some(&id), REALTIME).await;
+    assert!(started.elapsed() < REALTIME, "capture_deleted took {:?}", started.elapsed());
+    events.drain_until_quiet(QUIET).await;
+
+    // 4. Files written outside the daemon (stdio MCP, the CLI, Obsidian) reach the stream through
+    //    the file watcher.
+    let file = vault.path().join("captures/01OUTSIDE-note.md");
+    std::fs::write(
+        &file,
+        "---\nid: 01OUTSIDE\ntype: note\ntitle: Written elsewhere\ncaptured_at: 2025-01-01T00:00:00Z\n\
+         space: inbox\nintent: from another process\n---\n\nnotes about kerning",
+    )
+    .expect("write external capture");
+    events.expect_eventually("capture_updated", "01OUTSIDE", Duration::from_secs(3)).await;
+    std::fs::remove_file(&file).expect("remove external capture");
+    events.expect_eventually("capture_deleted", "01OUTSIDE", Duration::from_secs(3)).await;
+}

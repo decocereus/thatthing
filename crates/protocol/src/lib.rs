@@ -622,3 +622,43 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub type_counts: BTreeMap<String, usize>,
 }
+
+/// What changed in the vault, as broadcast on the daemon's `GET /api/events` stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonEventKind {
+    /// First event on every stream; `revision` is the daemon's current event revision.
+    Connected,
+    CaptureCreated,
+    CaptureUpdated,
+    CaptureEnriched,
+    CaptureDeleted,
+    SpacesChanged,
+    /// The client may have missed events and should refresh everything.
+    VaultReindexed,
+    Synced,
+}
+
+impl DaemonEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::CaptureCreated => "capture_created",
+            Self::CaptureUpdated => "capture_updated",
+            Self::CaptureEnriched => "capture_enriched",
+            Self::CaptureDeleted => "capture_deleted",
+            Self::SpacesChanged => "spaces_changed",
+            Self::VaultReindexed => "vault_reindexed",
+            Self::Synced => "synced",
+        }
+    }
+}
+
+/// One server-sent event. `revision` increases by one for every change the daemon broadcasts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonEvent {
+    pub kind: DaemonEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub revision: u64,
+}

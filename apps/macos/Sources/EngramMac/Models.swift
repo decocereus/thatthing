@@ -44,6 +44,14 @@ extension Decoder {
 
 // MARK: - Status
 
+/// One event from the daemon's `GET /api/events` stream. `revision` grows by one per vault change.
+struct DaemonEvent: Decodable, Equatable {
+    let kind: String
+    let id: String?
+    let revision: UInt64
+}
+
+
 struct DaemonStatus: Decodable, Equatable {
     let version: String
     let vaultDir: String

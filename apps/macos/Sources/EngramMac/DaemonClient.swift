@@ -32,13 +32,37 @@ final class DaemonClient: ObservableObject {
     @Published private(set) var revision: Int = 0
 
     private var daemonProcess: Process?
-    private var pollTask: Task<Void, Never>?
+    private var eventStreamTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var needsRefresh = false
+    private var hasEverConnectedStream = false
+    private var lastEventRevision: UInt64?
+    private var lastFallbackRefresh = ContinuousClock.now
+
+    /// Waits between reconnect attempts; the last one repeats.
+    private static let reconnectDelays: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(5)]
+    /// How long to let a burst of events settle before reloading once.
+    private static let eventCoalescing: Duration = .milliseconds(60)
+    /// While the event stream is down, how often to check status for changes.
+    private static let fallbackRefreshInterval: Duration = .seconds(60)
+    /// The daemon pings every 20s, so a stream silent this long is dead.
+    private static let eventStreamIdleTimeout: TimeInterval = 90
+
+    /// Its own session so the long-lived stream never shares limits or timeouts with API calls.
+    private static let eventSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = eventStreamIdleTimeout
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
 
     private static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         return encoder
     }()
+
+    private static let decoder = JSONDecoder()
 
     init(baseURLString: String? = nil) {
         let raw = baseURLString
@@ -55,7 +79,7 @@ final class DaemonClient: ObservableObject {
     // MARK: - Daemon lifecycle
 
     func ensureDaemonRunning() async {
-        defer { startPolling() }
+        defer { startEventStream() }
         if await checkHealth() {
             await refreshAll()
             return
@@ -88,7 +112,10 @@ final class DaemonClient: ObservableObject {
     }
 
     func stopManagedDaemon() {
-        pollTask?.cancel()
+        eventStreamTask?.cancel()
+        eventStreamTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
         daemonProcess?.terminate()
         daemonProcess = nil
     }
@@ -134,21 +161,106 @@ final class DaemonClient: ObservableObject {
         return healthy
     }
 
-    private func startPolling() {
-        guard pollTask == nil else { return }
-        pollTask = Task { [weak self] in
+    // MARK: - Live events
+
+    /// Follows the daemon's event stream so changes from agents, the CLI, background
+    /// enrichment, sync, and other editors show up right away. Reconnects on its own.
+    private func startEventStream() {
+        guard eventStreamTask == nil else { return }
+        eventStreamTask = Task { [weak self] in
+            var failures = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(8))
-                await self?.poll()
+                guard let wentLive = await self?.readEventStream() else { return }
+                if Task.isCancelled { return }
+                self?.eventStreamDidDrop(wentLive: wentLive)
+                let delays = Self.reconnectDelays
+                let delayIndex = wentLive ? 0 : min(failures, delays.count - 1)
+                failures = wentLive ? 0 : failures + 1
+                try? await Task.sleep(for: delays[delayIndex])
+                await self?.fallbackRefreshIfDue()
             }
         }
     }
 
-    /// Picks up captures that agents saved through MCP while the app was open.
-    private func poll() async {
+    /// Reads `GET /api/events` until it ends or fails. Returns whether it got as far as `connected`.
+    private func readEventStream() async -> Bool {
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/events"))
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = Self.eventStreamIdleTimeout
+        var wentLive = false
+        do {
+            let (bytes, response) = try await Self.eventSession.bytes(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+            // Every event carries its kind inside the JSON `data:` line, so the
+            // `event:` lines and keep-alive comments can be skipped.
+            for try await line in bytes.lines {
+                guard line.hasPrefix("data:") else { continue }
+                let json = Data(line.dropFirst("data:".count).utf8)
+                guard let event = try? Self.decoder.decode(DaemonEvent.self, from: json) else { continue }
+                if event.kind == "connected" { wentLive = true }
+                handle(event)
+            }
+        } catch {
+            // Cancelled, refused, or dropped: the caller reconnects.
+        }
+        return wentLive
+    }
+
+    private func handle(_ event: DaemonEvent) {
+        guard event.kind == "connected" else {
+            lastEventRevision = max(lastEventRevision ?? 0, event.revision)
+            scheduleRefresh()
+            return
+        }
+        if !isConnected { isConnected = true }
+        if lastError != nil { lastError = nil }
+        lastFallbackRefresh = .now
+        let isReconnect = hasEverConnectedStream
+        hasEverConnectedStream = true
+        // Always refresh after a reconnect (handles daemon restarts at rev 0) or revision drift.
+        if isReconnect || lastEventRevision != event.revision {
+            lastEventRevision = event.revision
+            scheduleRefresh()
+        }
+    }
+
+    /// Reloads once per burst of events without overlapping in-flight status fetches.
+    private func scheduleRefresh() {
+        needsRefresh = true
+        guard refreshTask == nil else { return }
+        refreshTask = Task { [weak self] in
+            defer { self?.refreshTask = nil }
+            while let self, !Task.isCancelled, self.needsRefresh {
+                self.needsRefresh = false
+                try? await Task.sleep(for: Self.eventCoalescing)
+                guard !Task.isCancelled else { return }
+                await self.fetchStatus()
+                guard !Task.isCancelled else { return }
+                self.revision += 1
+            }
+        }
+    }
+
+    private func eventStreamDidDrop(wentLive: Bool) {
+        if isConnected { isConnected = false }
+        if wentLive { lastFallbackRefresh = .now }
+    }
+
+    /// While the event stream is down, still notice changes about once a minute.
+    private func fallbackRefreshIfDue() async {
+        guard ContinuousClock.now - lastFallbackRefresh >= Self.fallbackRefreshInterval else { return }
+        lastFallbackRefresh = .now
+        await refreshIfStatusChanged()
+    }
+
+    private func refreshIfStatusChanged() async {
         let before = status
         await fetchStatus()
-        guard let before, let after = status else { return }
+        guard let after = status else { return }
+        guard let before else {
+            revision += 1
+            return
+        }
         if before.captureCount != after.captureCount
             || before.pinnedCount != after.pinnedCount
             || before.typeCounts != after.typeCounts
