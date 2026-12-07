@@ -1,0 +1,210 @@
+---
+name: verify-engram
+description: "Drive and prove real user-facing behavior of Engram — its local Rust daemon HTTP API, CLI, stdio and Streamable HTTP MCP server, E2EE sync server, and native macOS SwiftUI app (Dashboard, Quick Capture HUD, Instant Recall HUD) — using isolated temp vaults, ephemeral ports, and surviving proof artifacts. Use whenever verifying a fix, feature, API/MCP change, sync flow, or macOS UI change in the Engram repository."
+---
+
+# Verify Engram
+
+Engram is a local-first Second Brain with a single Rust binary (`engram`: CLI, local HTTP daemon, and stdio/HTTP MCP server), an optional E2EE sync server (`engram-server`), and a native macOS SwiftUI + AppKit app (`EngramMac`: 3-column Reader & Inspector plus floating `⌥⌘E` Capture and `⌥⌘K` Recall HUDs).
+
+**Primary verification surface:** the live `engram daemon` HTTP API + `engram` CLI + MCP server (stdio & Streamable HTTP `/mcp`) backed by real Markdown files and SQLite FTS5 on disk.
+**Secondary surfaces:** `engram-server` E2EE two-device sync and the native `EngramMac` SwiftUI window/HUDs pointed at the isolated daemon via `ENGRAM_DAEMON_URL`.
+
+> **Hard isolation rule:** A live user `engram daemon` (port `47821`, vault `~/Engram`) and/or `Engram.app` may already be running on this Mac. NEVER touch `~/Engram`, NEVER bind `47821` or `47890`, and NEVER run `pkill` or `killall`. Every verification run uses its own disposable vault under `/tmp/engram-verify-run-<run-id>/vault`, ephemeral `127.0.0.1` ports, and exact PID tracking in `state.json`.
+
+Before driving a feature, read [`features/README.md`](./features/README.md) and open the matching feature recipe.
+
+## Launch
+
+Run [`scripts/launch.sh`](./scripts/launch.sh) from the repo root. It builds missing debug binaries (`cargo build -p engram-cli`, plus `engram-server` with `--with-sync` and `xcrun swift build` in `apps/macos` with `--with-macos`), initializes an empty temp vault (`engram --vault <tmp> init`), starts the daemon on a free `127.0.0.1` port, waits until **all** readiness checks pass, and writes `state.json`.
+
+```bash
+# Daemon + CLI + MCP (default)
+STATE_JSON="$(.agents/skills/verify-engram/scripts/launch.sh)"
+STATE_FILE="$(printf '%s' "$STATE_JSON" | jq -r '.state_file')"
+
+# Include an isolated E2EE sync server (engram-server)
+STATE_JSON="$(.agents/skills/verify-engram/scripts/launch.sh --with-sync)"
+STATE_FILE="$(printf '%s' "$STATE_JSON" | jq -r '.state_file')"
+
+# Include the native macOS SwiftUI app pointed at the isolated daemon
+STATE_JSON="$(.agents/skills/verify-engram/scripts/launch.sh --with-macos)"
+STATE_FILE="$(printf '%s' "$STATE_JSON" | jq -r '.state_file')"
+
+# Force rebuild after code edits
+STATE_JSON="$(.agents/skills/verify-engram/scripts/launch.sh --rebuild)"
+```
+
+**What "ready" means (all must hold before `launch.sh` returns 0):**
+1. The daemon PID is alive and bound to its ephemeral `127.0.0.1:<port>`.
+2. `GET /api/health` returns HTTP `200` with `{"ok": true}`.
+3. `GET /api/status` returns HTTP `200` with a non-empty `version` and `vault_dir` matching the isolated temp vault.
+4. `<vault>/.engram/index.sqlite` exists on disk (schema migrated and initial reindex finished).
+5. When `--with-sync` is passed: `GET <sync_server_url>/health` returns `{"status":"ok","service":"engram-server"}`.
+6. When `--with-macos` is passed: `EngramMac` is launched with `ENGRAM_DAEMON_URL=<daemon_url>` and `ENGRAM_BIN=<engram_bin>` *after* the isolated daemon is healthy, so `DaemonClient.ensureDaemonRunning()` connects to the isolated daemon instead of spawning a second daemon on `47821`.
+
+Load convenience shell variables from `state.json` for driving:
+
+```bash
+eval "$(jq -r '
+  "RUN_ID=\(.run_id|@sh)",
+  "DAEMON_URL=\(.daemon_url|@sh)",
+  "VAULT_DIR=\(.vault_dir|@sh)",
+  "EVIDENCE_DIR=\(.evidence_dir|@sh)",
+  "ENGRAM_BIN=\(.engram_bin|@sh)",
+  "SYNC_URL=\(.sync_server_url // "" |@sh)",
+  "MACOS_PID=\(.macos_pid // "" |@sh)"
+' "$STATE_FILE")"
+```
+
+## Doctor
+
+Run [`scripts/doctor.sh`](./scripts/doctor.sh) immediately after launch and whenever anything behaves unexpectedly. It is strictly read-only.
+
+```bash
+.agents/skills/verify-engram/scripts/doctor.sh "$STATE_FILE"
+```
+
+Doctor checks:
+- Vault is NOT `~/Engram` and port is NOT `47821`.
+- `daemon_pid` is alive and owns `127.0.0.1:<daemon_port>` (`lsof -nP -iTCP:<port> -sTCP:LISTEN`).
+- `$ENGRAM_BIN --version` and `/api/status` `.version` match `[workspace.package] version` in `Cargo.toml`.
+- `GET /api/health` returns `{"ok": true}` and `GET /api/status` reports the expected `vault_dir`.
+- `<vault_dir>`, `<vault_dir>/captures`, and `<evidence_dir>` exist and are writable, and `<vault_dir>/.engram/index.sqlite` exists.
+- If `sync_server_pid` or `macos_pid` is recorded, verifies those PIDs/ports/health too.
+
+Do not drive an instance if `doctor.sh` fails.
+
+## Drive
+
+### 1. Local Daemon HTTP API (`curl`)
+
+All local API routes require `Host` to be `127.0.0.1`, `localhost`, or `[::1]` (`require_localhost_host`). Use `$DAEMON_URL`:
+
+```bash
+# Preview URL metadata + duplicate check + suggested space
+curl -fsS -X POST "$DAEMON_URL/api/preview" \
+  -H 'content-type: application/json' \
+  -d '{"url":"http://127.0.0.1:9/demo-article"}'
+
+# Capture (synchronous with skip_enrich, or async_enrich: true for instant save + background enrichment)
+curl -fsS -X POST "$DAEMON_URL/api/capture" \
+  -H 'content-type: application/json' \
+  -d '{"content":"...","intent":"...","async_enrich":true}'
+
+# List, search (hybrid FTS5 + fuzzy), read, patch, re-enrich, delete
+curl -fsS "$DAEMON_URL/api/captures?limit=50"
+curl -fsS "$DAEMON_URL/api/search?q=pacing&pinned=true"
+curl -fsS "$DAEMON_URL/api/captures/<id>"
+curl -fsS -X PATCH "$DAEMON_URL/api/captures/<id>" -H 'content-type: application/json' -d '{"pinned":true}'
+curl -fsS -X POST "$DAEMON_URL/api/captures/<id>/enrich"
+curl -fsS -X DELETE "$DAEMON_URL/api/captures/<id>"
+
+# Attachments and Spaces
+curl -fsS "$DAEMON_URL/api/attachments/<filename>" -o "$EVIDENCE_DIR/attachment.png"
+curl -fsS -X POST "$DAEMON_URL/api/spaces" -H 'content-type: application/json' -d '{"name":"Lab","description":"Notes"}'
+curl -fsS -X DELETE "$DAEMON_URL/api/spaces/lab"
+```
+
+### 2. CLI (`$ENGRAM_BIN --vault "$VAULT_DIR"`)
+
+Always pass `--vault "$VAULT_DIR"` (never rely on default `~/Engram`):
+
+```bash
+"$ENGRAM_BIN" --vault "$VAULT_DIR" status --json
+"$ENGRAM_BIN" --vault "$VAULT_DIR" capture "Fast pacing reference" --intent "editing inspo #video" --no-enrich --json
+"$ENGRAM_BIN" --vault "$VAULT_DIR" search "editng inspo" --json
+"$ENGRAM_BIN" --vault "$VAULT_DIR" get <id> --json
+"$ENGRAM_BIN" --vault "$VAULT_DIR" spaces --json
+"$ENGRAM_BIN" --vault "$VAULT_DIR" reindex
+```
+
+### 3. MCP Server (Streamable HTTP & stdio)
+
+Streamable HTTP runs inside the daemon at `POST $DAEMON_URL/mcp` (returns `Mcp-Session-Id` header; enforces `Authorization: Bearer <token>` or `?token=<token>` once `engram --vault "$VAULT_DIR" mcp-token` sets a token):
+
+```bash
+curl -fsS -D "$EVIDENCE_DIR/mcp-init.headers" -X POST "$DAEMON_URL/mcp" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
+```
+
+Stdio MCP runs directly against the isolated vault (one JSON-RPC object per line):
+
+```bash
+printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":"pacing"}}}' \
+  | "$ENGRAM_BIN" --vault "$VAULT_DIR" mcp
+```
+
+### 4. Side-Effect Inspection (Markdown + SQLite + Sync Ciphertext)
+
+```bash
+# Verify Markdown frontmatter & body written under captures/
+ls -la "$VAULT_DIR/captures/"
+cat "$VAULT_DIR/captures/<file>.md"
+
+# Verify SQLite index row matches Markdown on disk (read-only query)
+sqlite3 -header -column "$VAULT_DIR/.engram/index.sqlite" \
+  "SELECT id, capture_type, space, title, pinned, status, enrichment_status FROM captures;"
+```
+
+### 5. Native macOS App (`EngramMac`)
+
+Launch with `--with-macos`. Drive menu actions via AppleScript / System Events (e.g., `File -> Quick Capture`, `File -> Instant Recall`, `Edit -> Find`) or global hotkeys (`⌥⌘E`, `⌥⌘K`) when Accessibility permission is granted, and capture live window screenshots by exact PID using [`scripts/window-screenshot.sh`](./scripts/window-screenshot.sh):
+
+```bash
+# Dashboard main window
+.agents/skills/verify-engram/scripts/window-screenshot.sh "$MACOS_PID" "$EVIDENCE_DIR/macos-dashboard.png" --main
+
+# Floating Quick Capture / Instant Recall HUD panel
+.agents/skills/verify-engram/scripts/window-screenshot.sh "$MACOS_PID" "$EVIDENCE_DIR/macos-hud.png" --floating
+```
+
+## Evidence
+
+All proof artifacts MUST be written to `$EVIDENCE_DIR` (`/tmp/engram-verify-evidence/<run-id>/`), which lives outside `/tmp/engram-verify-run-<run-id>/` and **survives `cleanup.sh`**.
+
+**Proof standards:**
+- **Real user paths only:** drive the live daemon HTTP endpoints, CLI commands, MCP JSON-RPC calls, sync CLI/HTTP endpoints, or `EngramMac` UI — never test-only endpoints or internal setters.
+- **Action + resulting state:** save both the request/action (or command + exit code) and the resulting response/state — e.g., for async capture, record the initial `"enrichment_status":"pending"` response, the concurrent `PATCH` response, and the post-enrichment `"enrichment_status":"done"` response.
+- **Verify side effects on disk:** pair HTTP/CLI/MCP responses with read-only checks of the `.md` file under `$VAULT_DIR/captures/`, the row in `$VAULT_DIR/.engram/index.sqlite`, attachment bytes under `$VAULT_DIR/attachments/`, or encrypted `ENG1` blobs on `engram-server`.
+- **MCP transcripts:** save raw JSON-RPC request/response pairs (and response headers for Streamable HTTP `Mcp-Session-Id` / `401` auth checks) into `$EVIDENCE_DIR/<feature>/`.
+- **macOS UI screenshots:** capture live window PNGs with `scripts/window-screenshot.sh` (`screencapture -l <wid> -o -x`) and inspect the PNG to confirm window identity, daemon connection badge (`Daemon running`), and rendered capture content.
+- **Mocks only at external boundaries:** for deterministic URL enrichment without flaky public internet calls, serve an HTML fixture from a local ephemeral `127.0.0.1` HTTP server and record its PID in `extra_pids` (or stop it before cleanup). Never mock Engram's own daemon, index, or vault I/O.
+- **Verify dry-runs by observation:** for commands with dry-run modes (such as `engram sync-harnesses` without `--apply`), inspect filesystem targets before and after rather than assuming nothing changed. Never run `engram connect all` against real `$HOME` configs; if verifying harness registration, override `HOME` to a disposable directory inside `$RUN_DIR`.
+
+## Cleanup
+
+Always run [`scripts/cleanup.sh`](./scripts/cleanup.sh) when finished — including after failed runs, so broken attempts never strand processes or ports.
+
+```bash
+.agents/skills/verify-engram/scripts/cleanup.sh "$STATE_FILE"
+```
+
+Cleanup:
+1. Sends `SIGTERM` (then `SIGKILL` after 3s if needed) **only** to the exact PIDs recorded in `state.json` (`macos_pid`, `daemon_pid`, `sync_server_pid`, and `extra_pids`).
+2. Deletes `/tmp/engram-verify-run-<run-id>/` (temp vault, temp sync server data, logs, and `state.json`) after asserting it is neither `~/Engram` nor a parent of `$EVIDENCE_DIR`.
+3. **Never deletes `/tmp/engram-verify-evidence/<run-id>/`** and prints the surviving file count.
+
+Confirm post-cleanup:
+```bash
+ls -la "$EVIDENCE_DIR"
+```
+
+## Helpers
+
+All scripts in `.agents/skills/verify-engram/scripts/` are executable (`chmod +x`):
+
+| Helper | Invocation | Purpose |
+| --- | --- | --- |
+| [`scripts/launch.sh`](./scripts/launch.sh) | `.agents/skills/verify-engram/scripts/launch.sh [--with-sync] [--with-macos] [--rebuild] [--run-id <id>]` | Builds missing debug binaries, initializes temp vault, launches isolated daemon (and optional sync server / Mac app), waits for readiness, writes & prints `state.json`. |
+| [`scripts/doctor.sh`](./scripts/doctor.sh) | `.agents/skills/verify-engram/scripts/doctor.sh <state.json>` | Read-only check: isolation guard, PID alive, port ownership, binary vs workspace version, `/api/health`, `/api/status`, writable vault & SQLite index. |
+| [`scripts/cleanup.sh`](./scripts/cleanup.sh) | `.agents/skills/verify-engram/scripts/cleanup.sh <state.json>` | Kills only recorded PIDs, deletes temp run/vault dir, preserves `/tmp/engram-verify-evidence/<run-id>/`. |
+| [`scripts/window-screenshot.sh`](./scripts/window-screenshot.sh) | `.agents/skills/verify-engram/scripts/window-screenshot.sh <pid> <out.png> [--main \| --floating]` | Resolves on-screen `CGWindowID` for `<pid>` via CoreGraphics and captures it with `screencapture -l <wid> -o -x`. |
+
+## Feature Map & Maintenance
+
+- Start from [`features/README.md`](./features/README.md) for the index of mapped user-facing features, baseline preconditions, and proof conventions.
+- Run `/maintain-verification-skill` whenever routes, CLI flags, MCP tools, sync protocols, or macOS UI views change so the feature map stays accurate.
