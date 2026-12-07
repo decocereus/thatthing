@@ -441,7 +441,8 @@ final class HUDModel: ObservableObject {
             tags: inlineTags,
             attachmentBase64: imagePNG?.base64EncodedString(),
             attachmentExt: imagePNG != nil ? "png" : nil,
-            skipEnrich: skipEnrich
+            skipEnrich: skipEnrich,
+            asyncEnrich: skipEnrich ? nil : true
         )
 
         Task {

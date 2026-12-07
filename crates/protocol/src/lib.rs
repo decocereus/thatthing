@@ -398,6 +398,10 @@ pub struct CaptureFrontmatter {
     pub summary: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    /// Background URL enrichment state: `pending`, `done` or `failed`.
+    /// `None` for captures that never had background enrichment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrichment_status: Option<String>,
 }
 
 fn default_status_active() -> String {
@@ -443,6 +447,8 @@ pub struct SearchHit {
     pub attachment_path: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrichment_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +492,9 @@ pub struct CaptureRequest {
     /// Skip network enrichment (the client already enriched, or wants an instant save).
     #[serde(default)]
     pub skip_enrich: bool,
+    /// Save without waiting for network enrichment; the daemon enriches in the background.
+    #[serde(default)]
+    pub async_enrich: bool,
 }
 
 /// Lightweight link preview request used by the capture sheet before saving.

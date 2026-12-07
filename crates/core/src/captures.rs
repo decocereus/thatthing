@@ -4,6 +4,7 @@ use chrono::Utc;
 use engram_protocol::{CaptureFrontmatter, CaptureItem, CaptureRequest, CaptureType};
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use ulid::Ulid;
 use url::Url;
 use walkdir::WalkDir;
@@ -403,6 +404,18 @@ fn is_image_ext(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
 }
 
+const CAPTURE_LOCK_STRIPES: usize = 64;
+static CAPTURE_LOCKS: [Mutex<()>; CAPTURE_LOCK_STRIPES] = [const { Mutex::new(()) }; CAPTURE_LOCK_STRIPES];
+
+/// In-process write lock for one capture ID. Hold it across read-modify-write of the
+/// capture's file (and its index row) so concurrent writers can't drop each other's edits.
+pub fn capture_write_lock(id: &str) -> MutexGuard<'static, ()> {
+    let stripe = id.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
+    CAPTURE_LOCKS[stripe % CAPTURE_LOCK_STRIPES]
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Write a new capture file to `<vault>/captures/<ulid>-<slug>.md`.
 pub fn write_capture(
     paths: &VaultPaths,
@@ -410,6 +423,18 @@ pub fn write_capture(
     resolved_space: String,
     resolved_tags: Vec<String>,
     confidence: f32,
+) -> Result<CaptureItem> {
+    write_capture_with_status(paths, req, resolved_space, resolved_tags, confidence, None)
+}
+
+/// [`write_capture`] with an initial `enrichment_status` (e.g. `pending` for background enrichment).
+pub fn write_capture_with_status(
+    paths: &VaultPaths,
+    req: &CaptureRequest,
+    resolved_space: String,
+    resolved_tags: Vec<String>,
+    confidence: f32,
+    enrichment_status: Option<String>,
 ) -> Result<CaptureItem> {
     paths.ensure_dirs()?;
 
@@ -522,6 +547,7 @@ pub fn write_capture(
         word_count: (word_count > 0).then_some(word_count),
         summary,
         pinned: false,
+        enrichment_status,
     };
 
     let slug = slugify(&title);
@@ -534,7 +560,7 @@ pub fn write_capture(
     let full_path = paths.root.join(&rel_path);
 
     let rendered = render_capture_markdown(&frontmatter, &body)?;
-    fs::write(&full_path, rendered)
+    atomic_write_file(&full_path, &rendered)
         .with_context(|| format!("failed to write capture {}", full_path.display()))?;
 
     Ok(CaptureItem {
@@ -581,11 +607,22 @@ pub fn delete_capture_by_id(paths: &VaultPaths, id: &str) -> Result<Option<Captu
     let Some(item) = read_capture_by_id(paths, id)? else {
         return Ok(None);
     };
+    let _write = capture_write_lock(&item.frontmatter.id);
+    remove_capture_files_unlocked(paths, &item)
+}
+
+/// Remove a resolved capture's files on disk. Caller MUST hold `capture_write_lock(&item.frontmatter.id)`.
+pub fn remove_capture_files_unlocked(
+    paths: &VaultPaths,
+    item: &CaptureItem,
+) -> Result<Option<CaptureItem>> {
     let md_path = paths.root.join(&item.rel_path);
-    if md_path.exists() {
-        fs::remove_file(&md_path)
-            .with_context(|| format!("failed to delete capture {}", md_path.display()))?;
+    if !md_path.exists() {
+        // Another writer removed it after we resolved the ID.
+        return Ok(None);
     }
+    fs::remove_file(&md_path)
+        .with_context(|| format!("failed to delete capture {}", md_path.display()))?;
     if let Some(att) = item.frontmatter.attachment_path.as_deref() {
         if let Some(file_name) = att.strip_prefix("attachments/") {
             let safe = !file_name.is_empty()
@@ -600,7 +637,7 @@ pub fn delete_capture_by_id(paths: &VaultPaths, id: &str) -> Result<Option<Captu
             }
         }
     }
-    Ok(Some(item))
+    Ok(Some(item.clone()))
 }
 
 pub fn list_captures(paths: &VaultPaths) -> Result<Vec<CaptureItem>> {
@@ -659,12 +696,29 @@ pub fn read_capture_by_id(paths: &VaultPaths, id: &str) -> Result<Option<Capture
     Ok(if ambiguous { None } else { prefix_match })
 }
 
-/// Persist edits to an existing capture's frontmatter and/or body back to its markdown file.
+/// Persist edits to an existing capture's frontmatter and/or body back to its markdown file atomically.
 pub fn save_capture_item(paths: &VaultPaths, item: &CaptureItem) -> Result<()> {
     let full_path = paths.root.join(&item.rel_path);
     let rendered = render_capture_markdown(&item.frontmatter, &item.body)?;
-    fs::write(&full_path, rendered)
+    atomic_write_file(&full_path, &rendered)
         .with_context(|| format!("failed to save capture {}", full_path.display()))?;
+    Ok(())
+}
+
+/// Write to a sibling hidden temp file and atomically rename into place so concurrent readers
+/// never observe a truncated `.md` file.
+fn atomic_write_file(dest: &Path, content: &str) -> Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(".engram-tmp-{}.tmp", Ulid::new());
+    let tmp_path = parent.join(tmp_name);
+    if let Err(e) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 

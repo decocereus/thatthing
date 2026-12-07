@@ -57,9 +57,9 @@ impl CaptureFilter {
 
 const HIT_COLUMNS: &str = "c.id, c.capture_type, c.title, c.author, c.space, c.intent, c.tags_json, \
      c.source_url, c.captured_at, c.confidence, c.status, c.body, c.domain, c.thumbnail_url, \
-     c.duration_secs, c.word_count, c.summary, c.attachment_path, c.pinned";
+     c.duration_secs, c.word_count, c.summary, c.attachment_path, c.pinned, c.enrichment_status";
 /// Index of the first column after `HIT_COLUMNS`.
-const EXTRA_COL: usize = 19;
+const EXTRA_COL: usize = 20;
 const FTS_CANDIDATES: usize = 200;
 const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
@@ -76,9 +76,10 @@ impl BrainIndex {
         }
         let conn = Connection::open(db_path.as_ref())
             .with_context(|| format!("failed to open index db {}", db_path.as_ref().display()))?;
+        // Set busy_timeout before any PRAGMA/DDL so concurrent opens wait instead of returning SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let idx = Self { conn };
         idx.init_schema()?;
         Ok(idx)
@@ -134,6 +135,7 @@ impl BrainIndex {
             ("summary", "TEXT"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("normalized_url", "TEXT"),
+            ("enrichment_status", "TEXT"),
         ] {
             if !existing.contains(col) {
                 self.conn
@@ -164,6 +166,13 @@ impl BrainIndex {
     }
 
     pub fn upsert_capture(&self, item: &CaptureItem) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::upsert_capture_inner(&tx, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_capture_inner(conn: &Connection, item: &CaptureItem) -> Result<()> {
         let fm = &item.frontmatter;
         let tags_json = serde_json::to_string(&fm.tags)?;
         // Author and domain ride along in the `tags` FTS column; the summary in `body`.
@@ -179,14 +188,15 @@ impl BrainIndex {
         };
         let normalized_url = fm.source_url.as_deref().map(normalize_url_for_dedup);
 
-        self.conn.execute(
+        conn.execute(
             r#"
             INSERT INTO captures (
                 id, capture_type, title, author, source_url, attachment_path,
                 captured_at, space, intent, tags_json, confidence, status, rel_path, body,
-                domain, thumbnail_url, duration_secs, word_count, summary, pinned, normalized_url
+                domain, thumbnail_url, duration_secs, word_count, summary, pinned, normalized_url,
+                enrichment_status
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                      ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(id) DO UPDATE SET
                 capture_type = excluded.capture_type,
                 title = excluded.title,
@@ -207,7 +217,8 @@ impl BrainIndex {
                 word_count = excluded.word_count,
                 summary = excluded.summary,
                 pinned = excluded.pinned,
-                normalized_url = excluded.normalized_url
+                normalized_url = excluded.normalized_url,
+                enrichment_status = excluded.enrichment_status
             "#,
             params![
                 fm.id,
@@ -231,22 +242,24 @@ impl BrainIndex {
                 fm.summary,
                 fm.pinned as i64,
                 normalized_url,
+                fm.enrichment_status,
             ],
         )?;
 
-        self.conn
-            .execute("DELETE FROM captures_fts WHERE id = ?1", params![fm.id])?;
-        self.conn.execute(
+        conn.execute("DELETE FROM captures_fts WHERE id = ?1", params![fm.id])?;
+        conn.execute(
             "INSERT INTO captures_fts (id, intent, title, tags, space, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![fm.id, fm.intent, fm.title, tags_text, fm.space, fts_body],
         )?;
         Ok(())
     }
 
-    /// Remove a capture row and its FTS entry.
+    /// Remove a capture row and its FTS entry atomically.
     pub fn delete_capture(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
-        self.conn.execute("DELETE FROM captures_fts WHERE id = ?1", params![id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM captures_fts WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -289,10 +302,10 @@ impl BrainIndex {
     pub fn reindex_from_vault(&self, paths: &VaultPaths) -> Result<usize> {
         let items = list_captures(paths)?;
         let tx = self.conn.unchecked_transaction()?;
-        self.conn.execute("DELETE FROM captures", [])?;
-        self.conn.execute("DELETE FROM captures_fts", [])?;
+        tx.execute("DELETE FROM captures", [])?;
+        tx.execute("DELETE FROM captures_fts", [])?;
         for item in &items {
-            self.upsert_capture(item)?;
+            Self::upsert_capture_inner(&tx, item)?;
         }
         tx.commit()?;
         Ok(items.len())
@@ -549,6 +562,7 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
             summary: r.get(16)?,
             attachment_path: r.get(17)?,
             pinned: r.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0,
+            enrichment_status: r.get(19)?,
         },
         body,
         fts_score,
@@ -829,10 +843,27 @@ mod tests {
         let hit = idx.find_by_source_url("https://example.com/a").unwrap().unwrap();
         assert_eq!(hit.id, "01OLD");
         assert!(!hit.pinned);
+        assert!(hit.enrichment_status.is_none());
         assert_eq!(idx.list_recent(None, 10).unwrap().len(), 1);
         // Re-opening is idempotent.
         drop(idx);
         BrainIndex::open(&db).unwrap();
+    }
+
+    #[test]
+    fn enrichment_status_roundtrips_through_index() {
+        let (_tmp, paths) = vault();
+        let mut item = cap(&paths, "Slow article", "read later", "https://example.com/a", "inbox", &[]);
+        item.frontmatter.enrichment_status = Some("pending".into());
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.upsert_capture(&item).unwrap();
+        let hits = idx.list_filtered(&CaptureFilter::default()).unwrap();
+        assert_eq!(hits[0].enrichment_status.as_deref(), Some("pending"));
+
+        item.frontmatter.enrichment_status = Some("done".into());
+        idx.upsert_capture(&item).unwrap();
+        let hit = idx.search("slow article", None, None, 5).unwrap().remove(0);
+        assert_eq!(hit.enrichment_status.as_deref(), Some("done"));
     }
 
     #[test]

@@ -156,6 +156,7 @@ protocol CaptureDescribing {
     var confidence: Double? { get }
     var status: String { get }
     var pinned: Bool { get }
+    var enrichmentStatus: String? { get }
 }
 
 extension CaptureDescribing {
@@ -193,6 +194,8 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
     let confidence: Double?
     let status: String
     let pinned: Bool
+    /// Background enrichment state: "pending", "done", "failed", or nil.
+    let enrichmentStatus: String?
     let score: Double
     let snippet: String
 
@@ -216,6 +219,7 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
         confidence = c.optional("confidence")
         status = c.text("status") ?? "active"
         pinned = c.value("pinned", or: false)
+        enrichmentStatus = c.text("enrichment_status")
         score = c.value("score", or: 0)
         snippet = c.value("snippet", or: "")
     }
@@ -240,6 +244,8 @@ struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
     let confidence: Double?
     let status: String
     let pinned: Bool
+    /// Background enrichment state: "pending", "done", "failed", or nil.
+    let enrichmentStatus: String?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.fields()
@@ -261,6 +267,7 @@ struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
         confidence = c.optional("confidence")
         status = c.text("status") ?? "active"
         pinned = c.value("pinned", or: false)
+        enrichmentStatus = c.text("enrichment_status")
     }
 }
 
@@ -292,6 +299,8 @@ struct CaptureRequestPayload: Encodable {
     var attachmentExt: String?
     /// True keeps `content` exactly as sent; the daemon skips its network fetch.
     var skipEnrich: Bool?
+    /// True saves right away and lets the daemon fetch the link in the background.
+    var asyncEnrich: Bool?
 }
 
 /// A partial update. Only the fields that are set reach the daemon.

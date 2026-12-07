@@ -15,7 +15,7 @@ use std::convert::Infallible;
 use uuid::Uuid;
 use clap::{Parser, Subcommand};
 use engram_core::{
-    apply_reconcile_plan, default_vault_dir, delete_capture_by_id, extract_domain,
+    apply_reconcile_plan, default_vault_dir, extract_domain,
     extract_url_from_content, init_vault, list_captures, load_or_init_config,
     parse_capture_markdown, plan_reconcile, read_capture_by_id, register_engram_mcp,
     register_engram_mcp_all, save_capture_item, save_config, scan_machine, slugify, VaultPaths,
@@ -23,8 +23,10 @@ use engram_core::{
 use engram_core::adapters::McpRegistration;
 use engram_crypto::VaultKey;
 use engram_index::{
-    apply_enrichment_to_item, build_classifier, capture_with_enrichment, enrich_url,
-    initial_capture_type, preview_url, BrainIndex, CaptureFilter, ClassifyInput, LocalClassifier,
+    apply_enrichment_to_item, build_classifier, capture_with_enrichment,
+    capture_without_enrichment, enrich_capture_by_id, enrich_url, enrichment_target,
+    initial_capture_type, preview_url, update_capture, update_loaded_capture, BrainIndex,
+    CaptureFilter, ClassifyInput, LocalClassifier, ENRICHMENT_PENDING,
 };
 use engram_mcp::{apply_capture_edits, McpServer};
 use engram_protocol::{
@@ -36,7 +38,7 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tower_http::cors::CorsLayer;
 
 #[derive(Parser)]
@@ -639,10 +641,66 @@ fn print_scan_report(report: &engram_protocol::ScanReport) {
 // Local Daemon HTTP API (consumed by the native SwiftUI Mac app)
 // ============================================================================
 
+/// Background URL enrichments allowed to run at once, so a bulk drop can't flood the machine.
+const MAX_BACKGROUND_ENRICHMENTS: usize = 4;
+
 #[derive(Clone)]
 struct DaemonState {
     vault_root: PathBuf,
     vault_key: Arc<Mutex<Option<VaultKey>>>,
+    enrich_slots: Arc<Semaphore>,
+}
+
+impl DaemonState {
+    fn new(vault_root: PathBuf, vault_key: Option<VaultKey>) -> Self {
+        Self {
+            vault_root,
+            vault_key: Arc::new(Mutex::new(vault_key)),
+            enrich_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_ENRICHMENTS)),
+        }
+    }
+
+    /// Enrich a saved capture in the background, at most `MAX_BACKGROUND_ENRICHMENTS` at a time.
+    fn spawn_enrichment(&self, id: String) {
+        let slots = self.enrich_slots.clone();
+        let vault_root = self.vault_root.clone();
+        tokio::spawn(async move {
+            let Ok(_slot) = slots.acquire_owned().await else {
+                return;
+            };
+            let result = match load_or_init_config(&vault_root) {
+                Ok((paths, cfg)) => {
+                    // Skip if archived or already enriched while waiting for a semaphore slot.
+                    match read_capture_by_id(&paths, &id) {
+                        Ok(Some(item))
+                            if item.frontmatter.status == "archived"
+                                || item.frontmatter.enrichment_status.as_deref()
+                                    != Some(ENRICHMENT_PENDING) =>
+                        {
+                            tracing::debug!(
+                                "skipping queued enrichment of {id} (status={}, enrichment={:?})",
+                                item.frontmatter.status,
+                                item.frontmatter.enrichment_status
+                            );
+                            return;
+                        }
+                        Ok(None) => return,
+                        Ok(Some(_)) => enrich_capture_by_id(&paths, &cfg, &id).await,
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(Some(item)) => tracing::debug!(
+                    "background enrichment of {id}: {:?}",
+                    item.frontmatter.enrichment_status
+                ),
+                Ok(None) => tracing::debug!("capture {id} was deleted before enrichment finished"),
+                Err(e) => tracing::warn!("background enrichment of {id} failed: {e:#}"),
+            }
+        });
+    }
 }
 
 async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>) -> Result<()> {
@@ -657,10 +715,16 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
         _ => None,
     };
 
-    let state = DaemonState {
-        vault_root: vault_root.clone(),
-        vault_key: Arc::new(Mutex::new(initial_key)),
-    };
+    let state = DaemonState::new(vault_root.clone(), initial_key);
+
+    // Finish enrichments a previous daemon run left pending (skipping archived items).
+    for item in list_captures(&paths)? {
+        if item.frontmatter.status != "archived"
+            && item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING)
+        {
+            state.spawn_enrichment(item.frontmatter.id);
+        }
+    }
 
     // Keep the SQLite index live when captures are edited outside Engram (Obsidian, editors, sync).
     match spawn_capture_watcher(paths.clone()) {
@@ -797,7 +861,21 @@ fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &std::path::Path
         return Ok("ignored");
     }
     if !abs.exists() {
-        idx.delete_by_rel_path(&rel)?;
+        for old_id in idx.ids_for_rel_path(&rel)? {
+            let _write = engram_core::capture_write_lock(&old_id);
+            if !abs.exists() {
+                idx.delete_capture(&old_id)?;
+            }
+        }
+        return Ok("removed");
+    }
+    // Probe ID first, then re-read under that capture's write lock so we never overwrite newer
+    // state from background enrichment/PATCH or resurrect a concurrently deleted capture.
+    let probe_raw = std::fs::read_to_string(abs)?;
+    let probe_item = parse_capture_markdown(&probe_raw, rel.clone())?;
+    let _write = engram_core::capture_write_lock(&probe_item.frontmatter.id);
+    if !abs.exists() {
+        idx.delete_capture(&probe_item.frontmatter.id)?;
         return Ok("removed");
     }
     let raw = std::fs::read_to_string(abs)?;
@@ -945,13 +1023,16 @@ async fn api_patch_capture(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "expected a JSON object"));
     }
     let (paths, _cfg, idx) = open_vault(&st)?;
-    let mut item = read_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
-    apply_capture_edits(&mut item, &patch);
-    if item.frontmatter.title.trim().is_empty() {
+    let mut empty_title = false;
+    let item = update_capture(&paths, &idx, &id, |item| {
+        apply_capture_edits(item, &patch);
+        empty_title = item.frontmatter.title.trim().is_empty();
+        Ok(!empty_title)
+    })?
+    .ok_or_else(|| ApiError::not_found("capture"))?;
+    if empty_title {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "title cannot be empty"));
     }
-    save_capture_item(&paths, &item)?;
-    idx.upsert_capture(&item)?;
     Ok(Json(item))
 }
 
@@ -960,8 +1041,8 @@ async fn api_delete_capture(
     AxPath(id): AxPath<String>,
 ) -> ApiResult<serde_json::Value> {
     let (paths, _cfg, idx) = open_vault(&st)?;
-    let item = delete_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
-    idx.delete_capture(&item.frontmatter.id)?;
+    let item = engram_index::delete_capture_locked(&paths, &idx, &id)?
+        .ok_or_else(|| ApiError::not_found("capture"))?;
     Ok(Json(serde_json::json!({ "deleted": true, "id": item.frontmatter.id })))
 }
 
@@ -969,18 +1050,14 @@ async fn api_enrich_capture(
     State(st): State<DaemonState>,
     AxPath(id): AxPath<String>,
 ) -> ApiResult<CaptureItem> {
-    let (paths, _cfg, idx) = open_vault(&st)?;
-    let mut item = read_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
-    let url = item
-        .frontmatter
-        .source_url
-        .clone()
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "capture has no source_url to enrich"))?;
-    let enriched = enrich_url(&url, &item.frontmatter.capture_type).await;
-    if apply_enrichment_to_item(&mut item, enriched) {
-        save_capture_item(&paths, &item)?;
-        idx.upsert_capture(&item)?;
+    let (paths, cfg) = load_or_init_config(&st.vault_root)?;
+    let item = read_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
+    if item.frontmatter.source_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "capture has no source_url to enrich"));
     }
+    let item = enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("capture"))?;
     Ok(Json(item))
 }
 
@@ -997,7 +1074,13 @@ async fn api_capture(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "nothing to capture"));
     }
     let (paths, cfg) = load_or_init_config(&st.vault_root)?;
-    let outcome = capture_with_enrichment(&paths, &cfg, req).await.map_err(|e| {
+    let background = req.async_enrich && enrichment_target(&req).is_some();
+    let outcome = if background {
+        capture_without_enrichment(&paths, &cfg, req)
+    } else {
+        capture_with_enrichment(&paths, &cfg, req).await
+    }
+    .map_err(|e| {
         let msg = format!("{e:#}");
         if msg.contains("base64") || msg.contains("too large") {
             ApiError::new(StatusCode::BAD_REQUEST, msg)
@@ -1005,6 +1088,9 @@ async fn api_capture(
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg)
         }
     })?;
+    if outcome.item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING) {
+        st.spawn_enrichment(outcome.item.frontmatter.id.clone());
+    }
     Ok(Json(outcome.item))
 }
 
@@ -1109,12 +1195,18 @@ async fn api_delete_space(
     cfg.spaces.retain(|s| s.slug != slug);
     let idx = BrainIndex::open(&paths.index_db)?;
     let mut moved = 0usize;
-    for mut item in list_captures(&paths)? {
-        if item.frontmatter.space == slug {
-            item.frontmatter.space = "inbox".into();
-            save_capture_item(&paths, &item)?;
-            moved += 1;
+    for item in list_captures(&paths)? {
+        if item.frontmatter.space != slug {
+            continue;
         }
+        update_loaded_capture(&paths, &idx, &item, |current| {
+            let in_space = current.frontmatter.space == slug;
+            if in_space {
+                current.frontmatter.space = "inbox".into();
+                moved += 1;
+            }
+            Ok(in_space)
+        })?;
     }
     if before == cfg.spaces.len() && moved == 0 {
         return Err(ApiError::not_found("space"));
@@ -1399,10 +1491,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path(), vec![]).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
-        let state = DaemonState {
-            vault_root: paths.root.clone(),
-            vault_key: Arc::new(Mutex::new(None)),
-        };
+        let state = DaemonState::new(paths.root.clone(), None);
         (tmp, build_app(state), paths)
     }
 

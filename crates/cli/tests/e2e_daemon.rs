@@ -1,8 +1,10 @@
 use serde_json::{json, Value};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct DaemonGuard {
     child: Child,
@@ -20,17 +22,13 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
-#[tokio::test]
-async fn live_daemon_e2e_http_and_mcp() {
-    let vault = TempDir::new().expect("temp vault");
-    let port = free_port();
-    let bind = format!("127.0.0.1:{port}");
+/// Start a daemon on a free port and wait for `GET /api/health`. Returns the guard and base URL.
+async fn start_daemon(vault: &Path, http: &reqwest::Client) -> (DaemonGuard, String) {
+    let bind = format!("127.0.0.1:{}", free_port());
     let base = format!("http://{bind}");
-
-    let bin = env!("CARGO_BIN_EXE_engram");
-    let child = Command::new(bin)
+    let child = Command::new(env!("CARGO_BIN_EXE_engram"))
         .arg("--vault")
-        .arg(vault.path())
+        .arg(vault)
         .arg("daemon")
         .arg("--bind")
         .arg(&bind)
@@ -38,28 +36,32 @@ async fn live_daemon_e2e_http_and_mcp() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn engram daemon");
-    let _guard = DaemonGuard { child };
+    let guard = DaemonGuard { child };
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("reqwest client");
-
-    // 1. Wait for GET /api/health
-    let mut healthy = false;
     for _ in 0..50 {
         if let Ok(resp) = http.get(format!("{base}/api/health")).send().await {
             if resp.status().is_success() {
                 let body: Value = resp.json().await.expect("health json");
                 if body["ok"] == true {
-                    healthy = true;
-                    break;
+                    return (guard, base);
                 }
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(healthy, "daemon did not become healthy on {base}");
+    panic!("daemon did not become healthy on {base}");
+}
+
+#[tokio::test]
+async fn live_daemon_e2e_http_and_mcp() {
+    let vault = TempDir::new().expect("temp vault");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+
+    // 1. Start the daemon and wait for GET /api/health
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
 
     // 2. GET /api/status
     let status: Value = http
@@ -198,6 +200,10 @@ async fn live_daemon_e2e_http_and_mcp() {
         .as_str()
         .expect("article id")
         .to_string();
+    assert!(
+        article["frontmatter"].get("enrichment_status").is_none(),
+        "synchronous captures carry no enrichment_status"
+    );
     assert_eq!(article["frontmatter"]["type"], "article");
     assert_eq!(article["frontmatter"]["space"], "design");
     assert_eq!(article["frontmatter"]["author"], "Jane Typographer");
@@ -483,4 +489,193 @@ async fn live_daemon_e2e_http_and_mcp() {
         .await
         .expect("final list json");
     assert!(final_list.as_array().unwrap().is_empty());
+}
+
+const SLOW_ARTICLE_TITLE: &str = "Why Pacing Beats Polish";
+const SLOW_ARTICLE_DELAY: Duration = Duration::from_millis(600);
+
+/// A local HTTP server that waits `SLOW_ARTICLE_DELAY` before serving an article page.
+async fn spawn_slow_article_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+    let addr = listener.local_addr().expect("mock addr");
+    let paragraph = "Editors who cut for rhythm keep viewers watching longer than editors who polish every frame, \
+        because pacing sets expectations, rewards attention, and makes each new shot feel earned by the one before it.";
+    let paragraphs: String = (0..8).map(|i| format!("<p>Point {i}. {paragraph}</p>\n")).collect();
+    let html = format!(
+        "<!doctype html><html><head><title>{SLOW_ARTICLE_TITLE}</title>\
+         <meta property=\"og:title\" content=\"{SLOW_ARTICLE_TITLE}\">\
+         <meta name=\"author\" content=\"Mock Author\"></head>\
+         <body><article><h1>{SLOW_ARTICLE_TITLE}</h1>\n{paragraphs}</article></body></html>"
+    );
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let html = html.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                tokio::time::sleep(SLOW_ARTICLE_DELAY).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+async fn get_capture(http: &reqwest::Client, base: &str, id: &str) -> Value {
+    http.get(format!("{base}/api/captures/{id}"))
+        .send()
+        .await
+        .expect("get capture")
+        .error_for_status()
+        .expect("get capture 200")
+        .json()
+        .await
+        .expect("capture json")
+}
+
+#[tokio::test]
+async fn live_daemon_async_capture_saves_instantly_and_enriches_in_background() {
+    let vault = TempDir::new().expect("temp vault");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
+    let mock = spawn_slow_article_server().await;
+
+    // 1. Two async captures of slow pages return before the page has even been served.
+    let mut ids = Vec::new();
+    for path in ["untouched", "edited"] {
+        let started = Instant::now();
+        let saved: Value = http
+            .post(format!("{base}/api/capture"))
+            .json(&json!({
+                "content": format!("{mock}/{path}"),
+                "intent": "look at this later",
+                "async_enrich": true
+            }))
+            .send()
+            .await
+            .expect("async capture")
+            .error_for_status()
+            .expect("async capture 200")
+            .json()
+            .await
+            .expect("async capture json");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(300), "async capture took {elapsed:?}");
+        let fm = &saved["frontmatter"];
+        assert_eq!(fm["enrichment_status"], "pending");
+        assert_eq!(fm["title"], "look at this later");
+        assert_eq!(fm["source_url"], format!("{mock}/{path}"));
+        ids.push(fm["id"].as_str().expect("capture id").to_string());
+    }
+    let (untouched_id, edited_id) = (&ids[0], &ids[1]);
+
+    let listed: Value = http
+        .get(format!("{base}/api/captures"))
+        .send()
+        .await
+        .expect("list captures")
+        .json()
+        .await
+        .expect("list json");
+    assert!(listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["enrichment_status"] == "pending"));
+
+    // 2. Edit one capture while its enrichment is still in flight.
+    let patched: Value = http
+        .patch(format!("{base}/api/captures/{edited_id}"))
+        .json(&json!({
+            "title": "My pacing reference",
+            "intent": "cite in the pacing essay",
+            "pinned": true,
+            "tags": ["essay"]
+        }))
+        .send()
+        .await
+        .expect("patch capture")
+        .error_for_status()
+        .expect("patch 200")
+        .json()
+        .await
+        .expect("patch json");
+    assert_eq!(patched["frontmatter"]["enrichment_status"], "pending");
+    assert_eq!(patched["frontmatter"]["pinned"], true);
+
+    // 3. Both finish enriching within ~2s.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (untouched, edited) = loop {
+        let a = get_capture(&http, &base, untouched_id).await;
+        let b = get_capture(&http, &base, edited_id).await;
+        let done = |v: &Value| v["frontmatter"]["enrichment_status"] != "pending";
+        if done(&a) && done(&b) {
+            break (a, b);
+        }
+        assert!(Instant::now() < deadline, "enrichment still pending: {a} {b}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let fm = &untouched["frontmatter"];
+    assert_eq!(fm["enrichment_status"], "done");
+    assert_eq!(fm["title"], SLOW_ARTICLE_TITLE);
+    assert_eq!(fm["author"], "Mock Author");
+    assert_eq!(fm["type"], "article");
+    assert!(untouched["body"].as_str().unwrap().contains("Editors who cut for rhythm"));
+
+    // The edit made mid-flight survives; the article body is still merged in.
+    let fm = &edited["frontmatter"];
+    assert_eq!(fm["enrichment_status"], "done");
+    assert_eq!(fm["title"], "My pacing reference");
+    assert_eq!(fm["intent"], "cite in the pacing essay");
+    assert_eq!(fm["pinned"], true);
+    assert_eq!(fm["tags"], json!(["essay"]));
+    assert!(edited["body"].as_str().unwrap().contains("Editors who cut for rhythm"));
+
+    // 4. The index agrees with the files.
+    let pinned: Value = http
+        .get(format!("{base}/api/captures?pinned=true"))
+        .send()
+        .await
+        .expect("pinned list")
+        .json()
+        .await
+        .expect("pinned json");
+    let pinned = pinned.as_array().unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0]["id"], edited_id.as_str());
+    assert_eq!(pinned[0]["title"], "My pacing reference");
+    assert_eq!(pinned[0]["enrichment_status"], "done");
+
+    // 5. Without async_enrich the request still waits for enrichment.
+    let started = Instant::now();
+    let sync_saved: Value = http
+        .post(format!("{base}/api/capture"))
+        .json(&json!({ "content": format!("{mock}/sync"), "intent": "look at this later" }))
+        .send()
+        .await
+        .expect("sync capture")
+        .error_for_status()
+        .expect("sync capture 200")
+        .json()
+        .await
+        .expect("sync capture json");
+    assert!(started.elapsed() >= SLOW_ARTICLE_DELAY);
+    assert_eq!(sync_saved["frontmatter"]["title"], SLOW_ARTICLE_TITLE);
+    assert!(sync_saved["frontmatter"].get("enrichment_status").is_none());
 }

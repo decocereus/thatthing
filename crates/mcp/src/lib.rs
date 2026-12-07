@@ -1,9 +1,8 @@
 use anyhow::Result;
 use engram_core::{
-    delete_capture_by_id, load_or_init_config, read_capture_by_id, refresh_derived_metadata,
-    save_capture_item, scan_machine,
+    load_or_init_config, read_capture_by_id, refresh_derived_metadata, scan_machine,
 };
-use engram_index::{capture_with_enrichment, find_duplicate, BrainIndex, CaptureFilter};
+use engram_index::{capture_with_enrichment, find_duplicate, update_capture, BrainIndex, CaptureFilter};
 use engram_protocol::{CaptureItem, CaptureRequest, CaptureType, SearchHit};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -341,11 +340,11 @@ impl McpServer {
             "brain_update" => {
                 let id = arg_str(&args, "id")
                     .ok_or_else(|| anyhow::anyhow!("missing required parameter: id"))?;
-                let mut item = read_capture_by_id(&paths, &id)?
-                    .ok_or_else(|| anyhow::anyhow!("capture not found: {id}"))?;
-                apply_capture_edits(&mut item, &args);
-                save_capture_item(&paths, &item)?;
-                index.upsert_capture(&item)?;
+                let item = update_capture(&paths, &index, &id, |item| {
+                    apply_capture_edits(item, &args);
+                    Ok(true)
+                })?
+                .ok_or_else(|| anyhow::anyhow!("capture not found: {id}"))?;
                 let fm = &item.frontmatter;
                 Ok(serde_json::to_string_pretty(&json!({
                     "updated": true,
@@ -368,9 +367,8 @@ impl McpServer {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if permanent {
-                    let item = delete_capture_by_id(&paths, &id)?
+                    let item = engram_index::delete_capture_locked(&paths, &index, &id)?
                         .ok_or_else(|| anyhow::anyhow!("capture not found: {id}"))?;
-                    index.delete_capture(&item.frontmatter.id)?;
                     Ok(serde_json::to_string_pretty(&json!({
                         "deleted": true,
                         "permanent": true,
@@ -378,12 +376,12 @@ impl McpServer {
                         "title": item.frontmatter.title
                     }))?)
                 } else {
-                    let mut item = read_capture_by_id(&paths, &id)?
-                        .ok_or_else(|| anyhow::anyhow!("capture not found: {id}"))?;
-                    item.frontmatter.status = "archived".into();
-                    item.frontmatter.pinned = false;
-                    save_capture_item(&paths, &item)?;
-                    index.upsert_capture(&item)?;
+                    let item = update_capture(&paths, &index, &id, |item| {
+                        item.frontmatter.status = "archived".into();
+                        item.frontmatter.pinned = false;
+                        Ok(true)
+                    })?
+                    .ok_or_else(|| anyhow::anyhow!("capture not found: {id}"))?;
                     Ok(serde_json::to_string_pretty(&json!({
                         "deleted": true,
                         "permanent": false,
