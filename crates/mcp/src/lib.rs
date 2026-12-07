@@ -1,6 +1,6 @@
 use anyhow::Result;
 use engram_core::{
-    load_or_init_config, read_capture_by_id, refresh_derived_metadata, scan_machine,
+    load_or_init_config, merge_ocr_text, read_capture_by_id, refresh_derived_metadata, scan_machine,
 };
 use engram_index::{capture_with_enrichment, find_duplicate, update_capture, BrainIndex, CaptureFilter};
 use engram_protocol::{CaptureItem, CaptureRequest, CaptureType, SearchHit};
@@ -341,8 +341,7 @@ impl McpServer {
                 let id = arg_str(&args, "id")
                     .ok_or_else(|| anyhow::anyhow!("missing required parameter: id"))?;
                 let item = update_capture(&paths, &index, &id, |item| {
-                    apply_capture_edits(item, &args);
-                    Ok(true)
+                    Ok(apply_capture_edits(item, &args))
                 })?
                 .ok_or_else(|| anyhow::anyhow!("capture not found: {id}"))?;
                 let fm = &item.frontmatter;
@@ -518,8 +517,11 @@ pub fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
-/// Apply `title`/`space`/`intent`/`type`/`status`/`tags`/`pinned`/`body` edits from JSON args.
-pub fn apply_capture_edits(item: &mut CaptureItem, args: &Value) {
+/// Apply `title`/`space`/`intent`/`type`/`status`/`tags`/`pinned`/`body`/`ocr_text` edits
+/// from JSON args. Returns `true` when any frontmatter field or body text actually changed.
+pub fn apply_capture_edits(item: &mut CaptureItem, args: &Value) -> bool {
+    let before_fm = serde_json::to_string(&item.frontmatter).unwrap_or_default();
+    let before_body = item.body.clone();
     let fm = &mut item.frontmatter;
     if let Some(t) = arg_str(args, "title") {
         fm.title = t;
@@ -550,6 +552,14 @@ pub fn apply_capture_edits(item: &mut CaptureItem, args: &Value) {
         let previous = std::mem::replace(&mut item.body, body.trim().to_string());
         refresh_derived_metadata(item, Some(&previous));
     }
+    if let Some(ocr) = args.get("ocr_text").and_then(|v| v.as_str()) {
+        if let Some(merged) = merge_ocr_text(&item.body, &item.frontmatter.intent, ocr) {
+            let previous = std::mem::replace(&mut item.body, merged);
+            refresh_derived_metadata(item, Some(&previous));
+        }
+    }
+    before_fm != serde_json::to_string(&item.frontmatter).unwrap_or_default()
+        || before_body != item.body
 }
 
 /// Compact, token-light card for a search/list hit.
@@ -662,7 +672,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "brain_update",
-            "description": "EDIT an existing capture in place: re-file to another `space`, fix `title`/`type`/`intent`/`tags`, `pinned: true` to mark it important, replace the Markdown `body`, or set `status` ('archived'/'active').",
+            "description": "EDIT an existing capture in place: re-file to another `space`, fix `title`/`type`/`intent`/`tags`, `pinned: true` to mark it important, replace the Markdown `body`, append `ocr_text` once under `## Text in Image`, or set `status` ('archived'/'active').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -674,6 +684,7 @@ fn tool_definitions() -> Value {
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "pinned": { "type": "boolean" },
                     "body": { "type": "string", "description": "Full replacement Markdown body." },
+                    "ocr_text": { "type": "string", "description": "OCR text from an image; merged once under `## Text in Image`." },
                     "status": { "type": "string", "enum": ["active", "archived"] }
                 },
                 "required": ["id"]

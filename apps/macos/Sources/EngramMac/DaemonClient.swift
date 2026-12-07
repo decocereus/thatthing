@@ -34,6 +34,7 @@ final class DaemonClient: ObservableObject {
     private var daemonProcess: Process?
     private var eventStreamTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    private var ocrAttachTasks: [UUID: Task<Void, Never>] = [:]
     private var needsRefresh = false
     private var hasEverConnectedStream = false
     private var lastEventRevision: UInt64?
@@ -116,6 +117,10 @@ final class DaemonClient: ObservableObject {
         eventStreamTask = nil
         refreshTask?.cancel()
         refreshTask = nil
+        for task in ocrAttachTasks.values {
+            task.cancel()
+        }
+        ocrAttachTasks.removeAll()
         daemonProcess?.terminate()
         daemonProcess = nil
     }
@@ -329,6 +334,32 @@ final class DaemonClient: ObservableObject {
         let item: CaptureItemResponse = try await decode(send("PATCH", "api/captures/\(id)", body: patch))
         await didMutate()
         return item
+    }
+
+    /// Sends a screenshot's OCR text once `recognition` finishes, for a capture saved before it did.
+    /// Waits at most `timeout`, then stops recognition. Not tied to the HUD, so closing it doesn't cancel this.
+    func attachOCRText(toCapture id: String, from recognition: Task<String?, Never>, timeout: Duration = .seconds(5)) {
+        let token = UUID()
+        ocrAttachTasks[token] = Task { [weak self] in
+            defer { self?.ocrAttachTasks.removeValue(forKey: token) }
+            let text = await withTaskCancellationHandler {
+                await withTaskGroup(of: String?.self) { group in
+                    group.addTask { await recognition.value }
+                    group.addTask {
+                        guard (try? await Task.sleep(for: timeout)) != nil else { return nil }
+                        recognition.cancel()
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
+                }
+            } onCancel: {
+                recognition.cancel()
+            }
+            guard !Task.isCancelled, let text, let self else { return }
+            _ = try? await self.updateCapture(id: id, patch: CapturePatch(ocrText: text))
+        }
     }
 
     func deleteCapture(id: String) async throws {

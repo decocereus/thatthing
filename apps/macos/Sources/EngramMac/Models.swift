@@ -309,6 +309,8 @@ struct CaptureRequestPayload: Encodable {
     var skipEnrich: Bool?
     /// True saves right away and lets the daemon fetch the link in the background.
     var asyncEnrich: Bool?
+    /// Text Vision read out of the attached image. The daemon saves it under `## Text in Image`.
+    var ocrText: String? = nil
 }
 
 /// A partial update. Only the fields that are set reach the daemon.
@@ -321,6 +323,8 @@ struct CapturePatch: Encodable {
     var pinned: Bool?
     var type: String?
     var body: String?
+    /// Adds a `## Text in Image` section below the note, once. The rest of the body is kept.
+    var ocrText: String?
 }
 
 struct PreviewResponse: Decodable, Equatable {

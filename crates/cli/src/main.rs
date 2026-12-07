@@ -1177,17 +1177,20 @@ async fn api_patch_capture(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "expected a JSON object"));
     }
     let (paths, _cfg, idx) = open_vault(&st)?;
+    let mut changed = false;
     let mut empty_title = false;
     let item = update_capture(&paths, &idx, &id, |item| {
-        apply_capture_edits(item, &patch);
+        changed = apply_capture_edits(item, &patch);
         empty_title = item.frontmatter.title.trim().is_empty();
-        Ok(!empty_title)
+        Ok(changed && !empty_title)
     })?
     .ok_or_else(|| ApiError::not_found("capture"))?;
     if empty_title {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "title cannot be empty"));
     }
-    st.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+    if changed {
+        st.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+    }
     Ok(Json(item))
 }
 
@@ -1743,6 +1746,113 @@ mod tests {
         assert_eq!(st, StatusCode::NOT_FOUND);
         let (_, listed) = send_json(&app, "GET", "/api/captures", None).await;
         assert!(listed.as_array().unwrap().is_empty());
+    }
+
+    async fn mcp_search(paths: &VaultPaths, query: &str) -> String {
+        let server = engram_mcp::McpServer::new(paths.root.clone()).offline(true);
+        let resp = server
+            .handle_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "brain_search", "arguments": {"query": query}}
+            }))
+            .await
+            .unwrap();
+        resp["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn screenshot_with_ocr_text_is_searchable_in_one_request() {
+        let (_tmp, app, paths) = test_app();
+        let (st, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Retention Hook",
+            "intent": "Retention Hook",
+            "attachment_base64": "iVBORw0KGgo=",
+            "attachment_ext": "png",
+            "ocr_text": "Engram Creative Brain\nRetention Hook 04:12\n\nKeep the zebrafish metaphor before the first cut.",
+            "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
+        assert_eq!(item["frontmatter"]["type"], "screenshot");
+        let body = item["body"].as_str().unwrap();
+        assert!(body.starts_with("## Text in Image\n\nEngram Creative Brain"), "{body}");
+        assert!(item["frontmatter"]["word_count"].as_u64().unwrap() > 0);
+        assert!(item["frontmatter"]["summary"].as_str().unwrap().contains("Engram Creative Brain"));
+
+        let (_, hits) = send_json(&app, "GET", "/api/search?q=zebrafish", None).await;
+        assert_eq!(hits[0]["id"], id.as_str(), "{hits}");
+        assert!(hits[0]["snippet"].as_str().unwrap().to_lowercase().contains("zebrafish"));
+        let out = mcp_search(&paths, "zebrafish metaphor").await;
+        assert!(out.contains(&id), "{out}");
+        let (_, got) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
+        assert!(got["body"].as_str().unwrap().contains("zebrafish"));
+    }
+
+    #[tokio::test]
+    async fn ocr_patch_after_instant_save_merges_once_and_emits_update() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let state = DaemonState::new(paths.root.clone(), None);
+        let app = build_app(state.clone());
+
+        let (st, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "My own note: compare this pricing grid with ours.",
+            "intent": "pricing reference",
+            "attachment_base64": "iVBORw0KGgo=",
+            "attachment_ext": "png",
+            "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
+        let (_, hits) = send_json(&app, "GET", "/api/search?q=quokka", None).await;
+        assert!(hits.as_array().unwrap().is_empty());
+
+        // The user edits the title and tags before OCR lands; the OCR patch must keep them.
+        let (st, _) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(serde_json::json!({
+            "title": "Pricing grid", "tags": ["pricing"]
+        }))).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (mut rx, _) = state.events.subscribe_with_revision();
+        let ocr = serde_json::json!({"ocr_text": "Quokka Pro $49/mo\nAnnual billing saves 20%"});
+        let (st, patched) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(ocr.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        let expected = "My own note: compare this pricing grid with ours.\n\n## Text in Image\n\nQuokka Pro $49/mo\nAnnual billing saves 20%";
+        assert_eq!(patched["body"], expected);
+        assert_eq!(patched["frontmatter"]["title"], "Pricing grid");
+        assert_eq!(patched["frontmatter"]["intent"], "pricing reference");
+        assert_eq!(patched["frontmatter"]["tags"], serde_json::json!(["pricing"]));
+        assert!(patched["frontmatter"]["word_count"].as_u64().unwrap() >= 14);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.kind, DaemonEventKind::CaptureUpdated);
+        assert_eq!(event.id.as_deref(), Some(id.as_str()));
+
+        // A repeated patch (retry) does not duplicate the section or emit a spurious SSE event.
+        let (st, again) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(ocr)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(again["body"], expected);
+        assert!(rx.try_recv().is_err(), "no-op OCR retry must not emit capture_updated");
+        let on_disk = std::fs::read_to_string(paths.root.join(again["rel_path"].as_str().unwrap())).unwrap();
+        assert_eq!(on_disk.matches("## Text in Image").count(), 1);
+
+        // Patching `body` and `ocr_text` in the same request merges OCR below the new body.
+        let (st, combo) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(serde_json::json!({
+            "body": "Updated pricing note.",
+            "ocr_text": "Quokka Pro $49/mo\nAnnual billing saves 20%"
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{combo}");
+        assert_eq!(
+            combo["body"],
+            "Updated pricing note.\n\n## Text in Image\n\nQuokka Pro $49/mo\nAnnual billing saves 20%"
+        );
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.kind, DaemonEventKind::CaptureUpdated);
+
+        let (_, hits) = send_json(&app, "GET", "/api/search?q=quokka", None).await;
+        assert_eq!(hits[0]["id"], id.as_str(), "{hits}");
+        let out = mcp_search(&paths, "quokka annual billing").await;
+        assert!(out.contains(&id), "{out}");
     }
 
     #[tokio::test]

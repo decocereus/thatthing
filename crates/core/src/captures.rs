@@ -380,6 +380,62 @@ pub fn first_sentences(text: &str, max_sentences: usize, max_chars: usize) -> St
     format!("{}…", cut.trim_end_matches(|c: char| c == ',' || c == ';' || c == ':'))
 }
 
+/// Heading of the body section that holds text read out of a screenshot.
+pub const OCR_HEADING: &str = "## Text in Image";
+const MAX_OCR_CHARS: usize = 20_000;
+
+/// Normalize OCR output: trim each line, keep at most one blank line between blocks,
+/// and cap the length. `None` when nothing readable is left.
+pub fn clean_ocr_text(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut pending_blank = false;
+    for line in raw.lines().map(str::trim) {
+        if line.is_empty() || line == OCR_HEADING {
+            pending_blank = !out.is_empty();
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if pending_blank { "\n\n" } else { "\n" });
+        }
+        pending_blank = false;
+        out.push_str(line);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.chars().count() > MAX_OCR_CHARS {
+        let mut cut: String = out.chars().take(MAX_OCR_CHARS).collect();
+        if let Some(sp) = cut.rfind(char::is_whitespace) {
+            if sp >= cut.len().saturating_sub(200) {
+                cut.truncate(sp);
+            }
+        }
+        out = format!("{}…", cut.trim_end());
+    }
+    Some(out)
+}
+
+/// Whether a capture body already has a `## Text in Image` section.
+pub fn has_ocr_section(body: &str) -> bool {
+    body.lines().any(|l| l.trim() == OCR_HEADING)
+}
+
+/// Add a `## Text in Image` section with `ocr` to a capture body.
+///
+/// The section goes below the user's note. A body that is only a placeholder (empty, the
+/// intent repeated, or the bare word "Screenshot") is replaced by the section. Returns
+/// `None` when there is nothing to add or the body already has the section.
+pub fn merge_ocr_text(body: &str, intent: &str, ocr: &str) -> Option<String> {
+    if has_ocr_section(body) {
+        return None;
+    }
+    let section = format!("{OCR_HEADING}\n\n{}", clean_ocr_text(ocr)?);
+    let note = body.trim();
+    let placeholder =
+        note.is_empty() || note == intent.trim() || note.eq_ignore_ascii_case("screenshot");
+    Some(if placeholder { section } else { format!("{note}\n\n{section}") })
+}
+
 /// Map an arbitrary extension to the small set of attachment types Engram stores.
 pub fn sanitize_attachment_ext(raw: &str) -> &'static str {
     let cleaned: String = raw
@@ -518,7 +574,17 @@ pub fn write_capture_with_status(
     tags.sort();
     tags.dedup();
 
-    let body = req.content.trim().to_string();
+    let content = req.content.trim();
+    let ocr_intent = if content == req.intent.trim() {
+        req.intent.as_str()
+    } else {
+        clean_intent.as_str()
+    };
+    let body = req
+        .ocr_text
+        .as_deref()
+        .and_then(|ocr| merge_ocr_text(content, ocr_intent, ocr))
+        .unwrap_or_else(|| content.to_string());
     let word_count = count_words(&body);
     let summary = req
         .summary
@@ -846,6 +912,75 @@ mod tests {
         );
         assert_eq!(extract_domain("https://www.Example.com/a"), Some("example.com".into()));
         assert_eq!(extract_domain("not a url"), None);
+    }
+
+    #[test]
+    fn ocr_text_is_cleaned_and_merged_once() {
+        assert_eq!(clean_ocr_text("  \n \t\n"), None);
+        assert_eq!(
+            clean_ocr_text("  Line one  \n\n\n\n  Line two\n## Text in Image\nLine three \n"),
+            Some("Line one\n\nLine two\n\nLine three".into())
+        );
+        let long = "word ".repeat(MAX_OCR_CHARS);
+        let capped = clean_ocr_text(&long).unwrap();
+        assert!(capped.chars().count() <= MAX_OCR_CHARS + 1 && capped.ends_with('…'));
+
+        // Unspaced / CJK text with an early space must not collapse to the first word.
+        let cjk = format!("序文 {}", "漢".repeat(MAX_OCR_CHARS + 50));
+        let capped_cjk = clean_ocr_text(&cjk).unwrap();
+        assert_eq!(capped_cjk.chars().count(), MAX_OCR_CHARS + 1);
+        assert!(capped_cjk.ends_with('…'));
+
+        // A user note stays on top; the section goes below it.
+        let merged = merge_ocr_text("My note about hooks.", "hooks", "Retention Hook 04:12").unwrap();
+        assert_eq!(merged, "My note about hooks.\n\n## Text in Image\n\nRetention Hook 04:12");
+        // A placeholder body (empty, the intent, or "Screenshot") becomes the section.
+        for body in ["", "  ", "hooks", "Screenshot"] {
+            assert_eq!(
+                merge_ocr_text(body, "hooks", "Retention Hook").as_deref(),
+                Some("## Text in Image\n\nRetention Hook"),
+                "{body:?}"
+            );
+        }
+        // Idempotent, and empty OCR changes nothing.
+        assert_eq!(merge_ocr_text(&merged, "hooks", "Something else"), None);
+        assert_eq!(merge_ocr_text("note", "", "   "), None);
+    }
+
+    #[test]
+    fn screenshot_capture_with_ocr_text_gets_body_and_summary() {
+        use base64::Engine;
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let req = CaptureRequest {
+            content: "retention reference".into(),
+            intent: "retention reference".into(),
+            attachment_base64: Some(base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G'])),
+            attachment_ext: Some("png".into()),
+            ocr_text: Some("Engram Creative Brain\nRetention Hook 04:12 keeps viewers past the first cut.".into()),
+            ..Default::default()
+        };
+        let item = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
+        assert!(item.body.starts_with("## Text in Image\n\nEngram Creative Brain"));
+        assert!(item.frontmatter.word_count.unwrap() >= 10);
+        assert!(item.frontmatter.summary.as_deref().unwrap().starts_with("Engram Creative Brain"));
+        let on_disk = fs::read_to_string(paths.root.join(&item.rel_path)).unwrap();
+        assert!(on_disk.contains("\n## Text in Image\n\nEngram Creative Brain\nRetention Hook 04:12"));
+
+        // Hashtag intent strips cleanly and still recognizes placeholder content consistently with PATCH.
+        let tagged_req = CaptureRequest {
+            content: "pricing grid".into(),
+            intent: "pricing grid #agency".into(),
+            attachment_base64: Some(base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G'])),
+            attachment_ext: Some("png".into()),
+            ocr_text: Some("Enterprise tier $99/mo".into()),
+            ..Default::default()
+        };
+        let tagged = write_capture(&paths, &tagged_req, "inbox".into(), vec![], 1.0).unwrap();
+        assert_eq!(tagged.frontmatter.intent, "pricing grid");
+        assert!(tagged.frontmatter.tags.contains(&"agency".to_string()));
+        assert_eq!(tagged.body, "## Text in Image\n\nEnterprise tier $99/mo");
     }
 
     #[test]

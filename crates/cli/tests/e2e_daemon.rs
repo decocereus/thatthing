@@ -852,3 +852,151 @@ async fn live_daemon_streams_vault_changes_over_sse() {
     std::fs::remove_file(&file).expect("remove external capture");
     events.expect_eventually("capture_deleted", "01OUTSIDE", Duration::from_secs(3)).await;
 }
+
+async fn mcp_brain_search(http: &reqwest::Client, base: &str, query: &str) -> String {
+    let resp: Value = http
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "brain_search", "arguments": { "query": query } }
+        }))
+        .send()
+        .await
+        .expect("mcp brain_search")
+        .error_for_status()
+        .expect("mcp brain_search 200")
+        .json()
+        .await
+        .expect("mcp search json");
+    resp["result"]["content"][0]["text"].as_str().expect("search text").to_string()
+}
+
+async fn search_ids(http: &reqwest::Client, base: &str, q: &str) -> Vec<String> {
+    let hits: Value = http
+        .get(format!("{base}/api/search"))
+        .query(&[("q", q)])
+        .send()
+        .await
+        .expect("search")
+        .error_for_status()
+        .expect("search 200")
+        .json()
+        .await
+        .expect("search json");
+    hits.as_array()
+        .expect("hits array")
+        .iter()
+        .filter_map(|h| h["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn live_daemon_screenshot_ocr_text_is_searchable() {
+    const REALTIME: Duration = Duration::from_millis(500);
+    const QUIET: Duration = Duration::from_millis(800);
+    // A real 1×1 PNG.
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    let vault = TempDir::new().expect("temp vault");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
+    let mut events = EventStream::open(&base).await;
+    events.expect_next("connected", None, REALTIME).await;
+
+    // 1. OCR finished before save: one request carries the image and its text.
+    let saved: Value = http
+        .post(format!("{base}/api/capture"))
+        .json(&json!({
+            "content": "hook timing",
+            "intent": "hook timing",
+            "attachment_base64": PNG_B64,
+            "attachment_ext": "png",
+            "ocr_text": "Engram Creative Brain — Retention Hook 04:12\nPlatypus cut lands on beat three.",
+            "skip_enrich": true
+        }))
+        .send()
+        .await
+        .expect("capture with ocr")
+        .error_for_status()
+        .expect("capture with ocr 200")
+        .json()
+        .await
+        .expect("capture json");
+    let first = saved["frontmatter"]["id"].as_str().expect("id").to_string();
+    assert_eq!(saved["frontmatter"]["type"], "screenshot");
+    assert!(saved["body"].as_str().unwrap().starts_with("## Text in Image\n\nEngram Creative Brain"));
+    assert!(saved["frontmatter"]["word_count"].as_u64().unwrap() > 0);
+    let md = std::fs::read_to_string(vault.path().join(saved["rel_path"].as_str().unwrap())).unwrap();
+    assert!(md.contains("## Text in Image\n\nEngram Creative Brain — Retention Hook 04:12"), "{md}");
+    assert_eq!(search_ids(&http, &base, "platypus").await, vec![first.clone()]);
+    assert!(mcp_brain_search(&http, &base, "platypus beat").await.contains(&first));
+    events.drain_until_quiet(QUIET).await;
+
+    // 2. OCR still running at save: instant save, then a PATCH adds the text.
+    let note = "Compare against our pricing page.";
+    let saved: Value = http
+        .post(format!("{base}/api/capture"))
+        .json(&json!({
+            "content": note,
+            "intent": "pricing grid",
+            "attachment_base64": PNG_B64,
+            "attachment_ext": "png",
+            "skip_enrich": true
+        }))
+        .send()
+        .await
+        .expect("capture without ocr")
+        .error_for_status()
+        .expect("capture without ocr 200")
+        .json()
+        .await
+        .expect("capture json");
+    let second = saved["frontmatter"]["id"].as_str().expect("id").to_string();
+    assert!(search_ids(&http, &base, "narwhal").await.is_empty());
+    events.drain_until_quiet(QUIET).await;
+
+    let ocr = json!({ "ocr_text": "Narwhal Team plan\n$29 per seat, billed yearly" });
+    let expected_body = format!("{note}\n\n## Text in Image\n\nNarwhal Team plan\n$29 per seat, billed yearly");
+    let patched: Value = http
+        .patch(format!("{base}/api/captures/{second}"))
+        .json(&ocr)
+        .send()
+        .await
+        .expect("ocr patch")
+        .error_for_status()
+        .expect("ocr patch 200")
+        .json()
+        .await
+        .expect("patch json");
+    events.expect_next("capture_updated", Some(&second), REALTIME).await;
+    events.drain_until_quiet(QUIET).await;
+    assert_eq!(patched["body"], expected_body);
+
+    // A duplicate OCR retry is a true no-op: no duplicate section and no spurious SSE event.
+    let retry: Value = http
+        .patch(format!("{base}/api/captures/{second}"))
+        .json(&ocr)
+        .send()
+        .await
+        .expect("ocr retry patch")
+        .error_for_status()
+        .expect("ocr retry 200")
+        .json()
+        .await
+        .expect("retry json");
+    assert_eq!(retry["body"], expected_body);
+    assert!(
+        events.next_within(Duration::from_millis(400)).await.is_none(),
+        "no-op duplicate OCR patch must not emit SSE events"
+    );
+    let got = get_capture(&http, &base, &second).await;
+    assert_eq!(got["body"].as_str().unwrap().matches("## Text in Image").count(), 1);
+    assert_eq!(got["frontmatter"]["intent"], "pricing grid");
+    assert_eq!(search_ids(&http, &base, "narwhal").await, vec![second.clone()]);
+    assert!(mcp_brain_search(&http, &base, "narwhal seat").await.contains(&second));
+}

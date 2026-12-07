@@ -65,7 +65,14 @@ final class HUDModel: ObservableObject {
     @Published var pageTitle: String?
     @Published var sourceURL: String?
     @Published var imagePNG: Data? {
-        didSet { decodeImage() }
+        didSet {
+            decodeImage()
+            if mode == .capture {
+                startOCR()
+            } else {
+                resetOCR()
+            }
+        }
     }
     /// Decoded once per image, so typing doesn't re-decode a multi-megabyte PNG.
     private(set) var imagePreview: NSImage?
@@ -101,6 +108,15 @@ final class HUDModel: ObservableObject {
     private var previewTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var extractionTask: Task<Void, Never>?
+    /// Vision OCR of `imagePNG`. Started whenever the image changes.
+    private var ocrTask: Task<String?, Never>?
+    /// The text `ocrTask` found, once it finished. Nil while it runs or when the image has no text.
+    private var ocrText: String?
+    private var isOCRFinished = false
+    /// Bumped per image, so a handed-off recognition of an earlier image can't overwrite the state.
+    private var ocrGeneration = 0
+    /// Set when the HUD closes so an in-flight failed save cancels its pending OCR instead of leaking it.
+    private var isDismissed = false
     private let extractionTarget: (pid: pid_t, bundleID: String?)?
     private var hasStartedExtraction = false
     /// The user removed the highlight, so one the page script reports later stays out.
@@ -129,6 +145,7 @@ final class HUDModel: ObservableObject {
         }
         refreshPreview()
         if mode == .capture {
+            startOCR()
             startPageExtraction()
         }
     }
@@ -167,6 +184,9 @@ final class HUDModel: ObservableObject {
             loadResults(debounced: false)
         }
         if newMode == .capture {
+            if imagePNG != nil, ocrTask == nil, !isOCRFinished {
+                startOCR()
+            }
             startPageExtraction()
         }
     }
@@ -340,9 +360,36 @@ final class HUDModel: ObservableObject {
 
     /// Stops in-flight work when the HUD closes.
     func cancelBackgroundWork() {
+        isDismissed = true
         previewTask?.cancel()
         searchTask?.cancel()
         extractionTask?.cancel()
+        ocrTask?.cancel()
+    }
+
+    // MARK: - Screenshot OCR
+
+    private func resetOCR() {
+        ocrTask?.cancel()
+        ocrTask = nil
+        ocrText = nil
+        isOCRFinished = false
+        ocrGeneration += 1
+    }
+
+    /// Reads the text in the current image in the background, so it can ride along with the save.
+    private func startOCR() {
+        resetOCR()
+        guard let png = imagePNG else { return }
+        let generation = ocrGeneration
+        ocrTask = Task { [weak self] in
+            let text = await ScreenshotOCR.recognizeText(png: png)
+            if let self, self.ocrGeneration == generation, !Task.isCancelled {
+                self.ocrText = text
+                self.isOCRFinished = true
+            }
+            return text
+        }
     }
 
     // MARK: - Page extraction
@@ -427,6 +474,11 @@ final class HUDModel: ObservableObject {
         let sourceURL = effectiveSourceURL
         let fallbackContent = sourceURL ?? (intentText.isEmpty ? "Screenshot" : intentText)
         let (content, skipEnrich) = captureContent(note: noteText, fallback: fallbackContent)
+        // OCR usually finishes while the intent is typed and goes in the same request. If it is
+        // still running, the save doesn't wait: the client patches the text in once it's ready.
+        let hasImage = imagePNG != nil
+        let pendingOCR = hasImage && !isOCRFinished ? ocrTask : nil
+        if pendingOCR != nil { ocrTask = nil }
         let payload = CaptureRequestPayload(
             content: content,
             intent: intentText,
@@ -442,12 +494,16 @@ final class HUDModel: ObservableObject {
             attachmentBase64: imagePNG?.base64EncodedString(),
             attachmentExt: imagePNG != nil ? "png" : nil,
             skipEnrich: skipEnrich,
-            asyncEnrich: skipEnrich ? nil : true
+            asyncEnrich: skipEnrich ? nil : true,
+            ocrText: hasImage ? ocrText : nil
         )
 
         Task {
             do {
                 let saved = try await client.submitCapture(payload)
+                if let pendingOCR {
+                    client.attachOCRText(toCapture: saved.frontmatter.id, from: pendingOCR)
+                }
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
                     toast = HUDToast(message: "Saved to \(spaceName(saved.frontmatter.space))")
                 }
@@ -456,6 +512,12 @@ final class HUDModel: ObservableObject {
             } catch {
                 isSaving = false
                 errorMessage = error.localizedDescription
+                // Keep the recognition for a retry while the HUD is still open; cancel if dismissed.
+                if isDismissed {
+                    pendingOCR?.cancel()
+                } else if let pendingOCR, ocrTask == nil, imagePNG != nil {
+                    ocrTask = pendingOCR
+                }
             }
         }
     }

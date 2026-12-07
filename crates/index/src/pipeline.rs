@@ -6,10 +6,10 @@ use crate::enrich::{enrich_url, EnrichedContent};
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
 use engram_core::{
-    capture_write_lock, count_words, derive_title, detect_capture_type, extract_domain,
-    extract_url_from_content, load_capture_file, read_capture_by_id, refresh_derived_metadata,
-    sanitize_attachment_ext, save_capture_item, write_capture, write_capture_with_status,
-    VaultPaths,
+    capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
+    extract_domain, extract_url_from_content, load_capture_file, read_capture_by_id,
+    refresh_derived_metadata, sanitize_attachment_ext, save_capture_item, write_capture,
+    write_capture_with_status, VaultPaths,
 };
 use engram_protocol::{CaptureItem, CaptureRequest, CaptureType, EngramConfig, SearchHit};
 use std::time::Duration;
@@ -43,6 +43,14 @@ pub fn enrichment_target(req: &CaptureRequest) -> Option<String> {
     let url = request_url(req)?;
     let ctype = initial_capture_type(req, Some(&url));
     (!matches!(ctype, CaptureType::Screenshot)).then_some(url)
+}
+
+/// Text the classifier reads: the content plus any cleaned OCR text from an attached image.
+fn classification_content(req: &CaptureRequest) -> String {
+    match req.ocr_text.as_deref().and_then(clean_ocr_text) {
+        Some(ocr) => format!("{}\n\n{ocr}", req.content),
+        None => req.content.clone(),
+    }
 }
 
 /// Capture type implied by the request before any network enrichment.
@@ -139,7 +147,7 @@ pub async fn capture_with_enrichment(
             let cls = build_classifier(&cfg.classifier);
             let res = cls
                 .classify(&ClassifyInput {
-                    content: req.content.clone(),
+                    content: classification_content(&req),
                     intent: req.intent.clone(),
                     title: req.title.clone(),
                     source_url: url.clone(),
@@ -181,7 +189,7 @@ pub fn capture_without_enrichment(
         Some(sp) => (sp, None, Vec::new(), 1.0),
         None => {
             let res = LocalClassifier::new(cfg.classifier.confidence_threshold).classify_sync(&ClassifyInput {
-                content: req.content.clone(),
+                content: classification_content(&req),
                 intent: req.intent.clone(),
                 title: req.title.clone(),
                 source_url: url,
@@ -703,6 +711,20 @@ mod tests {
         assert!(updated.frontmatter.pinned);
         assert!(read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap().frontmatter.pinned);
         assert!(update_capture(&paths, &index, "NOPE", |_| Ok(true)).unwrap().is_none());
+    }
+
+    #[test]
+    fn ocr_text_routes_screenshot_via_local_classifier() {
+        let (_tmp, paths, cfg) = vault();
+        let req = CaptureRequest {
+            content: "Screenshot".into(),
+            intent: "".into(),
+            capture_type: Some(CaptureType::Screenshot),
+            ocr_text: Some("Video editing pacing breakdown: retention hooks, jump cuts, and montage sound".into()),
+            ..Default::default()
+        };
+        let outcome = capture_without_enrichment(&paths, &cfg, req).unwrap();
+        assert_eq!(outcome.item.frontmatter.space, "video-editing");
     }
 
     fn serde_yaml_frontmatter() -> engram_protocol::CaptureFrontmatter {

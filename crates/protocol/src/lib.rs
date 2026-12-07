@@ -495,6 +495,10 @@ pub struct CaptureRequest {
     /// Save without waiting for network enrichment; the daemon enriches in the background.
     #[serde(default)]
     pub async_enrich: bool,
+    /// Text the client read out of the attached image (on-device OCR). Saved in the body
+    /// under a `## Text in Image` section so search and agents can read it.
+    #[serde(default)]
+    pub ocr_text: Option<String>,
 }
 
 /// Lightweight link preview request used by the capture sheet before saving.
