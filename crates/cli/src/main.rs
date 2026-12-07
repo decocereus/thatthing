@@ -751,6 +751,8 @@ impl WeakEventBus {
 struct DaemonState {
     vault_root: PathBuf,
     vault_key: Arc<Mutex<Option<VaultKey>>>,
+    /// Serializes `sync_once` between the 15s background loop and manual `POST /api/sync`.
+    sync_lock: Arc<Mutex<()>>,
     enrich_slots: Arc<Semaphore>,
     events: EventBus,
     /// Semantic embedder, set once it has loaded in the background. Empty means lexical-only.
@@ -762,6 +764,7 @@ impl DaemonState {
         Self {
             vault_root,
             vault_key: Arc::new(Mutex::new(vault_key)),
+            sync_lock: Arc::new(Mutex::new(())),
             enrich_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_ENRICHMENTS)),
             events: EventBus::new(),
             semantic: Arc::new(OnceLock::new()),
@@ -911,12 +914,14 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
             interval.tick().await;
             let key_opt = bg_state.vault_key.lock().await.clone();
             if let Some(key) = key_opt {
-                if let Ok((paths, cfg)) = load_or_init_config(&bg_state.vault_root) {
-                    if cfg.sync.enabled {
-                        let engine = SyncEngine::new(paths);
-                        match engine.sync_once(&cfg, &key).await {
-                            Ok(rep) => bg_state.emit_synced(&rep),
-                            Err(e) => tracing::warn!("background sync error: {e}"),
+                if let Ok(_sync_guard) = bg_state.sync_lock.try_lock() {
+                    if let Ok((paths, cfg)) = load_or_init_config(&bg_state.vault_root) {
+                        if cfg.sync.enabled {
+                            let engine = SyncEngine::new(paths);
+                            match engine.sync_once(&cfg, &key).await {
+                                Ok(rep) => bg_state.emit_synced(&rep),
+                                Err(e) => tracing::warn!("background sync error: {e}"),
+                            }
                         }
                     }
                 }
@@ -1061,7 +1066,7 @@ fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &std::path::Path
     let Some(rel) = vault_rel_path(paths, abs) else {
         return Ok(PathChange::Ignored);
     };
-    if !rel.starts_with("captures/") {
+    if !rel.starts_with("captures/") || engram_core::is_auxiliary_capture_file(&rel) {
         return Ok(PathChange::Ignored);
     }
     if !abs.exists() {
@@ -1568,6 +1573,7 @@ async fn api_sync(
             .clone()
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "enter your vault passphrase to sync"))?
     };
+    let _sync_guard = st.sync_lock.lock().await;
     let engine = SyncEngine::new(paths);
     let rep = engine
         .sync_once(&cfg, &key)

@@ -10,11 +10,11 @@ pub use adapters::{
 pub use captures::{
     capture_write_lock, clean_ocr_text, count_words, delete_capture_by_id, derive_summary,
     derive_title, detect_capture_type, extract_domain, extract_url_from_content, first_sentences,
-    has_ocr_section, list_captures, load_capture_file, merge_ocr_text, normalize_url_for_dedup,
-    parse_capture_markdown, read_capture_by_id, refresh_derived_metadata,
-    remove_capture_files_unlocked, render_capture_markdown, sanitize_attachment_ext,
-    save_capture_item, slugify, split_intent_hashtags, write_capture, write_capture_with_status,
-    OCR_HEADING,
+    has_ocr_section, is_auxiliary_capture_file, list_captures, load_capture_file, merge_ocr_text,
+    normalize_url_for_dedup, parse_capture_markdown, read_capture_by_id,
+    refresh_derived_metadata, remove_capture_files_unlocked, render_capture_markdown,
+    sanitize_attachment_ext, save_capture_item, slugify, split_intent_hashtags, write_capture,
+    write_capture_with_status, OCR_HEADING,
 };
 pub use config::{
     default_spaces, default_vault_dir, init_vault, load_config, load_or_init_config, save_config,

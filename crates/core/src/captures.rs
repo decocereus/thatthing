@@ -706,6 +706,12 @@ pub fn remove_capture_files_unlocked(
     Ok(Some(item.clone()))
 }
 
+/// Returns `true` for sync conflict copies (`*.conflict-*`) and in-flight atomic temp files
+/// (`*.engram-tmp-*`) that must never be indexed as live captures or synced.
+pub fn is_auxiliary_capture_file(path: &str) -> bool {
+    path.contains(".conflict-") || path.contains(".engram-tmp-")
+}
+
 pub fn list_captures(paths: &VaultPaths) -> Result<Vec<CaptureItem>> {
     if !paths.captures_dir.exists() {
         return Ok(Vec::new());
@@ -729,6 +735,9 @@ pub fn list_captures(paths: &VaultPaths) -> Result<Vec<CaptureItem>> {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
+        if is_auxiliary_capture_file(&rel) {
+            continue;
+        }
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(item) = parse_capture_markdown(&raw, rel) {
                 items.push(item);
@@ -991,5 +1000,37 @@ mod tests {
         let (intent, tags) = split_intent_hashtags("ranked #1 hook, #wow.");
         assert_eq!(intent, "ranked #1 hook,");
         assert_eq!(tags, vec!["wow"]);
+    }
+
+    #[test]
+    fn list_captures_ignores_conflict_copies_and_temp_files() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let req = CaptureRequest {
+            content: "live body".into(),
+            intent: "live intent".into(),
+            title: Some("Live Title".into()),
+            ..Default::default()
+        };
+        let live = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
+        let live_raw = fs::read_to_string(paths.root.join(&live.rel_path)).unwrap();
+        let conflict_raw = live_raw.replace("live body", "stale conflict body");
+        // Write a conflict copy and a temp file carrying the exact same frontmatter.id.
+        fs::write(
+            paths.captures_dir.join(format!("{}-live-title.conflict-mac-r1-deadbeef.md", live.frontmatter.id)),
+            &conflict_raw,
+        )
+        .unwrap();
+        fs::write(paths.captures_dir.join(".engram-tmp-123.md"), &conflict_raw).unwrap();
+
+        let listed = list_captures(&paths).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].rel_path, live.rel_path);
+        assert_eq!(listed[0].body, "live body");
+
+        let read = read_capture_by_id(&paths, &live.frontmatter.id).unwrap().unwrap();
+        assert_eq!(read.rel_path, live.rel_path);
+        assert_eq!(read.body, "live body");
     }
 }

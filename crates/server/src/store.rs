@@ -391,9 +391,14 @@ impl MetadataStore for PostgresMetadataStore {
     }
 
     async fn pull_changes(&self, vault_id: &str, since_rev: i64) -> Result<PullChangesResponse> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+
         let latest_rev: i64 = sqlx::query_scalar("SELECT latest_rev FROM vaults WHERE vault_id = $1")
             .bind(vault_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
             .unwrap_or(0);
 
@@ -403,8 +408,10 @@ impl MetadataStore for PostgresMetadataStore {
         )
         .bind(vault_id)
         .bind(since_rev)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+
+        tx.commit().await?;
 
         let entries = rows
             .into_iter()
@@ -434,6 +441,14 @@ impl MetadataStore for PostgresMetadataStore {
     ) -> Result<PushCommitResponse> {
         let mut tx = self.pool.begin().await?;
 
+        // Lock the vault row first so all commits for this vault serialize strictly.
+        // Without this, `SELECT ... FROM entries ... FOR UPDATE` locks nothing on a new path
+        // and two concurrent creates both pass and the second overwrites the first (F4).
+        sqlx::query("SELECT latest_rev FROM vaults WHERE vault_id = $1 FOR UPDATE")
+            .bind(vault_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
         let existing = sqlx::query(
             "SELECT rel_path, rev, blob_key, ciphertext_hash, plaintext_hash, size_bytes, deleted, device_id, updated_at
              FROM entries WHERE vault_id = $1 AND rel_path = $2 FOR UPDATE",
@@ -457,6 +472,7 @@ impl MetadataStore for PostgresMetadataStore {
             };
             if server_entry.rev != req.base_rev && server_entry.plaintext_hash != req.plaintext_hash
             {
+                tx.rollback().await?;
                 return Ok(PushCommitResponse::Conflict { server_entry });
             }
         }

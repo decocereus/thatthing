@@ -1,11 +1,11 @@
 ----------------------------- MODULE EngramSync -----------------------------
 (***************************************************************************)
-(* Model of Engram's E2EE multi-device sync at commit b022b93.             *)
+(* Model of Engram's E2EE multi-device sync protocol (F1–F5 fixed).        *)
 (*                                                                         *)
-(*   client  crates/sync/src/lib.rs     SyncEngine::sync_once (141-469)    *)
+(*   client  crates/sync/src/lib.rs     SyncEngine::sync_once (144-498)    *)
 (*   server  crates/server/src/lib.rs   commit (174), changes (197)        *)
 (*           crates/server/src/store.rs SqliteMetadataStore (144-283)      *)
-(*                                      PostgresMetadataStore (393-517)    *)
+(*                                      PostgresMetadataStore (393-533)    *)
 (*   types   crates/protocol/src/lib.rs SyncEntryMeta (550),               *)
 (*           PushCommitRequest (569), PushCommitResponse (582)             *)
 (*                                                                         *)
@@ -41,20 +41,20 @@ VARIABLES
     \* ---- server: store.rs `entries` and `vaults` tables ----
     server,      \* [Paths -> Entry]   one `entries` row per (vault_id, rel_path); rev = 0 means no row
     latestRev,   \* vaults.latest_rev
-    pgLock,      \* [Paths -> Devices \cup {None}]  Postgres `FOR UPDATE` row lock (store.rs:439)
+    pgVaultLock, \* Devices \cup {None}  Postgres `SELECT ... FROM vaults ... FOR UPDATE` (store.rs)
     \* ---- device disk: survives crashes ----
     disk,        \* [Devices -> [Paths -> version]]   the vault file at rel_path
-    ccopy,       \* [Devices -> [Paths -> [Devices -> version]]]  <stem>.conflict-<dev>.<ext> (lib.rs:534)
-    saved,       \* [Devices -> SyncState]   .engram sync_state_file written by save_state (lib.rs:61)
+    ccopy,       \* [Devices -> [Paths -> SUBSET (1..MaxVersions)]]  unique conflict copies (write_conflict_copy)
+    saved,       \* [Devices -> SyncState]   .engram sync_state_file written by save_state
     \* ---- in-flight sync_once: lost on crash ----
     pc,          \* [Devices -> step label]
-    mem,         \* [Devices -> SyncState]   `let mut state = self.load_state()` (lib.rs:163)
+    mem,         \* [Devices -> SyncState]   `let mut state = self.load_state()`
     pullBuf,     \* [Devices -> Seq(Entry with path)]  pull.entries still to apply
     pullLatest,  \* [Devices -> Nat]  pull.latest_rev
-    pending,     \* [Devices -> record]  entry being downloaded + local_dirty computed before the await
-    scanSnap,    \* [Devices -> [Paths -> version]]  disk_files = scan_syncable_files() (lib.rs:298)
-    pushQ,       \* [Devices -> Seq(Paths)]  remaining disk_files to push (lib.rs:299)
-    delQ,        \* [Devices -> Seq(Paths)]  tracked_paths for deletes (lib.rs:409)
+    pending,     \* [Devices -> record]  entry being downloaded across download_and_decrypt().await
+    scanSnap,    \* [Devices -> [Paths -> version]]  disk_files = scan_syncable_files()
+    pushQ,       \* [Devices -> Seq(Paths)]  remaining disk_files to push
+    delQ,        \* [Devices -> Seq(Paths)]  tracked_paths for deletes
     req,         \* [Devices -> PushCommitRequest in flight]
     \* ---- history, used only by the properties ----
     nextV,       \* next fresh version number
@@ -63,7 +63,7 @@ VARIABLES
     blind,       \* versions the server replaced although the pushing device never held them
     nDeletes, nCrashes
 
-vars == <<server, latestRev, pgLock, disk, ccopy, saved, pc, mem, pullBuf, pullLatest,
+vars == <<server, latestRev, pgVaultLock, disk, ccopy, saved, pc, mem, pullBuf, pullLatest,
           pending, scanSnap, pushQ, delQ, req, nextV, parent, userDeleted, blind,
           nDeletes, nCrashes>>
 
@@ -72,7 +72,7 @@ NoRow   == [rev |-> 0, hash |-> 0, blob |-> 0, deleted |-> FALSE, dev |-> None]
 NoTrack == [has |-> FALSE, rev |-> 0, hash |-> 0, deleted |-> FALSE]
 EmptyState == [cursor |-> 0, files |-> [p \in Paths |-> NoTrack]]
 NoReq   == [path |-> None, base |-> 0, hash |-> 0, blob |-> 0, deleted |-> FALSE, from |-> "push"]
-NoPend  == [e |-> NoRow, path |-> None, dirty |-> FALSE]
+NoPend  == [e |-> NoRow, path |-> None]
 
 Max(a, b) == IF a > b THEN a ELSE b
 Track(rev, hash, del) == [has |-> TRUE, rev |-> rev, hash |-> hash, deleted |-> del]
@@ -90,7 +90,7 @@ SortByRev(S) ==
                  blob |-> server[m].blob, deleted |-> server[m].deleted,
                  dev |-> server[m].dev] >> \o SortByRev(S \ {m})
 
-\* local_dirty (lib.rs:196-201). local = 0 is `local_hash == None`.
+\* is_local_dirty (lib.rs). local = 0 is `local_hash == None`.
 Dirty(local, t) ==
     CASE local /= 0 /\ t.has      -> local /= t.hash
       [] local /= 0 /\ ~t.has     -> TRUE
@@ -101,16 +101,16 @@ Dirty(local, t) ==
 \* conflict copy, or a file its user deleted)?
 Holds(d, p, v, pushed) ==
     \/ v \in AncOrSelf(pushed)
-    \/ \E w \in Devices : v \in AncOrSelf(ccopy[d][p][w])
+    \/ \E w \in ccopy[d][p] : v \in AncOrSelf(w)
     \/ \E x \in userDeleted : x[1] = d /\ x[2] = p /\ v \in AncOrSelf(x[3])
 
 -----------------------------------------------------------------------------
 Init ==
     /\ server = [p \in Paths |-> NoRow]
     /\ latestRev = 0
-    /\ pgLock = [p \in Paths |-> None]
+    /\ pgVaultLock = None
     /\ disk = [d \in Devices |-> [p \in Paths |-> 0]]
-    /\ ccopy = [d \in Devices |-> [p \in Paths |-> [w \in Devices |-> 0]]]
+    /\ ccopy = [d \in Devices |-> [p \in Paths |-> {}]]
     /\ saved = [d \in Devices |-> EmptyState]
     /\ pc = [d \in Devices |-> "idle"]
     /\ mem = [d \in Devices |-> EmptyState]
@@ -140,7 +140,7 @@ UserSave(d, p) ==
     /\ disk' = [disk EXCEPT ![d][p] = nextV]
     /\ parent' = [parent EXCEPT ![nextV] = disk[d][p]]
     /\ nextV' = nextV + 1
-    /\ UNCHANGED <<server, latestRev, pgLock, ccopy, saved, pc, ClientVars,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, ccopy, saved, pc, ClientVars,
                    userDeleted, blind, nDeletes, nCrashes>>
 
 UserDelete(d, p) ==
@@ -148,35 +148,34 @@ UserDelete(d, p) ==
     /\ disk' = [disk EXCEPT ![d][p] = 0]
     /\ userDeleted' = userDeleted \cup {<<d, p, disk[d][p]>>}
     /\ nDeletes' = nDeletes + 1
-    /\ UNCHANGED <<server, latestRev, pgLock, ccopy, saved, pc, ClientVars,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, ccopy, saved, pc, ClientVars,
                    nextV, parent, blind, nCrashes>>
 
 -----------------------------------------------------------------------------
 (* sync_once, one step per await-delimited block.                          *)
 
-\* lib.rs:163 `let mut state = self.load_state();`
+\* `let mut state = self.load_state();`
 StartSync(d) ==
     /\ pc[d] = "idle"
     /\ mem' = [mem EXCEPT ![d] = saved[d]]
     /\ pc' = [pc EXCEPT ![d] = "pull"]
-    /\ UNCHANGED <<server, latestRev, pgLock, disk, ccopy, saved, pullBuf, pullLatest,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, disk, ccopy, saved, pullBuf, pullLatest,
                    pending, scanSnap, pushQ, delQ, req, History>>
 
-\* lib.rs:170-182 GET /v1/sync/changes?since_rev=last_synced_rev
-\* -> store.rs:144-185 pull_changes (one step: SQLite holds the Mutex).
+\* GET /v1/sync/changes?since_rev=last_synced_rev
+\* SQLite holds Mutex; Postgres uses REPEATABLE READ READ ONLY transaction.
 Pull(d) ==
     /\ pc[d] = "pull"
     /\ pullBuf' = [pullBuf EXCEPT ![d] =
                      SortByRev({p \in Paths : server[p].rev > mem[d].cursor})]
     /\ pullLatest' = [pullLatest EXCEPT ![d] = latestRev]
     /\ pc' = [pc EXCEPT ![d] = "apply"]
-    /\ UNCHANGED <<server, latestRev, pgLock, disk, ccopy, saved, mem, pending,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, disk, ccopy, saved, mem, pending,
                    scanSnap, pushQ, delQ, req, History>>
 
-\* lib.rs:185-238 for each entry: read local file, compute local_dirty,
-\* then the deleted branch (203-222) or the identical branch (224-237) run
-\* without an await. Otherwise download_and_decrypt awaits (240-249).
-\* When the buffer is empty: lib.rs:295 cursor := max(cursor, latest_rev).
+\* For each pulled entry: skip if already tracked at rev >= entry.rev, handle
+\* deleted or already-identical without an await, else await download_and_decrypt.
+\* When buffer is empty: cursor := max(cursor, pull.latest_rev).
 ApplyEntry(d) ==
     /\ pc[d] = "apply"
     /\ IF pullBuf[d] = << >>
@@ -189,8 +188,12 @@ ApplyEntry(d) ==
                 t     == mem[d].files[p]
                 dirty == Dirty(local, t)
             IN
-            IF e.deleted THEN
-                 \* lib.rs:203-221
+            IF t.has /\ t.rev >= e.rev THEN
+                 \* Already applied or committed this revision (e.g. own push).
+                 /\ mem' = [mem EXCEPT ![d].cursor = Max(@, e.rev)]
+                 /\ pullBuf' = [pullBuf EXCEPT ![d] = Tail(@)]
+                 /\ UNCHANGED <<disk, pc, pending>>
+            ELSE IF e.deleted THEN
                  /\ disk' = IF ~dirty /\ local /= 0
                             THEN [disk EXCEPT ![d][p] = 0] ELSE disk
                  /\ mem' = [mem EXCEPT ![d].files[p] = Track(e.rev, e.hash, TRUE),
@@ -198,29 +201,33 @@ ApplyEntry(d) ==
                  /\ pullBuf' = [pullBuf EXCEPT ![d] = Tail(@)]
                  /\ UNCHANGED <<pc, pending>>
             ELSE IF local /= 0 /\ local = e.hash THEN
-                 \* lib.rs:224-236 "Already identical locally"
                  /\ mem' = [mem EXCEPT ![d].files[p] = Track(e.rev, e.hash, FALSE),
                                        ![d].cursor = Max(@, e.rev)]
                  /\ pullBuf' = [pullBuf EXCEPT ![d] = Tail(@)]
                  /\ UNCHANGED <<disk, pc, pending>>
             ELSE
-                 \* lib.rs:240 await download_and_decrypt; local_dirty is already fixed.
-                 /\ pending' = [pending EXCEPT ![d] = [e |-> e, path |-> p, dirty |-> dirty]]
+                 \* await download_and_decrypt; disk state is re-checked in ApplyWrite (F3).
+                 /\ pending' = [pending EXCEPT ![d] = [e |-> e, path |-> p]]
                  /\ pc' = [pc EXCEPT ![d] = "applyWrite"]
                  /\ UNCHANGED <<disk, mem, pullBuf>>
-    /\ UNCHANGED <<server, latestRev, pgLock, ccopy, saved, pullLatest, scanSnap,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, ccopy, saved, pullLatest, scanSnap,
                    pushQ, delQ, req, History>>
 
-\* lib.rs:251-293 after the download returns.
+\* After download_and_decrypt().await returns: re-read disk and recompute dirty (F3),
+\* writing unique conflict copies that never overwrite earlier ones (F2).
 ApplyWrite(d) ==
     /\ pc[d] = "applyWrite"
-    /\ LET e == pending[d].e
-           p == pending[d].path
-       IN /\ IF pending[d].dirty
-             THEN \* lib.rs:251-273 conflict copy named after entry.device_id
-                  /\ ccopy' = [ccopy EXCEPT ![d][p][e.dev] = e.blob]
+    /\ LET e     == pending[d].e
+           p     == pending[d].path
+           local == disk[d][p]
+           t     == mem[d].files[p]
+           dirty == Dirty(local, t)
+       IN /\ IF local /= 0 /\ local = e.hash THEN
+                  /\ UNCHANGED <<disk, ccopy>>
+             ELSE IF dirty THEN
+                  /\ ccopy' = [ccopy EXCEPT ![d][p] = @ \cup {e.blob}]
                   /\ UNCHANGED disk
-             ELSE \* lib.rs:274-291 fs::write(full_path, plaintext)
+             ELSE
                   /\ disk' = [disk EXCEPT ![d][p] = e.blob]
                   /\ UNCHANGED ccopy
           /\ mem' = [mem EXCEPT ![d].files[p] = Track(e.rev, e.hash, FALSE),
@@ -228,23 +235,21 @@ ApplyWrite(d) ==
     /\ pullBuf' = [pullBuf EXCEPT ![d] = Tail(@)]
     /\ pending' = [pending EXCEPT ![d] = NoPend]
     /\ pc' = [pc EXCEPT ![d] = "apply"]
-    /\ UNCHANGED <<server, latestRev, pgLock, saved, pullLatest, scanSnap, pushQ, delQ,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, saved, pullLatest, scanSnap, pushQ, delQ,
                    req, History>>
 
-\* lib.rs:298 let disk_files = self.scan_syncable_files();
+\* let disk_files = self.scan_syncable_files();
 Scan(d) ==
     /\ pc[d] = "scan"
     /\ scanSnap' = [scanSnap EXCEPT ![d] = disk[d]]
     /\ pushQ' = [pushQ EXCEPT ![d] =
                    SelectSeq(PathOrder, LAMBDA p : disk[d][p] /= 0)]
     /\ pc' = [pc EXCEPT ![d] = "push"]
-    /\ UNCHANGED <<server, latestRev, pgLock, disk, ccopy, saved, mem, pullBuf,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, disk, ccopy, saved, mem, pullBuf,
                    pullLatest, pending, delQ, req, History>>
 
-\* lib.rs:299-336 for each scanned file: skip if unchanged (301-306), else
-\* base_rev (308), fs::read (310; `?` aborts if the file is gone), upload.
-\* The hash sent is the one from the scan, the blob is what fs::read returned.
-\* At the end of the loop: lib.rs:409 tracked_paths = state.files.keys().
+\* For each scanned file: skip if unchanged, else fs::read (skipping NotFound),
+\* compute plaintext_hash from the exact bytes read (F5), re-check unchanged, and upload.
 PushNext(d) ==
     /\ pc[d] = "push"
     /\ IF pushQ[d] = << >>
@@ -252,31 +257,27 @@ PushNext(d) ==
                           SelectSeq(PathOrder, LAMBDA p : mem[d].files[p].has)]
             /\ pc' = [pc EXCEPT ![d] = "del"]
             /\ UNCHANGED <<pushQ, req>>
-       ELSE LET p == Head(pushQ[d])
-                t == mem[d].files[p]
-                h == scanSnap[d][p]
+       ELSE LET p   == Head(pushQ[d])
+                t   == mem[d].files[p]
+                h   == scanSnap[d][p]
+                cur == disk[d][p]
             IN
-            IF t.has /\ ~t.deleted /\ t.hash = h THEN
+            IF (t.has /\ ~t.deleted /\ t.hash = h) \/ cur = 0 \/ (t.has /\ ~t.deleted /\ t.hash = cur) THEN
                  /\ pushQ' = [pushQ EXCEPT ![d] = Tail(@)]
                  /\ UNCHANGED <<pc, req, delQ>>
-            ELSE IF disk[d][p] = 0 THEN
-                 \* fs::read(&full_path)? fails -> sync_once returns Err, no save_state
-                 /\ pc' = [pc EXCEPT ![d] = "idle"]
-                 /\ UNCHANGED <<pushQ, req, delQ>>
             ELSE
                  /\ req' = [req EXCEPT ![d] =
                               [path |-> p, base |-> IF t.has THEN t.rev ELSE 0,
-                               hash |-> h, blob |-> disk[d][p], deleted |-> FALSE,
+                               hash |-> cur, blob |-> cur, deleted |-> FALSE,
                                from |-> "push"]]
                  /\ pushQ' = [pushQ EXCEPT ![d] = Tail(@)]
                  /\ pc' = [pc EXCEPT ![d] = "commit"]
                  /\ UNCHANGED delQ
-    /\ UNCHANGED <<server, latestRev, pgLock, disk, ccopy, saved, mem, pullBuf, pullLatest,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, disk, ccopy, saved, mem, pullBuf, pullLatest,
                    pending, scanSnap, History>>
 
-\* lib.rs:410-435 for each tracked path that is not deleted and not in
-\* disk_files (the scan snapshot), POST a delete commit with base_rev = t.rev.
-\* Then lib.rs:451-453 save_state.
+\* For each tracked path that is not deleted, not in disk_files, and still absent on disk,
+\* POST a delete commit with base_rev = t.rev.
 DelNext(d) ==
     /\ pc[d] = "del"
     /\ IF delQ[d] = << >>
@@ -285,7 +286,7 @@ DelNext(d) ==
        ELSE LET p == Head(delQ[d])
                 t == mem[d].files[p]
             IN
-            IF ~t.has \/ t.deleted \/ scanSnap[d][p] /= 0 THEN
+            IF ~t.has \/ t.deleted \/ scanSnap[d][p] /= 0 \/ disk[d][p] /= 0 THEN
                  /\ delQ' = [delQ EXCEPT ![d] = Tail(@)]
                  /\ UNCHANGED <<pc, req>>
             ELSE
@@ -294,14 +295,14 @@ DelNext(d) ==
                                deleted |-> TRUE, from |-> "del"]]
                  /\ delQ' = [delQ EXCEPT ![d] = Tail(@)]
                  /\ pc' = [pc EXCEPT ![d] = "commit"]
-    /\ UNCHANGED <<server, latestRev, pgLock, disk, ccopy, saved, mem, pullBuf,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, disk, ccopy, saved, mem, pullBuf,
                    pullLatest, pending, scanSnap, pushQ, History>>
 
-\* store.rs:220-224 / 458-461 conflict test.
+\* store.rs conflict test.
 IsConflict(row, r) == row.rev /= 0 /\ row.rev /= r.base /\ row.hash /= r.hash
 
-\* store.rs:227-282 / 464-516: latest_rev + 1, upsert the row, Committed.
-\* Client side lib.rs:360-371 (push) or 436-448 (delete).
+\* latest_rev + 1, upsert row, Committed.
+\* Client updates state.files[p] WITHOUT advancing last_synced_rev (F1).
 WriteRow(d) ==
     LET r   == req[d]
         p   == r.path
@@ -313,16 +314,11 @@ WriteRow(d) ==
        /\ latestRev' = new
        /\ blind' = IF row.rev /= 0 /\ ~row.deleted /\ ~Holds(d, p, row.blob, r.blob)
                    THEN blind \cup {row.blob} ELSE blind
-       /\ mem' = [mem EXCEPT ![d].files[p] = Track(new, r.hash, r.deleted),
-                             ![d].cursor = Max(@, new)]
+       /\ mem' = [mem EXCEPT ![d].files[p] = Track(new, r.hash, r.deleted)]
        /\ pc' = [pc EXCEPT ![d] = r.from]
 
-\* Client handling of PushCommitResponse::Conflict.
-\*   push:   lib.rs:373-404 download server_entry.blob_key, write
-\*           <stem>.conflict-<server_entry.device_id>, adopt the server rev.
-\*           A tombstone row has blob_key "" so the download fails and the
-\*           `?` aborts sync_once without save_state.
-\*   delete: lib.rs:436 only matches Committed, so a Conflict is ignored.
+\* Client handling of PushCommitResponse::Conflict (without advancing cursor, F1;
+\* unique conflict copy, F2; tombstone conflict adopts rev cleanly).
 OnConflict(d, row) ==
     LET r == req[d]
         p == r.path
@@ -330,15 +326,15 @@ OnConflict(d, row) ==
             /\ pc' = [pc EXCEPT ![d] = "del"]
             /\ UNCHANGED <<ccopy, mem>>
        ELSE IF row.deleted THEN
-            /\ pc' = [pc EXCEPT ![d] = "idle"]
-            /\ UNCHANGED <<ccopy, mem>>
+            /\ mem' = [mem EXCEPT ![d].files[p] = Track(row.rev, row.hash, TRUE)]
+            /\ pc' = [pc EXCEPT ![d] = "push"]
+            /\ UNCHANGED ccopy
        ELSE
-            /\ ccopy' = [ccopy EXCEPT ![d][p][row.dev] = row.blob]
-            /\ mem' = [mem EXCEPT ![d].files[p] = Track(row.rev, row.hash, row.deleted),
-                                  ![d].cursor = Max(@, row.rev)]
+            /\ ccopy' = [ccopy EXCEPT ![d][p] = @ \cup {row.blob}]
+            /\ mem' = [mem EXCEPT ![d].files[p] = Track(row.rev, row.hash, FALSE)]
             /\ pc' = [pc EXCEPT ![d] = "push"]
 
-\* SQLite: the whole commit_entry runs under self.conn.lock() (store.rs:192-268).
+\* SQLite: whole commit_entry runs under self.conn.lock().
 CommitSqlite(d) ==
     /\ Backend = "sqlite" /\ pc[d] = "commit"
     /\ LET row == server[req[d].path] IN
@@ -347,50 +343,46 @@ CommitSqlite(d) ==
             /\ UNCHANGED <<server, latestRev, blind>>
        ELSE /\ WriteRow(d)
             /\ UNCHANGED ccopy
-    /\ UNCHANGED <<pgLock, disk, saved, pullBuf, pullLatest, pending, scanSnap, pushQ,
+    /\ UNCHANGED <<pgVaultLock, disk, saved, pullBuf, pullLatest, pending, scanSnap, pushQ,
                    delQ, req, nextV, parent, userDeleted, nDeletes, nCrashes>>
 
-\* Postgres step 1: SELECT ... FOR UPDATE (store.rs:437-462). A missing row
-\* takes no lock, so two transactions can both pass the check for a new path.
+\* Postgres step 1: `SELECT latest_rev FROM vaults WHERE vault_id = $1 FOR UPDATE`
+\* locks the vault row before checking `entries` (F4).
 PgCheck(d) ==
     /\ Backend = "postgres" /\ pc[d] = "commit"
+    /\ pgVaultLock \in {None, d}
     /\ LET p   == req[d].path
            row == server[p]
-       IN /\ ~(row.rev /= 0 /\ pgLock[p] \notin {None, d})   \* blocks on the row lock
-          /\ IF IsConflict(row, req[d])
-             THEN /\ OnConflict(d, row)
-                  /\ UNCHANGED pgLock
-             ELSE /\ pgLock' = IF row.rev /= 0 THEN [pgLock EXCEPT ![p] = d] ELSE pgLock
-                  /\ pc' = [pc EXCEPT ![d] = "pgWrite"]
-                  /\ UNCHANGED <<ccopy, mem>>
+       IN IF IsConflict(row, req[d])
+          THEN /\ OnConflict(d, row)
+               /\ UNCHANGED pgVaultLock
+          ELSE /\ pgVaultLock' = d
+               /\ pc' = [pc EXCEPT ![d] = "pgWrite"]
+               /\ UNCHANGED <<ccopy, mem>>
     /\ UNCHANGED <<server, latestRev, disk, saved, pullBuf, pullLatest, pending, scanSnap,
                    pushQ, delQ, req, History>>
 
-\* Postgres step 2: UPDATE vaults ... RETURNING latest_rev, then
-\* INSERT ... ON CONFLICT DO UPDATE (store.rs:464-502). No re-check.
+\* Postgres step 2: UPDATE vaults ... RETURNING latest_rev, upsert entry, commit & release vault lock.
 PgWrite(d) ==
     /\ Backend = "postgres" /\ pc[d] = "pgWrite"
     /\ WriteRow(d)
-    /\ pgLock' = [p \in Paths |-> IF pgLock[p] = d THEN None ELSE pgLock[p]]
+    /\ pgVaultLock' = None
     /\ UNCHANGED <<disk, ccopy, saved, pullBuf, pullLatest, pending, scanSnap, pushQ,
                    delQ, req, nextV, parent, userDeleted, nDeletes, nCrashes>>
 
-\* lib.rs:451-453 state.last_sync_at = now; self.save_state(&state)?
+\* save_state(&state) atomically.
 Save(d) ==
     /\ pc[d] = "save"
     /\ saved' = [saved EXCEPT ![d] = mem[d]]
     /\ pc' = [pc EXCEPT ![d] = "idle"]
-    /\ UNCHANGED <<server, latestRev, pgLock, disk, ccopy, mem, pullBuf, pullLatest,
+    /\ UNCHANGED <<server, latestRev, pgVaultLock, disk, ccopy, mem, pullBuf, pullLatest,
                    pending, scanSnap, pushQ, delQ, req, History>>
 
-\* Process killed, or any `?` on a network call returns Err before
-\* save_state. In-memory state is dropped; disk, conflict copies and the
-\* server keep whatever was already written. An open Postgres transaction
-\* is rolled back.
+\* Crash or network error before save_state. An open Postgres tx rolls back & releases pgVaultLock.
 Crash(d) ==
     /\ pc[d] /= "idle" /\ nCrashes < MaxCrashes
     /\ pc' = [pc EXCEPT ![d] = "idle"]
-    /\ pgLock' = [p \in Paths |-> IF pgLock[p] = d THEN None ELSE pgLock[p]]
+    /\ pgVaultLock' = IF pgVaultLock = d THEN None ELSE pgVaultLock
     /\ nCrashes' = nCrashes + 1
     /\ UNCHANGED <<server, latestRev, disk, ccopy, saved, ClientVars,
                    nextV, parent, userDeleted, blind, nDeletes>>
@@ -411,7 +403,7 @@ StateBound == latestRev <= MaxRev
 Live(d) == IF pc[d] = "idle" THEN << >>
            ELSE <<mem[d], pullBuf[d], pullLatest[d], pending[d], scanSnap[d],
                   pushQ[d], delQ[d], req[d]>>
-View == <<server, latestRev, pgLock, disk, ccopy, saved, pc, [d \in Devices |-> Live(d)],
+View == <<server, latestRev, pgVaultLock, disk, ccopy, saved, pc, [d \in Devices |-> Live(d)],
           nextV, parent, userDeleted, blind, nDeletes, nCrashes>>
 
 -----------------------------------------------------------------------------
@@ -454,7 +446,7 @@ NoSkippedRevision ==
 \* server row), or a version built on it does, or a user deleted it.
 Kept ==
     ({disk[d][p] : d \in Devices, p \in Paths}
-     \cup {ccopy[d][p][w] : d \in Devices, p \in Paths, w \in Devices}
+     \cup UNION {ccopy[d][p] : d \in Devices, p \in Paths}
      \cup {server[p].blob : p \in {q \in Paths : ~server[q].deleted}}
      \cup {x[3] : x \in userDeleted}) \ {0}
 
