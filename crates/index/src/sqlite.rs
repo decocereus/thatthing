@@ -1002,6 +1002,71 @@ impl BrainIndex {
             .collect())
     }
 
+    /// Active `group_path` values per space, sorted, so routing can reuse existing sub-groups.
+    pub fn distinct_groups_by_space(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT space, group_path FROM captures
+             WHERE status != 'archived' AND group_path IS NOT NULL AND group_path != ''
+             ORDER BY space, group_path",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in rows {
+            let (space, group) = row?;
+            out.entry(space).or_default().push(group);
+        }
+        Ok(out)
+    }
+
+    /// Up to `limit` active captures nearest to `capture_id` under `model` with cosine
+    /// `>= floor`, best first. Empty when the capture has no current vector.
+    pub fn nearest_neighbors(
+        &self,
+        capture_id: &str,
+        model: &str,
+        floor: f32,
+        limit: usize,
+    ) -> Result<Vec<(SearchHit, f32)>> {
+        let neighbors: Vec<(String, f32)> = self
+            .neighbors(capture_id, model)?
+            .into_iter()
+            .take_while(|(_, sim)| *sim >= floor)
+            .take(limit)
+            .collect();
+        let ids: Vec<&str> = neighbors.iter().map(|(id, _)| id.as_str()).collect();
+        let mut hits: HashMap<String, SearchHit> = self
+            .candidates_by_ids(&ids)?
+            .into_iter()
+            .map(|c| (c.hit.id.clone(), c.hit))
+            .collect();
+        Ok(neighbors
+            .into_iter()
+            .filter_map(|(id, sim)| hits.remove(&id).map(|hit| (hit, sim)))
+            .collect())
+    }
+
+    /// Subset of `ids` that currently exist in the index with `status != 'archived'`.
+    pub fn active_capture_ids(&self, ids: &[&str]) -> Result<HashSet<String>> {
+        let mut active = HashSet::new();
+        for chunk in ids.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT id FROM captures WHERE status != 'archived' AND id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let rows = stmt.query_map(params.as_slice(), |r| r.get::<_, String>(0))?;
+            for row in rows {
+                active.insert(row?);
+            }
+        }
+        Ok(active)
+    }
+
     pub fn count(&self) -> Result<usize> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM captures WHERE status != 'archived'",

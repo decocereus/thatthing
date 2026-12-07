@@ -104,6 +104,22 @@ api_key_env = "TYPESAFE_API_KEY"
 confidence_threshold = 0.75
 ```
 
+## Optional: Decisions API (routing, groups, image types, links)
+
+After every save, a background Decisions pass files inbox captures, picks an existing sub-group, labels screenshots (`ui-design`, `code`, `tweet`, …), adds behavioral tags, and links captures to other areas and related captures. It never overrides a space, group, category or link you set. With no API key it runs offline on local rules.
+
+```toml
+[decisions]
+provider = "auto"            # auto | local | gemini-decisions | jev | custom
+# endpoint = "https://..."   # required for custom (BYO endpoint or proxy)
+# model = "gemini-decision-1"
+# api_key_env = "GEMINI_API_KEY"   # the env var name; keys are never stored here
+confidence_threshold = 0.70
+link_threshold = 0.72
+```
+
+`auto` uses Gemini Decisions when `GEMINI_API_KEY` is set, else Jev when `TYPESAFE_API_KEY` is set, else local rules. Failed remote calls fall back to local rules. Re-run a pass with `POST /api/captures/{id}/analyze`.
+
 ## Optional: End-to-End Encrypted Sync (`engram-server`)
 
 ```bash

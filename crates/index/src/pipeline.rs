@@ -2,17 +2,23 @@
 //! the daemon HTTP API and the MCP server.
 
 use crate::classifier::{build_classifier, Classification, ClassifyInput, LocalClassifier};
+use crate::decisions::{
+    split_group_choice, DecisionCandidateNeighbor, DecisionEngine, DecisionImage, DecisionInput, DecisionOutcome,
+    DecisionThresholds, LocalDecisionsEngine, MAX_DECISION_IMAGE_BYTES, MAX_NEIGHBOR_QUESTIONS,
+};
 use crate::enrich::{enrich_url, EnrichedContent};
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
 use engram_core::{
     capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
-    extract_domain, extract_url_from_content, load_capture_file, merge_links, read_capture_by_id,
+    extract_domain, extract_url_from_content, load_capture_file, merge_links, normalize_group_path,
+    normalize_media_category, read_capture_by_id,
     refresh_derived_metadata, remove_link, sanitize_attachment_ext, sanitize_link, save_capture_item,
     write_capture, write_capture_with_status, VaultPaths,
 };
 use engram_protocol::{
-    CaptureItem, CaptureLink, CaptureRequest, CaptureType, EngramConfig, LinkTargetKind, SearchHit,
+    CaptureItem, CaptureLink, CaptureRequest, CaptureType, EngramConfig, LinkSource, LinkTargetKind, SearchHit,
+    SpaceDef,
 };
 use std::time::Duration;
 
@@ -434,6 +440,223 @@ pub async fn enrich_capture_by_id(
     })
 }
 
+/// Run the Decisions engine on a saved capture and merge what it decided.
+///
+/// The engine call runs without any lock or open index; the merge re-reads the capture under
+/// its write lock. A failed engine call falls back to [`LocalDecisionsEngine`]. Merge rules:
+/// the space only leaves `inbox` for captures the user did not file (`confidence < 1`); group
+/// and media category are only set when empty; tags are only added; `auto` links never replace
+/// `agent` or `user` links. `semantic` is the embedding model and similarity floor used to find
+/// neighbor captures. Returns `None` when the capture is gone or archived, else the capture and
+/// whether it changed.
+pub async fn analyze_capture_by_id(
+    paths: &VaultPaths,
+    cfg: &EngramConfig,
+    engine: &dyn DecisionEngine,
+    semantic: Option<(&str, f32)>,
+    capture_id: &str,
+) -> Result<Option<(CaptureItem, bool)>> {
+    let Some(initial) = read_capture_by_id(paths, capture_id)? else {
+        return Ok(None);
+    };
+    if initial.frontmatter.status == "archived" {
+        return Ok(None);
+    }
+    let input = {
+        let index = BrainIndex::open(&paths.index_db)?;
+        decision_input(paths, cfg, &index, &initial, semantic, engine.is_remote())?
+    };
+    let thresholds = DecisionThresholds::from_config(&cfg.decisions);
+    let outcome = match engine.analyze(&input).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::warn!("{} Decisions failed for {capture_id}; using local rules: {e:#}", engine.provider_name());
+            LocalDecisionsEngine::new(thresholds).analyze_sync(&input)
+        }
+    };
+
+    let index = BrainIndex::open(&paths.index_db)?;
+    let fresh_spaces = engram_core::load_config(paths)
+        .map(|c| c.spaces)
+        .unwrap_or_else(|_| cfg.spaces.clone());
+    let capture_targets: Vec<&str> = outcome
+        .links
+        .iter()
+        .filter(|l| l.target_kind == LinkTargetKind::Capture)
+        .map(|l| l.target.as_str())
+        .collect();
+    let active_targets = index.active_capture_ids(&capture_targets)?;
+    let mut changed = false;
+    let item = update_loaded_capture(paths, &index, &initial, |item| {
+        if item.frontmatter.status == "archived" {
+            return Ok(false);
+        }
+        changed = merge_decision(item, &outcome, thresholds, &fresh_spaces, &active_targets);
+        Ok(changed)
+    })?;
+    Ok(item.filter(|i| i.frontmatter.status != "archived").map(|i| (i, changed)))
+}
+
+/// What the Decisions engine sees for `item`: its text, the spaces and existing groups, up to
+/// [`MAX_NEIGHBOR_QUESTIONS`] embedding neighbors, and (for remote engines) its image.
+fn decision_input(
+    paths: &VaultPaths,
+    cfg: &EngramConfig,
+    index: &BrainIndex,
+    item: &CaptureItem,
+    semantic: Option<(&str, f32)>,
+    with_image: bool,
+) -> Result<DecisionInput> {
+    let fm = &item.frontmatter;
+    let neighbor_candidates = match semantic {
+        Some((model, floor)) => index
+            .nearest_neighbors(&fm.id, model, floor, MAX_NEIGHBOR_QUESTIONS)?
+            .into_iter()
+            .map(|(hit, similarity)| DecisionCandidateNeighbor {
+                id: hit.id,
+                title: hit.title,
+                space: hit.space,
+                intent: hit.intent,
+                summary: hit.summary,
+                similarity,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(DecisionInput {
+        capture_id: fm.id.clone(),
+        title: fm.title.clone(),
+        intent: fm.intent.clone(),
+        content: item.body.clone(),
+        summary: fm.summary.clone(),
+        source_url: fm.source_url.clone(),
+        capture_type: fm.capture_type.clone(),
+        current_space: fm.space.clone(),
+        can_route_space: fm.space == "inbox" && fm.confidence < 1.0,
+        spaces: cfg.spaces.clone(),
+        existing_groups: index.distinct_groups_by_space()?,
+        neighbor_candidates,
+        image: if with_image { load_decision_image(paths, item) } else { None },
+    })
+}
+
+/// The capture's image attachment as base64, when it is a non-symlink vault image of at most 4 MB.
+fn load_decision_image(paths: &VaultPaths, item: &CaptureItem) -> Option<DecisionImage> {
+    use base64::Engine;
+    use std::io::Read;
+    let file_name = item.frontmatter.attachment_path.as_deref()?.strip_prefix("attachments/")?;
+    if file_name.is_empty() || file_name.contains(['/', '\\']) || file_name.contains("..") {
+        return None;
+    }
+    let ext = file_name.rsplit_once('.')?.1.to_ascii_lowercase();
+    let mime_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return None,
+    };
+    let path = paths.attachments_dir.join(file_name);
+    let sym_meta = std::fs::symlink_metadata(&path).ok()?;
+    if !sym_meta.file_type().is_file() || sym_meta.len() > MAX_DECISION_IMAGE_BYTES {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(&paths.attachments_dir).ok()?;
+    let canon_path = std::fs::canonicalize(&path).ok()?;
+    if !canon_path.starts_with(&canon_dir) {
+        return None;
+    }
+    let file = std::fs::File::open(&canon_path).ok()?;
+    let open_meta = file.metadata().ok()?;
+    if !open_meta.file_type().is_file() || open_meta.len() > MAX_DECISION_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(open_meta.len().min(MAX_DECISION_IMAGE_BYTES) as usize);
+    file.take(MAX_DECISION_IMAGE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_DECISION_IMAGE_BYTES {
+        return None;
+    }
+    Some(DecisionImage {
+        mime_type: mime_type.to_string(),
+        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// Merge a Decisions outcome into `item` without overriding anything the user (or an agent)
+/// chose. Returns whether `item` changed.
+fn merge_decision(
+    item: &mut CaptureItem,
+    outcome: &DecisionOutcome,
+    thresholds: DecisionThresholds,
+    spaces: &[SpaceDef],
+    active_targets: &std::collections::HashSet<String>,
+) -> bool {
+    let fm = &mut item.frontmatter;
+    let mut changed = false;
+    let passes = |c: f32| c.is_finite() && c >= thresholds.confidence;
+
+    if let Some((space, conf)) = &outcome.space
+        && fm.space == "inbox"
+        && fm.confidence < 1.0
+        && passes(*conf)
+        && space != "inbox"
+        && spaces.iter().any(|s| &s.slug == space)
+    {
+        fm.space = space.clone();
+        fm.confidence = conf.clamp(0.0, 1.0);
+        changed = true;
+    }
+    if fm.group.is_none()
+        && let Some((qualified, conf)) = &outcome.group
+        && passes(*conf)
+        && let Some((space, raw)) = split_group_choice(qualified)
+        && space == fm.space
+        && let Some(group) = normalize_group_path(raw)
+    {
+        fm.group = Some(group);
+        changed = true;
+    }
+    if fm.media_category.is_none()
+        && let Some((category, conf)) = &outcome.media_category
+        && passes(*conf)
+        && let Some(category) = normalize_media_category(category)
+    {
+        fm.media_category = Some(category);
+        changed = true;
+    }
+
+    let before = fm.tags.len();
+    for tag in &outcome.tags {
+        let tag = tag.trim().trim_start_matches('#').to_lowercase();
+        if !tag.is_empty() && !fm.tags.contains(&tag) {
+            fm.tags.push(tag);
+        }
+    }
+    if fm.tags.len() != before {
+        fm.tags.sort();
+        fm.tags.dedup();
+        changed = true;
+    }
+
+    let links: Vec<CaptureLink> = outcome
+        .links
+        .iter()
+        .filter(|l| {
+            l.weight.is_finite()
+                && l.weight >= thresholds.link
+                && match l.target_kind {
+                    LinkTargetKind::Capture => l.target != fm.id && active_targets.contains(&l.target),
+                    LinkTargetKind::Space => {
+                        l.target != fm.space && spaces.iter().any(|s| s.slug == l.target && s.slug != "inbox")
+                    }
+                }
+        })
+        .map(|l| CaptureLink { source: LinkSource::Auto, ..l.clone() })
+        .collect();
+    changed |= merge_links(&mut fm.links, links);
+    changed
+}
+
 fn has_enriched_content(e: &EnrichedContent) -> bool {
     e.title.is_some()
         || e.body.is_some()
@@ -838,6 +1061,272 @@ mod tests {
         };
         let outcome = capture_without_enrichment(&paths, &cfg, req).unwrap();
         assert_eq!(outcome.item.frontmatter.space, "video-editing");
+    }
+
+    /// Decisions engine returning a fixed outcome (or an error) and recording its input.
+    struct FixedEngine {
+        outcome: Option<DecisionOutcome>,
+        seen: std::sync::Mutex<Vec<DecisionInput>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DecisionEngine for FixedEngine {
+        fn provider_name(&self) -> &str {
+            "fixed"
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+        async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
+            self.seen.lock().unwrap().push(input.clone());
+            self.outcome.clone().ok_or_else(|| anyhow::anyhow!("remote down"))
+        }
+    }
+
+    fn fixed(outcome: Option<DecisionOutcome>) -> FixedEngine {
+        FixedEngine { outcome, seen: Default::default() }
+    }
+
+    fn link(target: &str, kind: LinkTargetKind, source: LinkSource, reason: &str) -> CaptureLink {
+        CaptureLink { target: target.into(), target_kind: kind, reason: Some(reason.into()), source, weight: 0.9 }
+    }
+
+    fn decided(other: &str) -> DecisionOutcome {
+        DecisionOutcome {
+            provider: "fixed".into(),
+            space: Some(("reading".into(), 0.93)),
+            group: Some(("reading/storytelling".into(), 0.88)),
+            media_category: Some(("ui-design".into(), 0.91)),
+            tags: vec!["Inspiration".into(), "pricing".into()],
+            links: vec![
+                link("agency", LinkTargetKind::Space, LinkSource::Auto, "Connected to Agency & Sales"),
+                link(other, LinkTargetKind::Capture, LinkSource::User, "Related to other"),
+            ],
+        }
+    }
+
+    fn save(paths: &VaultPaths, cfg: &EngramConfig, req: CaptureRequest) -> CaptureItem {
+        capture_without_enrichment(paths, cfg, req).unwrap().item
+    }
+
+    #[tokio::test]
+    async fn decisions_file_unsorted_captures_and_send_the_image() {
+        let (_tmp, paths, cfg) = vault();
+        let other = save(&paths, &cfg, CaptureRequest { content: "other".into(), intent: "x".into(), ..Default::default() });
+        let shot = save(&paths, &cfg, CaptureRequest {
+            content: "Screenshot".into(),
+            intent: "".into(),
+            attachment_base64: Some("iVBORw0KGgo=".into()),
+            attachment_ext: Some("png".into()),
+            ..Default::default()
+        });
+        assert_eq!((shot.frontmatter.space.as_str(), shot.frontmatter.capture_type.clone()), ("inbox", CaptureType::Screenshot));
+
+        let engine = fixed(Some(decided(&other.frontmatter.id)));
+        let (item, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &shot.frontmatter.id).await.unwrap().unwrap();
+        assert!(changed);
+        let fm = &item.frontmatter;
+        assert_eq!((fm.space.as_str(), fm.group.as_deref(), fm.media_category.as_deref()), ("reading", Some("storytelling"), Some("ui-design")));
+        assert!((fm.confidence - 0.93).abs() < 1e-6);
+        assert_eq!(fm.tags, vec!["inspiration".to_string(), "pricing".to_string()]);
+        // Engine links are always saved as `auto`.
+        assert_eq!(fm.links.len(), 2);
+        assert!(fm.links.iter().all(|l| l.source == LinkSource::Auto));
+        let image = engine.seen.lock().unwrap()[0].image.clone().expect("image sent to a remote engine");
+        assert_eq!((image.mime_type.as_str(), image.base64.as_str()), ("image/png", "iVBORw0KGgo="));
+        let on_disk = read_capture_by_id(&paths, &fm.id).unwrap().unwrap();
+        assert_eq!(on_disk.frontmatter.space, "reading");
+
+        // Same outcome again: nothing new.
+        let (_, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &shot.frontmatter.id).await.unwrap().unwrap();
+        assert!(!changed);
+    }
+
+    #[tokio::test]
+    async fn decisions_never_override_user_choices() {
+        let (_tmp, paths, cfg) = vault();
+        let other = save(&paths, &cfg, CaptureRequest { content: "other".into(), intent: "x".into(), ..Default::default() });
+        let other_id = other.frontmatter.id.clone();
+        let item = save(&paths, &cfg, CaptureRequest {
+            content: "my note".into(),
+            intent: "keep".into(),
+            space: Some("building".into()),
+            group: Some("agents".into()),
+            media_category: Some("code".into()),
+            tags: vec!["mine".into()],
+            ..Default::default()
+        });
+        let id = item.frontmatter.id.clone();
+        let index = BrainIndex::open(&paths.index_db).unwrap();
+        update_capture(&paths, &index, &id, |c| {
+            c.frontmatter.links = vec![
+                link("agency", LinkTargetKind::Space, LinkSource::User, "my reason"),
+                link(&other_id, LinkTargetKind::Capture, LinkSource::Agent, "agent reason"),
+            ];
+            Ok(true)
+        })
+        .unwrap();
+
+        let mut outcome = decided(&other_id);
+        outcome.group = Some(("building/other".into(), 0.99));
+        outcome.links.push(link("building", LinkTargetKind::Space, LinkSource::Auto, "own space"));
+        outcome.links.push(link(&id, LinkTargetKind::Capture, LinkSource::Auto, "itself"));
+        let engine = fixed(Some(outcome));
+        let (item, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &id).await.unwrap().unwrap();
+        assert!(changed, "tags are still added");
+        let fm = &item.frontmatter;
+        assert_eq!(fm.space, "building");
+        assert_eq!(fm.confidence, 1.0);
+        assert_eq!(fm.group.as_deref(), Some("agents"));
+        assert_eq!(fm.media_category.as_deref(), Some("code"));
+        assert_eq!(fm.tags, vec!["inspiration".to_string(), "mine".to_string(), "pricing".to_string()]);
+        assert_eq!(fm.links.len(), 2, "{:?}", fm.links);
+        assert_eq!((fm.links[0].source, fm.links[0].reason.as_deref()), (LinkSource::User, Some("my reason")));
+        assert_eq!((fm.links[1].source, fm.links[1].reason.as_deref()), (LinkSource::Agent, Some("agent reason")));
+
+        // A capture the user filed in inbox explicitly stays there.
+        let pinned_inbox = save(&paths, &cfg, CaptureRequest {
+            content: "triage later".into(), intent: "x".into(), space: Some("inbox".into()), ..Default::default()
+        });
+        let (item, _) = analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided(&other_id))), None, &pinned_inbox.frontmatter.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.frontmatter.space, "inbox");
+        assert_eq!(item.frontmatter.group, None, "group must match the capture's space");
+    }
+
+    #[tokio::test]
+    async fn decisions_skip_low_confidence_archived_and_deleted_and_survive_engine_errors() {
+        let (_tmp, paths, cfg) = vault();
+        let item = save(&paths, &cfg, CaptureRequest { content: "plain words".into(), intent: "hm".into(), ..Default::default() });
+        let id = item.frontmatter.id.clone();
+        let mut low = decided("nobody");
+        low.space = Some(("reading".into(), 0.5));
+        low.media_category = Some(("chart".into(), 0.69));
+        low.links.clear();
+        let (got, changed) = analyze_capture_by_id(&paths, &cfg, &fixed(Some(low)), None, &id).await.unwrap().unwrap();
+        assert!(changed);
+        assert_eq!((got.frontmatter.space.as_str(), got.frontmatter.media_category.as_deref()), ("inbox", None));
+
+        // A failing engine falls back to local rules instead of erroring.
+        let local_routed = save(&paths, &cfg, CaptureRequest { content: "notes".into(), intent: "#video-editing".into(), ..Default::default() });
+        let (got, _) = analyze_capture_by_id(&paths, &cfg, &fixed(None), None, &local_routed.frontmatter.id).await.unwrap().unwrap();
+        assert_eq!(got.frontmatter.space, "video-editing");
+
+        let index = BrainIndex::open(&paths.index_db).unwrap();
+        update_capture(&paths, &index, &id, |c| {
+            c.frontmatter.status = "archived".into();
+            Ok(true)
+        })
+        .unwrap();
+        assert!(analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id).await.unwrap().is_none());
+        engram_core::delete_capture_by_id(&paths, &id).unwrap();
+        assert!(analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn existing_groups_are_listed_per_space() {
+        let (_tmp, paths, cfg) = vault();
+        for (space, group) in [("reading", "storytelling/hooks"), ("reading", "essays"), ("building", "agents"), ("reading", "essays")] {
+            save(&paths, &cfg, CaptureRequest {
+                content: "x".into(), intent: "x".into(), space: Some(space.into()), group: Some(group.into()), ..Default::default()
+            });
+        }
+        save(&paths, &cfg, CaptureRequest { content: "y".into(), intent: "y".into(), ..Default::default() });
+        let groups = BrainIndex::open(&paths.index_db).unwrap().distinct_groups_by_space().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups["reading"], vec!["essays".to_string(), "storytelling/hooks".to_string()]);
+        assert_eq!(groups["building"], vec!["agents".to_string()]);
+    }
+
+    #[test]
+    fn load_decision_image_rejects_symlinks_and_oversized_files() {
+        let (tmp, paths, cfg) = vault();
+        let outside = tmp.path().join("secret.png");
+        std::fs::write(&outside, b"secret-bytes").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = paths.attachments_dir.join("leak.png");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            let mut item = save(&paths, &cfg, CaptureRequest { content: "x".into(), intent: "x".into(), ..Default::default() });
+            item.frontmatter.attachment_path = Some("attachments/leak.png".into());
+            assert!(load_decision_image(&paths, &item).is_none(), "symlinks inside attachments/ must be rejected");
+        }
+
+        let big_path = paths.attachments_dir.join("huge.png");
+        std::fs::write(&big_path, vec![0u8; (MAX_DECISION_IMAGE_BYTES + 1) as usize]).unwrap();
+        let mut item = save(&paths, &cfg, CaptureRequest { content: "x".into(), intent: "x".into(), ..Default::default() });
+        item.frontmatter.attachment_path = Some("attachments/huge.png".into());
+        assert!(load_decision_image(&paths, &item).is_none(), "images over 4 MB must be rejected");
+    }
+
+    #[tokio::test]
+    async fn decisions_ignore_midflight_deleted_space_archived_neighbor_and_bad_weights() {
+        struct MutatingEngine {
+            paths: VaultPaths,
+            cfg: EngramConfig,
+            neighbor_id: String,
+            outcome: DecisionOutcome,
+        }
+
+        #[async_trait::async_trait]
+        impl DecisionEngine for MutatingEngine {
+            fn provider_name(&self) -> &str {
+                "mutating"
+            }
+            fn is_remote(&self) -> bool {
+                true
+            }
+            async fn analyze(&self, _input: &DecisionInput) -> Result<DecisionOutcome> {
+                // Simulate a user deleting `reading` and archiving the neighbor while the HTTP call is in flight.
+                let mut updated = self.cfg.clone();
+                updated.spaces.retain(|s| s.slug != "reading");
+                engram_core::save_config(&self.paths, &updated)?;
+                let idx = BrainIndex::open(&self.paths.index_db)?;
+                update_capture(&self.paths, &idx, &self.neighbor_id, |c| {
+                    c.frontmatter.status = "archived".into();
+                    Ok(true)
+                })?;
+                Ok(self.outcome.clone())
+            }
+        }
+
+        let (_tmp, paths, cfg) = vault();
+        let neighbor = save(&paths, &cfg, CaptureRequest { content: "neighbor".into(), intent: "x".into(), ..Default::default() });
+        let target = save(&paths, &cfg, CaptureRequest { content: "plain".into(), intent: "x".into(), ..Default::default() });
+        let mut outcome = decided(&neighbor.frontmatter.id);
+        outcome.links.push(CaptureLink {
+            target: "building".into(),
+            target_kind: LinkTargetKind::Space,
+            reason: Some("nan weight".into()),
+            source: LinkSource::Auto,
+            weight: f32::NAN,
+        });
+        outcome.links.push(CaptureLink {
+            target: "video-editing".into(),
+            target_kind: LinkTargetKind::Space,
+            reason: Some("below threshold".into()),
+            source: LinkSource::Auto,
+            weight: 0.4,
+        });
+        let engine = MutatingEngine {
+            paths: paths.clone(),
+            cfg: cfg.clone(),
+            neighbor_id: neighbor.frontmatter.id.clone(),
+            outcome,
+        };
+        let (got, _) = analyze_capture_by_id(&paths, &cfg, &engine, None, &target.frontmatter.id)
+            .await
+            .unwrap()
+            .unwrap();
+        // `reading` was deleted mid-flight -> stays in inbox, group dropped.
+        assert_eq!(got.frontmatter.space, "inbox");
+        assert_eq!(got.frontmatter.group, None);
+        // Only the valid `agency` space link survives; archived neighbor, NaN, and low-weight links are dropped.
+        let targets: Vec<&str> = got.frontmatter.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, vec!["agency"]);
     }
 
     fn serde_yaml_frontmatter() -> engram_protocol::CaptureFrontmatter {

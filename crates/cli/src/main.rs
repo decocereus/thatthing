@@ -23,7 +23,8 @@ use engram_core::{
 use engram_core::adapters::McpRegistration;
 use engram_crypto::VaultKey;
 use engram_index::{
-    apply_auto_links, apply_enrichment_to_item, build_classifier, capture_with_enrichment,
+    analyze_capture_by_id, apply_auto_links, apply_enrichment_to_item, build_classifier,
+    build_decision_engine, capture_with_enrichment, DecisionEngine, LocalDecisionsEngine,
     capture_without_enrichment, enrich_capture_by_id, enrich_url, enrichment_target,
     initial_capture_type, link_capture, preview_url, resolve_link_target, unlink_capture,
     update_capture, update_loaded_capture, BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter,
@@ -585,6 +586,7 @@ fn build_status(paths: &VaultPaths, cfg: &engram_protocol::EngramConfig, idx: &B
         type_counts: idx.type_counts().unwrap_or_default(),
         embedding_model: None,
         embedded_count: None,
+        decisions_provider: None,
     }
 }
 
@@ -679,6 +681,8 @@ fn print_scan_report(report: &engram_protocol::ScanReport) {
 
 /// Background URL enrichments allowed to run at once, so a bulk drop can't flood the machine.
 const MAX_BACKGROUND_ENRICHMENTS: usize = 4;
+/// Concurrent background Decisions calls, so a burst of saves never floods the API.
+const MAX_BACKGROUND_DECISIONS: usize = 4;
 /// Searches fall back to lexical-only if the query cannot be embedded this fast
 /// (e.g. an unreachable Ollama/OpenAI endpoint).
 const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -758,18 +762,38 @@ struct DaemonState {
     events: EventBus,
     /// Semantic embedder, set once it has loaded in the background. Empty means lexical-only.
     semantic: Arc<OnceLock<Arc<SemanticEngine>>>,
+    /// Routes saved captures (space, group, image category, tags, links) in the background.
+    decisions: Arc<dyn DecisionEngine>,
+    decision_slots: Arc<Semaphore>,
 }
 
 impl DaemonState {
     fn new(vault_root: PathBuf, vault_key: Option<VaultKey>) -> Self {
         Self {
-            vault_root,
             vault_key: Arc::new(Mutex::new(vault_key)),
             sync_lock: Arc::new(Mutex::new(())),
             enrich_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_ENRICHMENTS)),
             events: EventBus::new(),
             semantic: Arc::new(OnceLock::new()),
+            decisions: Self::configured_decisions(&vault_root),
+            decision_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_DECISIONS)),
+            vault_root,
         }
+    }
+
+    /// The Decisions engine `[decisions]` asks for; local rules when the config can't be read.
+    fn configured_decisions(vault_root: &std::path::Path) -> Arc<dyn DecisionEngine> {
+        match engram_core::load_config(&VaultPaths::from_root(vault_root)) {
+            Ok(cfg) => build_decision_engine(&cfg),
+            Err(_) => Arc::new(LocalDecisionsEngine::new(Default::default())),
+        }
+    }
+
+    /// Replace the Decisions engine (tests point it at a mock server).
+    #[cfg(test)]
+    fn with_decisions(mut self, engine: Arc<dyn DecisionEngine>) -> Self {
+        self.decisions = engine;
+        self
     }
 
     fn semantic(&self) -> Option<Arc<SemanticEngine>> {
@@ -898,12 +922,52 @@ impl DaemonState {
                         item.frontmatter.enrichment_status
                     );
                     state.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id.clone()));
-                    state.queue_embedding(item.frontmatter.id);
+                    // Decisions embeds first (and auto-links), then decides on the enriched content.
+                    state.spawn_decisions(item.frontmatter.id);
                 }
                 Ok(None) => tracing::debug!("capture {id} was deleted before enrichment finished"),
                 Err(e) => tracing::warn!("background enrichment of {id} failed: {e:#}"),
             }
         });
+    }
+
+    /// Run the Decisions engine on a saved capture in the background, at most
+    /// `MAX_BACKGROUND_DECISIONS` at a time. Embeds the capture first so its neighbors can be
+    /// offered as link candidates. Emits `capture_updated` when the capture changed.
+    ///
+    /// Called after saves, finished enrichment and newly merged OCR text, never from the file
+    /// watcher, so the write it makes cannot trigger another pass.
+    fn spawn_decisions(&self, id: String) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let Ok(_slot) = state.decision_slots.clone().acquire_owned().await else {
+                return;
+            };
+            match state.run_decisions(&id).await {
+                Ok(Some((item, true))) => {
+                    tracing::debug!("decisions ({}) updated {id}", state.decisions.provider_name());
+                    state.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+                    state.queue_embedding(item.frontmatter.id);
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("decisions for {id} failed: {e:#}"),
+            }
+        });
+    }
+
+    async fn run_decisions(&self, id: &str) -> Result<Option<(CaptureItem, bool)>> {
+        let (paths, cfg) = load_or_init_config(&self.vault_root)?;
+        let semantic = self.semantic();
+        if let Some(engine) = &semantic {
+            match engine.embed_capture(&paths.index_db, id).await {
+                // This call wrote the vector, so `queue_embedding` won't auto-link: do it here.
+                Ok(true) => self.auto_link(engine, id.to_string()).await,
+                Ok(false) => {}
+                Err(e) => tracing::debug!("could not embed capture {id} before decisions: {e:#}"),
+            }
+        }
+        let neighbors = semantic.as_ref().map(|e| (e.model_id(), e.auto_link_floor()));
+        analyze_capture_by_id(&paths, &cfg, self.decisions.as_ref(), neighbors, id).await
     }
 }
 
@@ -982,6 +1046,7 @@ fn local_api_router() -> Router<DaemonState> {
             get(api_get_capture).patch(api_patch_capture).delete(api_delete_capture),
         )
         .route("/api/captures/{id}/enrich", post(api_enrich_capture))
+        .route("/api/captures/{id}/analyze", post(api_analyze_capture))
         .route("/api/captures/{id}/related", get(api_related))
         .route("/api/captures/{id}/links", post(api_add_link))
         .route("/api/captures/{id}/links/{target}", axum::routing::delete(api_remove_link))
@@ -1235,6 +1300,7 @@ async fn api_status(State(st): State<DaemonState>) -> ApiResult<DaemonStatus> {
         status.embedded_count = Some(idx.embedding_count(engine.model_id())?);
         status.embedding_model = Some(engine.model_id().to_string());
     }
+    status.decisions_provider = Some(st.decisions.provider_name().to_string());
     Ok(Json(status))
 }
 
@@ -1339,9 +1405,13 @@ async fn api_patch_capture(
     .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
     let mut changed = false;
     let mut empty_title = false;
+    let mut ocr_merged = false;
+    let has_ocr = patch.get("ocr_text").and_then(|v| v.as_str()).is_some_and(|t| !t.trim().is_empty());
     let item = update_capture(&paths, &idx, &resolved_id, |item| {
+        let body_before = has_ocr.then(|| item.body.clone());
         changed = apply_capture_edits(item, &validated);
         empty_title = item.frontmatter.title.trim().is_empty();
+        ocr_merged = body_before.is_some_and(|b| b != item.body);
         Ok(changed && !empty_title)
     })?
     .ok_or_else(|| ApiError::not_found("capture"))?;
@@ -1350,7 +1420,12 @@ async fn api_patch_capture(
     }
     if changed {
         st.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
-        st.queue_embedding(item.frontmatter.id.clone());
+        if ocr_merged {
+            // The image's text just arrived: Decisions embeds first and decides again with it.
+            st.spawn_decisions(item.frontmatter.id.clone());
+        } else {
+            st.queue_embedding(item.frontmatter.id.clone());
+        }
     }
     Ok(Json(item))
 }
@@ -1379,7 +1454,24 @@ async fn api_enrich_capture(
         .await?
         .ok_or_else(|| ApiError::not_found("capture"))?;
     st.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id.clone()));
-    st.queue_embedding(item.frontmatter.id.clone());
+    st.spawn_decisions(item.frontmatter.id.clone());
+    Ok(Json(item))
+}
+
+/// `POST /api/captures/{id}/analyze`: run the Decisions engine now and return the capture.
+async fn api_analyze_capture(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<CaptureItem> {
+    let id = {
+        let (_paths, _cfg, idx) = open_vault(&st)?;
+        resolve_capture(&idx, &id)?
+    };
+    let (item, changed) = st.run_decisions(&id).await?.ok_or_else(|| ApiError::not_found("capture"))?;
+    if changed {
+        st.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+        st.queue_embedding(item.frontmatter.id.clone());
+    }
     Ok(Json(item))
 }
 
@@ -1547,9 +1639,12 @@ async fn api_capture(
         }
     })?;
     st.emit(DaemonEventKind::CaptureCreated, Some(outcome.item.frontmatter.id.clone()));
-    st.queue_embedding(outcome.item.frontmatter.id.clone());
     if outcome.item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING) {
+        // Embed immediately so the pending capture is searchable; Decisions runs after enrichment.
+        st.queue_embedding(outcome.item.frontmatter.id.clone());
         st.spawn_enrichment(outcome.item.frontmatter.id.clone());
+    } else {
+        st.spawn_decisions(outcome.item.frontmatter.id.clone());
     }
     Ok(Json(outcome.item))
 }
@@ -1958,11 +2053,16 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
+    /// Daemon state with offline Decisions, whatever API keys the environment holds.
+    fn test_state(vault_root: PathBuf, key: Option<VaultKey>) -> DaemonState {
+        DaemonState::new(vault_root, key).with_decisions(Arc::new(LocalDecisionsEngine::new(Default::default())))
+    }
+
     fn test_app() -> (TempDir, Router, VaultPaths) {
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path(), vec![]).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
-        let state = DaemonState::new(paths.root.clone(), None);
+        let state = test_state(paths.root.clone(), None);
         (tmp, build_app(state), paths)
     }
 
@@ -2100,7 +2200,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path(), vec![]).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
-        let state = DaemonState::new(paths.root.clone(), None);
+        let state = test_state(paths.root.clone(), None);
         let app = build_app(state.clone());
 
         let (st, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
@@ -2262,7 +2362,7 @@ mod tests {
     async fn events_stream_starts_connected_and_recovers_from_lag() {
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path(), vec![]).unwrap();
-        let state = DaemonState::new(VaultPaths::from_root(&cfg.vault_dir).root, None);
+        let state = test_state(VaultPaths::from_root(&cfg.vault_dir).root, None);
         let app = build_app(state.clone());
         state.emit(DaemonEventKind::SpacesChanged, None);
 
@@ -2446,7 +2546,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path(), vec![]).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
-        let state = DaemonState::new(paths.root.clone(), None);
+        let state = test_state(paths.root.clone(), None);
         assert!(state.semantic.set(Arc::new(SemanticEngine::new(Arc::new(AxisEmbedder)))).is_ok());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2583,6 +2683,184 @@ mod tests {
         assert!(node_a["maturity"].as_f64().unwrap() > node_c["maturity"].as_f64().unwrap());
 
         server.abort();
+    }
+
+    type SeenDecisions = Arc<std::sync::Mutex<Vec<(HeaderMap, serde_json::Value)>>>;
+
+    /// Mock Gemini Decisions endpoint that gates screenshot decisions on a `watch` flag,
+    /// files everything under `reading/storytelling`, calls images UI designs, and links to
+    /// Instagram Content and to every neighbor capture it is asked about.
+    async fn spawn_mock_decisions(
+        screenshot_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> (String, SeenDecisions) {
+        let seen: SeenDecisions = Arc::default();
+        let record = seen.clone();
+        let decide = move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+            let record = record.clone();
+            let gate = screenshot_gate.clone();
+            async move {
+                let is_shot = body["questions"].get("image_category").is_some();
+                if is_shot
+                    && let Some(mut rx) = gate
+                {
+                    let _ = rx.wait_for(|open| *open).await;
+                }
+                let mut answers = serde_json::json!({
+                    "space": { "choice": "reading", "confidence": 0.94 },
+                    "group": { "choice": "reading/storytelling", "confidence": 0.9 },
+                    "is_inspiration": { "probability": 0.88 },
+                    "is_actionable": { "probability": 0.1 },
+                    "connect_space:instagram-content": { "probability": 0.86 },
+                    "connect_space:building": { "probability": 0.2 }
+                });
+                for id in body["questions"].as_object().map(|q| q.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                    if id == "image_category" {
+                        answers[id.as_str()] = serde_json::json!({ "choice": "ui-design", "confidence": 0.9 });
+                    } else if id.starts_with("connect_cap:") {
+                        answers[id.as_str()] = serde_json::json!({ "probability": 0.83 });
+                    }
+                }
+                record.lock().unwrap().push((headers, body));
+                Json(serde_json::json!({ "answers": answers }))
+            }
+        };
+        let app = Router::new().route("/v1beta/decisions", post(decide));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/v1beta/decisions"), seen)
+    }
+
+    #[tokio::test]
+    async fn background_decisions_route_screenshots_and_connect_areas() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = init_vault(tmp.path(), vec![]).unwrap();
+        cfg.spaces.push(SpaceDef {
+            slug: "instagram-content".into(),
+            name: "Instagram Content".into(),
+            description: "Reels, carousels and captions for the Instagram page.".into(),
+        });
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        save_config(&paths, &cfg).unwrap();
+        let (shot_gate_tx, shot_gate_rx) = tokio::sync::watch::channel(false);
+        let (endpoint, seen) = spawn_mock_decisions(Some(shot_gate_rx)).await;
+        let thresholds = engram_index::DecisionThresholds::from_config(&cfg.decisions);
+        let gemini = engram_index::GeminiDecisionsEngine::new(&endpoint, "gemini-decision-1", Some("test-key".into()), thresholds).unwrap();
+        let engine = engram_index::FallbackDecisionEngine::new(Arc::new(gemini), LocalDecisionsEngine::new(thresholds));
+        let state = DaemonState::new(paths.root.clone(), None).with_decisions(Arc::new(engine));
+        assert!(state.semantic.set(Arc::new(SemanticEngine::new(Arc::new(AxisEmbedder)))).is_ok());
+        let app = build_app(state.clone());
+        let (_, status) = send_json(&app, "GET", "/api/status", None).await;
+        assert_eq!(status["decisions_provider"], "gemini-decisions");
+
+        // An article the user filed: Decisions keeps its space and links it to Instagram Content.
+        let (st, article) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Storytelling article: the cold open hook that keeps readers going",
+            "intent": "storytelling reference", "space": "reading", "group": "storytelling", "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{article}");
+        let article_id = article["frontmatter"]["id"].as_str().unwrap().to_string();
+        let article = eventually("article linked to Instagram Content", || {
+            let found = read_capture_by_id(&paths, &article_id).unwrap().filter(|i| !i.frontmatter.links.is_empty());
+            async move { found }
+        })
+        .await;
+        assert_eq!(article.frontmatter.space, "reading");
+        assert_eq!(article.frontmatter.links[0].target, "instagram-content");
+        assert_eq!(article.frontmatter.links[0].target_kind, LinkTargetKind::Space);
+
+        // A screenshot saves immediately in the inbox even while the Decisions server is blocked.
+        let (mut events, _) = state.events.subscribe_with_revision();
+        let (st, shot) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Screenshot", "intent": "hook layout",
+            "attachment_base64": "iVBORw0KGgo=", "attachment_ext": "png", "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{shot}");
+        assert_eq!(shot["frontmatter"]["space"], "inbox");
+        assert!(shot["frontmatter"].get("media_category").is_none());
+        let shot_id = shot["frontmatter"]["id"].as_str().unwrap().to_string();
+
+        // Release the mock Decisions server now that save has already returned.
+        shot_gate_tx.send(true).unwrap();
+
+        let item = eventually("screenshot routed by Decisions", || {
+            let found = read_capture_by_id(&paths, &shot_id)
+                .unwrap()
+                .filter(|i| i.frontmatter.media_category.is_some() && i.frontmatter.links.len() >= 2);
+            async move { found }
+        })
+        .await;
+        let fm = &item.frontmatter;
+        assert_eq!((fm.space.as_str(), fm.group.as_deref(), fm.media_category.as_deref()), ("reading", Some("storytelling"), Some("ui-design")));
+        assert!(fm.tags.contains(&"inspiration".to_string()), "{:?}", fm.tags);
+        let space_link = fm.links.iter().find(|l| l.target_kind == LinkTargetKind::Space).expect("space link");
+        assert_eq!((space_link.target.as_str(), space_link.reason.as_deref()), ("instagram-content", Some("Connected to Instagram Content")));
+        let cap_link = fm.links.iter().find(|l| l.target_kind == LinkTargetKind::Capture).expect("capture link");
+        assert_eq!(cap_link.target, article_id);
+        assert!(cap_link.reason.as_deref().unwrap().starts_with("Related to "), "{cap_link:?}");
+        assert!(fm.links.iter().all(|l| l.source == LinkSource::Auto));
+        eventually("capture_updated for the screenshot", || {
+            let found = std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| e.kind == DaemonEventKind::CaptureUpdated && e.id.as_deref() == Some(shot_id.as_str()));
+            async move { found.then_some(()) }
+        })
+        .await;
+
+        // The image went inline, the key went in the header.
+        let requests = seen.lock().unwrap().clone();
+        let (headers, body) = requests
+            .iter()
+            .find(|(_, b)| b["questions"].get("image_category").is_some())
+            .expect("screenshot request");
+        assert_eq!(headers.get("x-goog-api-key").unwrap(), "test-key");
+        assert_eq!(body["model"], "gemini-decision-1");
+        assert_eq!(body["input"][1]["inline_data"]["mime_type"], "image/png");
+        assert!(body["questions"].get(format!("connect_cap:{article_id}").as_str()).is_some());
+
+        // The brain graph shows both new edges.
+        let (_, g) = send_json(&app, "GET", "/api/brain/graph?root=brain", None).await;
+        let edges = g["edges"].as_array().unwrap();
+        assert!(edges.iter().any(|e| e["source"] == shot_id.as_str() && e["target"] == "space:instagram-content"), "{g}");
+        assert!(edges.iter().any(|e| e["source"] == shot_id.as_str() && e["target"] == article_id.as_str()), "{g}");
+
+        // Newly merged OCR text sets off another pass; a no-op repeat does not.
+        let before = seen.lock().unwrap().len();
+        let ocr = serde_json::json!({ "ocr_text": "Sign in  Continue  Settings" });
+        send_json(&app, "PATCH", &format!("/api/captures/{shot_id}"), Some(ocr.clone())).await;
+        eventually("decisions after OCR", || {
+            let n = seen.lock().unwrap().len();
+            async move { (n > before).then_some(()) }
+        })
+        .await;
+        let last = seen.lock().unwrap().last().unwrap().1.clone();
+        assert!(last["input"][0]["text"].as_str().unwrap().contains("Sign in"), "{last}");
+        let before = seen.lock().unwrap().len();
+        send_json(&app, "PATCH", &format!("/api/captures/{shot_id}"), Some(ocr)).await;
+
+        // On demand, by id prefix.
+        let (st, again) = send_json(&app, "POST", &format!("/api/captures/{}/analyze", &shot_id[..20]), None).await;
+        assert_eq!(st, StatusCode::OK, "{again}");
+        assert_eq!(again["frontmatter"]["id"], shot_id.as_str());
+        assert_eq!(seen.lock().unwrap().len(), before + 1, "only the analyze call reached the API");
+        let (st, _) = send_json(&app, "POST", "/api/captures/NOPE/analyze", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // User PATCH back to `inbox` pins `confidence = 1.0`, so Decisions never moves it out.
+        let (st, moved) = send_json(
+            &app,
+            "PATCH",
+            &format!("/api/captures/{shot_id}"),
+            Some(serde_json::json!({ "space": "inbox" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{moved}");
+        assert_eq!(moved["frontmatter"]["space"], "inbox");
+        assert_eq!(moved["frontmatter"]["confidence"], 1.0);
+        let (st, reanalyzed) = send_json(&app, "POST", &format!("/api/captures/{shot_id}/analyze"), None).await;
+        assert_eq!(st, StatusCode::OK, "{reanalyzed}");
+        assert_eq!(reanalyzed["frontmatter"]["space"], "inbox", "explicit PATCH to inbox must not be overwritten");
     }
 
     #[test]

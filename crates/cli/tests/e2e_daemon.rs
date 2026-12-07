@@ -24,6 +24,12 @@ fn free_port() -> u16 {
 
 /// Start a daemon on a free port and wait for `GET /api/health`. Returns the guard and base URL.
 async fn start_daemon(vault: &Path, http: &reqwest::Client) -> (DaemonGuard, String) {
+    start_daemon_with_env(vault, http, &[]).await
+}
+
+/// [`start_daemon`] with extra environment variables. Real Decisions API keys from the test
+/// runner's environment are never passed on, so no test calls a real API.
+async fn start_daemon_with_env(vault: &Path, http: &reqwest::Client, env: &[(&str, &str)]) -> (DaemonGuard, String) {
     let bind = format!("127.0.0.1:{}", free_port());
     let base = format!("http://{bind}");
     let child = Command::new(env!("CARGO_BIN_EXE_engram"))
@@ -32,6 +38,9 @@ async fn start_daemon(vault: &Path, http: &reqwest::Client) -> (DaemonGuard, Str
         .arg("daemon")
         .arg("--bind")
         .arg(&bind)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("TYPESAFE_API_KEY")
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1284,4 +1293,139 @@ async fn live_daemon_brain_graph_auto_links_and_mcp_graph_tools() {
     assert_eq!(graph["total_links"], 2);
     let (_, acc) = post_json(&http, format!("{base}/api/captures/{a}/access"), json!({})).await;
     assert_eq!((acc["access_count"].as_u64(), acc["agent_reads"].as_u64()), (Some(2), Some(1)));
+}
+
+/// A local Gemini Decisions endpoint: files every capture under `reading/storytelling`, calls
+/// images UI designs, links to Instagram Content and to every neighbor it is asked about.
+/// Rejects requests without the expected `x-goog-api-key` header or with a query string.
+async fn spawn_decisions_stub() -> String {
+    async fn decide(headers: axum::http::HeaderMap, uri: axum::http::Uri, axum::Json(body): axum::Json<Value>) -> (axum::http::StatusCode, axum::Json<Value>) {
+        let key = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok());
+        if key != Some(DECISIONS_KEY) || uri.query().is_some() || body["model"] != "gemini-decision-1" {
+            return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "bad request" })));
+        }
+        // Delay screenshot decisions so the test proves POST /api/capture returns before Decisions finishes.
+        if body["questions"].get("image_category").is_some() {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        let mut answers = json!({
+            "space": { "choice": "reading", "confidence": 0.94 },
+            "group": { "choice": "reading/storytelling", "confidence": 0.9 },
+            "is_inspiration": { "probability": 0.88 },
+            "connect_space:instagram-content": { "probability": 0.86 },
+            "connect_space:building": { "probability": 0.15 }
+        });
+        let ids: Vec<String> = body["questions"].as_object().map(|q| q.keys().cloned().collect()).unwrap_or_default();
+        for id in ids {
+            if id == "image_category" && body["input"][1]["inline_data"]["mime_type"] == "image/png" {
+                answers[id.as_str()] = json!({ "choice": "ui-design", "confidence": 0.9 });
+            } else if id.starts_with("connect_cap:") {
+                answers[id.as_str()] = json!({ "probability": 0.83 });
+            }
+        }
+        (axum::http::StatusCode::OK, axum::Json(json!({ "answers": answers })))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind decisions stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let app = axum::Router::new().route("/v1beta/decisions", axum::routing::post(decide));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/v1beta/decisions")
+}
+
+const DECISIONS_KEY: &str = "e2e-decisions-key";
+
+/// The real daemon binary with `[decisions] provider = "gemini-decisions"` pointed at a local
+/// stub: saves stay instant, then a background pass files a screenshot, sets its group and
+/// image category, and links it to another area and a neighbor capture, live over SSE and in
+/// the brain graph.
+#[tokio::test]
+async fn live_daemon_decisions_route_screenshots_and_connect_areas() {
+    let vault = TempDir::new().expect("temp vault");
+    let mut cfg = engram_core::init_vault(vault.path(), vec![]).expect("init vault");
+    cfg.embeddings.provider = "openai".into();
+    cfg.embeddings.endpoint = spawn_embeddings_stub().await;
+    cfg.embeddings.model = "stub-axes".into();
+    cfg.decisions.provider = "gemini-decisions".into();
+    cfg.decisions.endpoint = Some(spawn_decisions_stub().await);
+    cfg.decisions.api_key_env = Some("ENGRAM_E2E_DECISIONS_KEY".into());
+    cfg.spaces.push(engram_protocol::SpaceDef {
+        slug: "instagram-content".into(),
+        name: "Instagram Content".into(),
+        description: "Reels, carousels and captions for the Instagram page.".into(),
+    });
+    let paths = engram_core::VaultPaths::from_root(&cfg.vault_dir);
+    engram_core::save_config(&paths, &cfg).expect("save config");
+    let raw_config = std::fs::read_to_string(&paths.config_file).expect("read config");
+    assert!(raw_config.contains("[decisions]") && !raw_config.contains(DECISIONS_KEY), "{raw_config}");
+
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("reqwest client");
+    let (_guard, base) = start_daemon_with_env(vault.path(), &http, &[("ENGRAM_E2E_DECISIONS_KEY", DECISIONS_KEY)]).await;
+    let status = wait_for(&http, format!("{base}/api/status"), "embedder", |s| s["embedding_model"] == "stub-axes").await;
+    assert_eq!(status["decisions_provider"], "gemini-decisions");
+
+    // A storytelling article the user filed: Decisions keeps its space, links it to Instagram.
+    let (status, article) = post_json(&http, format!("{base}/api/capture"), json!({
+        "content": "Storytelling article: the cold open hook that keeps readers going",
+        "intent": "storytelling reference", "space": "reading", "group": "storytelling", "skip_enrich": true
+    }))
+    .await;
+    assert_eq!(status, 200, "{article}");
+    let article_id = article["frontmatter"]["id"].as_str().expect("id").to_string();
+    let article = wait_for(&http, format!("{base}/api/captures/{article_id}"), "article space link", |i| {
+        i["frontmatter"]["links"].as_array().is_some_and(|l| !l.is_empty())
+    })
+    .await;
+    assert_eq!(article["frontmatter"]["space"], "reading");
+    assert_eq!(article["frontmatter"]["links"][0]["target"], "instagram-content");
+    assert_eq!(article["frontmatter"]["links"][0]["target_kind"], "space");
+    assert_eq!(article["frontmatter"]["links"][0]["reason"], "Connected to Instagram Content");
+    wait_for(&http, format!("{base}/api/status"), "article embedded", |s| s["embedded_count"] == 1).await;
+
+    // A screenshot saves instantly into the inbox.
+    let mut events = EventStream::open(&base).await;
+    events.expect_next("connected", None, Duration::from_secs(2)).await;
+    let started = Instant::now();
+    let (status, shot) = post_json(&http, format!("{base}/api/capture"), json!({
+        "content": "Screenshot", "intent": "hook layout",
+        "attachment_base64": "iVBORw0KGgo=", "attachment_ext": "png", "skip_enrich": true
+    }))
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "{shot}");
+    assert!(elapsed < Duration::from_millis(500), "save waited for Decisions: {elapsed:?}");
+    assert_eq!(shot["frontmatter"]["space"], "inbox");
+    let shot_id = shot["frontmatter"]["id"].as_str().expect("id").to_string();
+
+    // The background pass files it and connects it, announced over SSE.
+    events.expect_eventually("capture_updated", &shot_id, Duration::from_secs(10)).await;
+    let item = wait_for(&http, format!("{base}/api/captures/{shot_id}"), "screenshot decisions", |i| {
+        i["frontmatter"]["media_category"] == "ui-design" && i["frontmatter"]["links"].as_array().is_some_and(|l| l.len() >= 2)
+    })
+    .await;
+    let fm = &item["frontmatter"];
+    assert_eq!((fm["space"].as_str(), fm["group"].as_str()), (Some("reading"), Some("storytelling")));
+    assert!(fm["tags"].as_array().expect("tags").iter().any(|t| t == "inspiration"), "{fm}");
+    let links = fm["links"].as_array().expect("links");
+    let space_link = links.iter().find(|l| l["target_kind"] == "space").expect("space link");
+    assert_eq!((space_link["target"].as_str(), space_link["source"].as_str()), (Some("instagram-content"), Some("auto")));
+    let cap_link = links.iter().find(|l| l["target_kind"] == "capture").expect("capture link");
+    assert_eq!((cap_link["target"].as_str(), cap_link["source"].as_str()), (Some(article_id.as_str()), Some("auto")));
+    assert!(cap_link["reason"].as_str().expect("reason").starts_with("Related to "), "{cap_link}");
+
+    // Both connections show up in the brain graph.
+    let (status, g) = get_json(&http, format!("{base}/api/brain/graph?root=brain")).await;
+    assert_eq!(status, 200, "{g}");
+    let edges = g["edges"].as_array().expect("edges");
+    assert!(edges.iter().any(|e| e["source"] == shot_id.as_str() && e["target"] == "space:instagram-content"), "{g}");
+    assert!(edges.iter().any(|e| e["source"] == shot_id.as_str() && e["target"] == article_id.as_str()), "{g}");
+    assert!(edges.iter().any(|e| e["source"] == "space:instagram-content" || e["target"] == "space:instagram-content"));
+
+    // On demand: nothing new to change; unknown ids are 404.
+    let (status, again) = post_json(&http, format!("{base}/api/captures/{shot_id}/analyze"), json!({})).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["frontmatter"]["media_category"], "ui-design");
+    let (status, _) = post_json(&http, format!("{base}/api/captures/NOPE/analyze"), json!({})).await;
+    assert_eq!(status, 404);
 }

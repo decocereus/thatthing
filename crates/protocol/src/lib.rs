@@ -202,6 +202,9 @@ pub struct EngramConfig {
     pub harnesses: BTreeMap<String, HarnessConfig>,
     #[serde(default)]
     pub classifier: ClassifierConfig,
+    /// Decisions API routing (space, group, image category, tags, links) after save.
+    #[serde(default)]
+    pub decisions: DecisionsConfig,
     #[serde(default)]
     pub sync: SyncConfig,
     /// On-device / OpenAI-compatible semantic embeddings for hybrid search.
@@ -311,6 +314,57 @@ impl Default for ClassifierConfig {
             model: default_jev_model(),
             api_key_env: default_jev_key_env(),
             confidence_threshold: default_confidence_threshold(),
+        }
+    }
+}
+
+/// Decisions API settings (`[decisions]` in `engram.toml`).
+///
+/// One structured call per capture picks its space, sub-group and image category, adds
+/// behavioral tags and proposes links. API keys are read from the environment variable named
+/// by `api_key_env`; they are never stored here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionsConfig {
+    /// `auto` (Gemini Decisions if `GEMINI_API_KEY` is set, else Jev if `TYPESAFE_API_KEY` is
+    /// set, else local), `local`, `gemini-decisions`, `jev`, or `custom` (BYO endpoint).
+    #[serde(default = "default_decisions_provider")]
+    pub provider: String,
+    /// `http(s)` endpoint override. Required for `custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Model override (`gemini-decision-1`, `typesafe/jev-router`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Name of the environment variable holding the API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Minimum calibrated confidence to file out of `inbox` or set a group / media category.
+    #[serde(default = "default_decisions_confidence")]
+    pub confidence_threshold: f32,
+    /// Minimum calibrated probability to create an `auto` link.
+    #[serde(default = "default_decisions_link_threshold")]
+    pub link_threshold: f32,
+}
+
+fn default_decisions_provider() -> String {
+    "auto".to_string()
+}
+fn default_decisions_confidence() -> f32 {
+    0.70
+}
+fn default_decisions_link_threshold() -> f32 {
+    0.72
+}
+
+impl Default for DecisionsConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_decisions_provider(),
+            endpoint: None,
+            model: None,
+            api_key_env: None,
+            confidence_threshold: default_decisions_confidence(),
+            link_threshold: default_decisions_link_threshold(),
         }
     }
 }
@@ -904,6 +958,9 @@ pub struct DaemonStatus {
     /// Captures with a current embedding for `embedding_model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_count: Option<usize>,
+    /// Active Decisions provider: `gemini-decisions`, `jev`, `custom` or `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions_provider: Option<String>,
 }
 
 /// What changed in the vault, as broadcast on the daemon's `GET /api/events` stream.

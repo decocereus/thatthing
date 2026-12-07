@@ -836,6 +836,9 @@ pub fn apply_capture_edits_as(item: &mut CaptureItem, args: &Value, link_source:
     }
     if let Some(sp) = arg_str(args, "space") {
         fm.space = sp;
+        if link_source == LinkSource::User {
+            fm.confidence = 1.0;
+        }
     }
     if let Some(intent) = args.get("intent").and_then(|v| v.as_str()) {
         fm.intent = intent.trim().to_string();

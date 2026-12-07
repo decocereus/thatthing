@@ -171,6 +171,7 @@ pub fn init_vault(vault_root: impl AsRef<Path>, mounts: Vec<SourceMountConfig>) 
         sources: mounts,
         harnesses,
         classifier: ClassifierConfig::default(),
+        decisions: Default::default(),
         sync: SyncConfig {
             enabled: false,
             server_url: None,
