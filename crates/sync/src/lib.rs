@@ -611,6 +611,7 @@ mod tests {
                 capture_type: None,
                 tags: vec!["pacing".into()],
                 attachment_path: None,
+                ..Default::default()
             },
             "video-editing".into(),
             vec!["inspiration".into()],

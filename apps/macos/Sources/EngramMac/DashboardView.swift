@@ -1,330 +1,202 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-enum SidebarSection: Hashable {
-    case brain(space: String)
-    case harnesses
-    case sync
-}
-
+/// The Second Brain window: sidebar, capture stream, and reader.
+/// Connect Agents and Sync & Vault replace the stream and reader when selected.
+///
+/// The columns are a plain `HStack` sized from the window's own bounds, so nothing here can
+/// ask for more room than the window has. Every column starts with the same 40pt titlebar strip.
 struct DashboardView: View {
     @ObservedObject var client: DaemonClient
-    let onQuickCapture: () -> Void
+    @ObservedObject var router: AppRouter
 
-    @State private var selection: SidebarSection? = .brain(space: "all")
-    @State private var searchQuery: String = ""
-    @State private var syncPassphrase: String = ""
-    @State private var syncMessage: String?
+    @State private var showNewSpace = false
+    @State private var isDropTargeted = false
+    @AppStorage("dashboard.streamWidth") private var streamWidth: Double = 380
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $selection) {
-                Section("Second Brain") {
-                    Label {
-                        HStack {
-                            Text("All Captures")
-                            Spacer()
-                            Text("\(client.status?.capture_count ?? 0)")
-                                .foregroundStyle(.secondary)
-                                .font(.caption)
-                        }
-                    } icon: {
-                        Image(systemName: "tray.full")
-                    }
-                    .tag(SidebarSection.brain(space: "all"))
-
-                    ForEach(client.status?.space_counts ?? []) { sp in
-                        Label {
-                            HStack {
-                                Text(sp.name)
-                                Spacer()
-                                Text("\(sp.count)")
-                                    .foregroundStyle(.secondary)
-                                    .font(.caption)
-                            }
-                        } icon: {
-                            Image(systemName: iconForSpace(sp.slug))
-                        }
-                        .tag(SidebarSection.brain(space: sp.slug))
-                    }
-                }
-
-                Section("Agent Setup") {
-                    Label("Harnesses & Drift", systemImage: "cpu")
-                        .tag(SidebarSection.harnesses)
-                    Label("E2EE Sync", systemImage: "arrow.triangle.2.circlepath.circle")
-                        .tag(SidebarSection.sync)
-                }
-
-                if !ContextGrabber.hasAccessibilityPermission {
-                    Section("Universal Capture") {
-                        Button {
-                            ContextGrabber.requestAccessibilityPermission()
-                        } label: {
-                            Label("Enable Accessibility", systemImage: "hand.raised.circle")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Allows capturing URLs & selected text from Firefox, Zen, Slack, Notion, Obsidian, and PDFs.")
-                    }
-                }
+        GeometryReader { proxy in
+            HStack(spacing: 0) {
+                sidebar
+                page(width: proxy.size.width - (router.sidebarVisible ? Theme.Metrics.sidebarWidth + 1 : 0))
             }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
-        } detail: {
-            Group {
-                switch selection {
-                case .brain(let space):
-                    brainView(space: space)
-                case .harnesses:
-                    harnessesView
-                case .sync:
-                    syncView
-                case nil:
-                    brainView(space: "all")
-                }
-            }
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button(action: onQuickCapture) {
-                        Label("Quick Capture (⌥⌘E)", systemImage: "plus.circle.fill")
-                    }
-                    Button {
-                        Task { await client.refreshAll() }
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+            .clipped()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .tint(Theme.accent)
+        .animation(.easeInOut(duration: 0.2), value: router.sidebarVisible)
+        .sheet(isPresented: $showNewSpace) {
+            NewSpaceSheet(client: client) { slug in
+                router.sidebar = .space(slug)
             }
         }
-        .frame(minWidth: 880, minHeight: 560)
+        .onDrop(of: DropCapture.acceptedTypes, isTargeted: $isDropTargeted) { providers in
+            DropCapture.context(from: providers) { context in
+                router.captureContext(context)
+            }
+        }
+        .overlay {
+            if isDropTargeted {
+                DropOverlay()
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.14), value: isDropTargeted)
         .task {
             await client.refreshAll()
         }
     }
 
-    // MARK: - Brain View
-    private func brainView(space: String) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Image(systemName: "magnifyingglass")
+    /// The sidebar keeps its full width and slides out under a shrinking clip, so its rows never reflow.
+    private var sidebar: some View {
+        HStack(spacing: 0) {
+            SidebarView(client: client, router: router, showNewSpace: $showNewSpace)
+                .frame(width: Theme.Metrics.sidebarWidth)
+            Theme.hairline.frame(width: 1)
+        }
+        .frame(width: router.sidebarVisible ? Theme.Metrics.sidebarWidth + 1 : 0, alignment: .trailing)
+        .clipped()
+        .allowsHitTesting(router.sidebarVisible)
+        .accessibilityHidden(!router.sidebarVisible)
+    }
+
+    @ViewBuilder
+    private func page(width: CGFloat) -> some View {
+        switch router.sidebar {
+        case .agents:
+            AgentsConnectView(client: client, router: router)
+        case .sync:
+            SyncSettingsView(client: client, router: router)
+        default:
+            library(width: width)
+        }
+    }
+
+    private func library(width: CGFloat) -> some View {
+        let range = Theme.Metrics.streamWidth
+        // The reader always keeps its minimum, even at the smallest window size.
+        let limit = max(range.lowerBound, Double(width - Theme.Metrics.readerMinWidth))
+        let stream = min(max(streamWidth, range.lowerBound), min(range.upperBound, limit))
+        return HStack(spacing: 0) {
+            CaptureStreamView(client: client, router: router)
+                .frame(width: stream)
+            ColumnResizer(width: $streamWidth, current: stream, range: range.lowerBound...min(range.upperBound, limit))
+            CaptureDetailView(client: client, router: router)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+/// A hairline divider with a wider invisible handle for dragging the stream column's width.
+private struct ColumnResizer: View {
+    @Binding var width: Double
+    /// The width on screen, which can be narrower than the stored one in a small window.
+    let current: Double
+    let range: ClosedRange<Double>
+
+    @State private var startWidth: Double?
+
+    var body: some View {
+        Theme.hairline
+            .frame(width: 1)
+            .overlay {
+                Color.clear
+                    .frame(width: 9)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let start = startWidth ?? current
+                                startWidth = start
+                                width = min(max(start + value.translation.width, range.lowerBound), range.upperBound)
+                            }
+                            .onEnded { _ in startWidth = nil }
+                    )
+            }
+    }
+}
+
+private struct DropOverlay: View {
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.18)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.35), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                .padding(10)
+            VStack(spacing: 8) {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.system(size: 26, weight: .regular))
                     .foregroundStyle(.secondary)
-                TextField("Search captures by intent, title, or content...", text: $searchQuery)
-                    .textFieldStyle(.plain)
-                    .onChange(of: searchQuery) { _, newValue in
-                        Task { await client.fetchCaptures(query: newValue, space: space) }
-                    }
-                if !searchQuery.isEmpty {
-                    Button("Clear") { searchQuery = "" }
-                        .buttonStyle(.borderless)
-                }
+                Text("Drop to capture")
+                    .font(.system(size: 16, weight: .semibold))
+                Text("A link, some text, or an image. You'll add the intent next.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
             }
-            .padding(10)
-            .background(.quaternary.opacity(0.4))
-
-            if client.captures.isEmpty {
-                ContentUnavailableView(
-                    "No Captures Yet",
-                    systemImage: "sparkles",
-                    description: Text("Press ⌥⌘E anywhere to save a video, tweet, or link with your intent.")
-                )
-            } else {
-                List(client.captures) { hit in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(hit.type.uppercased())
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.tint.opacity(0.15), in: Capsule())
-                            Text(hit.space)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if let raw = hit.source_url, let url = URL(string: raw) {
-                                Link(destination: url) {
-                                    Image(systemName: "arrow.up.right.square")
-                                }
-                            }
-                        }
-
-                        Text(hit.title)
-                            .font(.headline)
-
-                        if !hit.intent.isEmpty {
-                            Text("“\(hit.intent)”")
-                                .font(.subheadline)
-                                .foregroundStyle(.primary.opacity(0.85))
-                        }
-
-                        if !hit.tags.isEmpty {
-                            HStack(spacing: 6) {
-                                ForEach(hit.tags, id: \.self) { tag in
-                                    Text("#\(tag)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
+            .padding(24)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .onChange(of: selection) { _, newVal in
-            if case .brain(let sp) = newVal {
-                Task { await client.fetchCaptures(query: searchQuery, space: sp) }
-            }
-        }
+        .allowsHitTesting(false)
     }
+}
 
-    // MARK: - Harnesses & Setup View
-    private var harnessesView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Connected AI Harnesses")
-                    .font(.title2.bold())
+/// Turns dropped items into a capture context: an image, a web URL, or text.
+enum DropCapture {
+    static let acceptedTypes: [UTType] = [.fileURL, .url, .image, .plainText]
 
-                // Streamable HTTP MCP card for Grok Bot & remote MCP clients
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("Streamable HTTP MCP (Grok Bot / Remote Agents)", systemImage: "network")
-                            .font(.headline)
-                        Text("http://127.0.0.1:47821/mcp")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Copy URL") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("http://127.0.0.1:47821/mcp", forType: .string)
-                    }
-                    .controlSize(.small)
+    /// Returns true when the drop holds something capturable. `deliver` runs on the main actor.
+    static func context(
+        from providers: [NSItemProvider], deliver: @escaping @MainActor (GrabbedContext) -> Void
+    ) -> Bool {
+        guard let provider = providers.first else { return false }
+
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url else { return }
+                let context: GrabbedContext
+                if let png = ContextGrabber.imagePNG(fromFile: url) {
+                    context = .image(png, sourceApp: "Dropped Image", fromClipboard: false)
+                } else if let text = try? String(contentsOf: url, encoding: .utf8), text.count < 200_000 {
+                    context = .text(text, sourceApp: url.lastPathComponent)
+                } else {
+                    context = .text(url.path, sourceApp: "Dropped File")
                 }
-                .padding(14)
-                .background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 260))], spacing: 12) {
-                    ForEach(client.scan?.harnesses ?? []) { h in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Circle()
-                                    .fill(h.detected ? .green : .gray)
-                                    .frame(width: 8, height: 8)
-                                Text(h.display_name)
-                                    .font(.headline)
-                                Spacer()
-                                if h.detected {
-                                    Button("Wire MCP") {
-                                        Task { await client.registerMcp(harness: h.display_name.lowercased().replacingOccurrences(of: " ", with: "-")) }
-                                    }
-                                    .controlSize(.small)
-                                }
-                            }
-                            Text(h.root_dir)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            HStack(spacing: 14) {
-                                Label("\(h.skills.count) skills", systemImage: "wand.and.stars")
-                                Label("\(h.mcps.count) MCPs", systemImage: "cable.connector")
-                                Label("\(h.plugins.count) plugins", systemImage: "puzzlepiece")
-                            }
-                            .font(.caption)
-                        }
-                        .padding(14)
-                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-
-                if let sources = client.scan?.detected_sources, !sources.isEmpty {
-                    Text("Detected External Skill Repos (Adopt In-Place)")
-                        .font(.title3.bold())
-                    ForEach(sources) { src in
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(src.path).font(.callout.monospaced())
-                                Text("\(src.skill_count) skills • \(src.kind)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Mount Source") {
-                                let name = URL(fileURLWithPath: src.path).lastPathComponent
-                                Task { await client.mountSource(name: name, path: src.path) }
-                            }
-                        }
-                        .padding(10)
-                        .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-
-                if let drift = client.scan?.drift, !drift.isEmpty {
-                    Text("Cross-Harness Drift (\(drift.count))")
-                        .font(.title3.bold())
-                    ForEach(drift.prefix(20)) { d in
-                        HStack {
-                            Text(d.category.uppercased())
-                                .font(.caption2.bold())
-                                .frame(width: 54)
-                                .padding(.vertical, 2)
-                                .background(.orange.opacity(0.2), in: Capsule())
-                            Text(d.name).font(.callout.bold())
-                            Text(d.detail).font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                        }
-                    }
-                }
+                Task { @MainActor in deliver(context) }
             }
-            .padding(20)
+            return true
         }
-    }
-
-    // MARK: - Sync View
-    private var syncView: some View {
-        Form {
-            Section("Vault & Device") {
-                LabeledContent("Vault Directory", value: client.status?.vault_dir ?? "-")
-                LabeledContent("Device", value: client.status?.device_name ?? "-")
-                LabeledContent("Status", value: client.status?.sync.enabled == true ? "Connected" : "Local-only")
-                if let url = client.status?.sync.server_url {
-                    LabeledContent("Sync Server", value: url)
-                }
-                LabeledContent("Last Synced Rev", value: "\(client.status?.sync.last_synced_rev ?? 0)")
-                LabeledContent("Pending Local Changes", value: "\(client.status?.sync.pending_changes ?? 0)")
+        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url else { return }
+                let context = GrabbedContext.text(url.absoluteString, sourceApp: "Dropped Link")
+                Task { @MainActor in deliver(context) }
             }
-
-            Section("End-to-End Encrypted Sync") {
-                SecureField("Vault Sync Passphrase", text: $syncPassphrase)
-                HStack {
-                    Button("Sync Now") {
-                        Task {
-                            do {
-                                let rep = try await client.triggerSync(passphrase: syncPassphrase.isEmpty ? nil : syncPassphrase)
-                                syncMessage = "Synced rev \(rep.latest_rev): ↓\(rep.pulled) ↑\(rep.pushed) (\(rep.conflicts.count) conflicts)"
-                            } catch {
-                                syncMessage = "Sync failed: \(error.localizedDescription)"
-                            }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    if let msg = syncMessage {
-                        Text(msg).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
+            return true
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                guard let data, let image = NSImage(data: data),
+                      let png = ContextGrabber.pngData(from: image)
+                else { return }
+                let context = GrabbedContext.image(png, sourceApp: "Dropped Image", fromClipboard: false)
+                Task { @MainActor in deliver(context) }
             }
+            return true
         }
-        .formStyle(.grouped)
-        .padding()
-    }
-
-    private func iconForSpace(_ slug: String) -> String {
-        switch slug {
-        case "inbox": "tray"
-        case "video-editing": "film"
-        case "building": "hammer"
-        case "agency": "briefcase"
-        case "reading": "book"
-        default: "folder"
+        if provider.canLoadObject(ofClass: String.self) {
+            _ = provider.loadObject(ofClass: String.self) { text, _ in
+                guard let text, !text.isEmpty else { return }
+                let context = GrabbedContext.text(text, sourceApp: "Dropped Text")
+                Task { @MainActor in deliver(context) }
+            }
+            return true
         }
+        return false
     }
 }

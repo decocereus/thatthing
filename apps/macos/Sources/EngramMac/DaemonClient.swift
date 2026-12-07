@@ -1,170 +1,340 @@
-import Foundation
 import Combine
+import Foundation
+
+struct DaemonError: LocalizedError {
+    let status: Int
+    let message: String
+
+    var errorDescription: String? {
+        message.isEmpty ? "The Engram daemon returned HTTP \(status)." : message
+    }
+}
+
+/// The filters the daemon's list and search endpoints accept.
+struct CaptureQuery: Equatable {
+    var text: String = ""
+    var space: String?
+    var type: String?
+    var pinnedOnly: Bool = false
+    var includeArchived: Bool = false
+    var limit: Int = 200
+}
 
 @MainActor
 final class DaemonClient: ObservableObject {
     let baseURL: URL
+
+    @Published private(set) var status: DaemonStatus?
+    @Published private(set) var scan: ScanReport?
+    @Published private(set) var isConnected: Bool = false
+    @Published private(set) var lastError: String?
+    /// Increments whenever captures or spaces change, here or from an agent. Views reload on it.
+    @Published private(set) var revision: Int = 0
+
     private var daemonProcess: Process?
+    private var pollTask: Task<Void, Never>?
 
-    @Published var status: DaemonStatus?
-    @Published var scan: ScanReport?
-    @Published var captures: [SearchHit] = []
-    @Published var isConnected: Bool = false
-    @Published var lastError: String?
+    private static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return encoder
+    }()
 
-    init(baseURLString: String = "http://127.0.0.1:47821") {
-        self.baseURL = URL(string: baseURLString)!
+    init(baseURLString: String? = nil) {
+        let raw = baseURLString
+            ?? ProcessInfo.processInfo.environment["ENGRAM_DAEMON_URL"]
+            ?? "http://127.0.0.1:47821"
+        baseURL = URL(string: raw) ?? URL(string: "http://127.0.0.1:47821")!
     }
 
+    /// The Streamable HTTP MCP endpoint any agent can connect to.
+    var mcpEndpoint: String {
+        baseURL.appendingPathComponent("mcp").absoluteString
+    }
+
+    // MARK: - Daemon lifecycle
+
     func ensureDaemonRunning() async {
+        defer { startPolling() }
         if await checkHealth() {
-            isConnected = true
             await refreshAll()
             return
         }
-
-        // Locate engram binary (inside app bundle, workspace target, or PATH)
-        let candidates = [
-            Bundle.main.resourceURL?.appendingPathComponent("engram").path,
-            "/Users/amartyasingh/Documents/projects/engram/target/release/engram",
-            "/Users/amartyasingh/Documents/projects/engram/target/debug/engram",
-            "/usr/local/bin/engram",
-            "/opt/homebrew/bin/engram"
-        ].compactMap { $0 }
-
-        guard let binPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            lastError = "Engram daemon not running and `engram` binary not found. Run `engram daemon` in terminal."
+        guard let binary = Self.locateEngramBinary() else {
+            lastError = "The Engram daemon is not running and no `engram` binary was found. Run `engram daemon` in a terminal."
             return
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binPath)
-        proc.arguments = ["daemon"]
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["daemon"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
-            try proc.run()
-            daemonProcess = proc
-            for _ in 0..<20 {
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                if await checkHealth() {
-                    isConnected = true
-                    await refreshAll()
-                    return
-                }
-            }
+            try process.run()
+            daemonProcess = process
         } catch {
-            lastError = "Failed to launch engram daemon: \(error.localizedDescription)"
+            lastError = "Could not launch the Engram daemon: \(error.localizedDescription)"
+            return
         }
+        for _ in 0..<30 {
+            try? await Task.sleep(for: .milliseconds(150))
+            if await checkHealth() {
+                await refreshAll()
+                return
+            }
+        }
+        lastError = "The Engram daemon started but did not answer on \(baseURL.absoluteString)."
     }
 
     func stopManagedDaemon() {
+        pollTask?.cancel()
         daemonProcess?.terminate()
         daemonProcess = nil
     }
 
+    /// Looks in the app bundle, then a dev checkout's `target/` above the executable
+    /// or working directory, then the usual install locations.
+    static func locateEngramBinary() -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+
+        if let override = ProcessInfo.processInfo.environment["ENGRAM_BIN"] {
+            candidates.append(URL(fileURLWithPath: override))
+        }
+        if let resources = Bundle.main.resourceURL {
+            candidates.append(resources.appendingPathComponent("engram"))
+        }
+
+        var devRoots: [URL] = [URL(fileURLWithPath: fm.currentDirectoryPath)]
+        if let executable = Bundle.main.executableURL {
+            devRoots.insert(executable.deletingLastPathComponent(), at: 0)
+        }
+        for root in devRoots {
+            var dir = root.standardizedFileURL
+            for _ in 0..<8 {
+                candidates.append(dir.appendingPathComponent("target/release/engram"))
+                candidates.append(dir.appendingPathComponent("target/debug/engram"))
+                let parent = dir.deletingLastPathComponent()
+                if parent.path == dir.path { break }
+                dir = parent
+            }
+        }
+
+        candidates.append(URL(fileURLWithPath: "/opt/homebrew/bin/engram"))
+        candidates.append(URL(fileURLWithPath: "/usr/local/bin/engram"))
+        candidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/engram"))
+
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
     func checkHealth() async -> Bool {
-        let url = baseURL.appendingPathComponent("api/health")
-        do {
-            let (_, resp) = try await URLSession.shared.data(from: url)
-            return (resp as? HTTPURLResponse)?.statusCode == 200
-        } catch {
-            return false
+        let healthy = (try? await send("GET", "api/health", timeout: 3)) != nil
+        if isConnected != healthy { isConnected = healthy }
+        return healthy
+    }
+
+    private func startPolling() {
+        guard pollTask == nil else { return }
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(8))
+                await self?.poll()
+            }
         }
     }
 
+    /// Picks up captures that agents saved through MCP while the app was open.
+    private func poll() async {
+        let before = status
+        await fetchStatus()
+        guard let before, let after = status else { return }
+        if before.captureCount != after.captureCount
+            || before.pinnedCount != after.pinnedCount
+            || before.typeCounts != after.typeCounts
+            || before.spaceCounts != after.spaceCounts
+        {
+            revision += 1
+        }
+    }
+
+    // MARK: - Status and agents
+
     func refreshAll() async {
-        async let s: () = fetchStatus()
-        async let sc: () = fetchScan()
-        async let c: () = fetchCaptures(query: "", space: nil)
-        _ = await (s, sc, c)
+        async let status: Void = fetchStatus()
+        async let scan: Void = fetchScan()
+        _ = await (status, scan)
     }
 
     func fetchStatus() async {
         do {
-            let (data, _) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("api/status"))
-            status = try JSONDecoder().decode(DaemonStatus.self, from: data)
-            isConnected = true
-            lastError = nil
+            let fresh: DaemonStatus = try await get("api/status", timeout: 6)
+            if status != fresh { status = fresh }
+            if !isConnected { isConnected = true }
+            if lastError != nil { lastError = nil }
         } catch {
-            isConnected = false
-            lastError = error.localizedDescription
+            if isConnected { isConnected = false }
+            lastError = "Can't reach the Engram daemon at \(baseURL.absoluteString)."
         }
     }
 
     func fetchScan() async {
-        do {
-            let (data, _) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("api/scan"))
-            scan = try JSONDecoder().decode(ScanReport.self, from: data)
-        } catch {
-            lastError = error.localizedDescription
+        if let fresh: ScanReport = try? await get("api/scan"), scan != fresh {
+            scan = fresh
         }
     }
 
-    func fetchCaptures(query: String, space: String?) async {
-        var comps = URLComponents(url: baseURL.appendingPathComponent(query.isEmpty ? "api/captures" : "api/search"), resolvingAgainstBaseURL: false)!
-        var items: [URLQueryItem] = [URLQueryItem(name: "limit", value: "100")]
-        if !query.isEmpty {
-            items.append(URLQueryItem(name: "q", value: query))
-        }
-        if let space, !space.isEmpty, space != "all" {
-            items.append(URLQueryItem(name: "space", value: space))
-        }
-        comps.queryItems = items
+    /// Registers Engram's MCP server with one agent, or with every detected one for `"all"`.
+    func registerMcp(harness: String) async throws {
+        _ = try await send("POST", "api/harnesses/register-mcp", body: ["harness": harness])
+        await fetchScan()
+    }
 
-        do {
-            let (data, _) = try await URLSession.shared.data(from: comps.url!)
-            captures = try JSONDecoder().decode([SearchHit].self, from: data)
-        } catch {
-            lastError = error.localizedDescription
-        }
+    // MARK: - Captures
+
+    func fetchCaptures(_ query: CaptureQuery) async throws -> [SearchHit] {
+        let text = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var items = [URLQueryItem(name: "limit", value: String(query.limit))]
+        if !text.isEmpty { items.append(URLQueryItem(name: "q", value: text)) }
+        if let space = query.space { items.append(URLQueryItem(name: "space", value: space)) }
+        if let type = query.type { items.append(URLQueryItem(name: "type", value: type)) }
+        if query.pinnedOnly { items.append(URLQueryItem(name: "pinned", value: "true")) }
+        if query.includeArchived { items.append(URLQueryItem(name: "include_archived", value: "true")) }
+        return try await get(text.isEmpty ? "api/captures" : "api/search", query: items)
+    }
+
+    func fetchCaptureDetail(id: String) async throws -> CaptureItemResponse {
+        try await get("api/captures/\(id)")
     }
 
     func submitCapture(_ payload: CaptureRequestPayload) async throws -> CaptureItemResponse {
-        var req = URLRequest(url: baseURL.appendingPathComponent("api/capture"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(payload)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
-        }
-        let item = try JSONDecoder().decode(CaptureItemResponse.self, from: data)
-        await refreshAll()
+        let item: CaptureItemResponse = try await decode(send("POST", "api/capture", body: payload, timeout: 90))
+        await didMutate()
         return item
     }
 
+    func updateCapture(id: String, patch: CapturePatch) async throws -> CaptureItemResponse {
+        let item: CaptureItemResponse = try await decode(send("PATCH", "api/captures/\(id)", body: patch))
+        await didMutate()
+        return item
+    }
+
+    func deleteCapture(id: String) async throws {
+        _ = try await send("DELETE", "api/captures/\(id)")
+        await didMutate()
+    }
+
+    func enrichCapture(id: String) async throws -> CaptureItemResponse {
+        let item: CaptureItemResponse = try await decode(send("POST", "api/captures/\(id)/enrich", timeout: 120))
+        await didMutate()
+        return item
+    }
+
+    func fetchPreview(url: String) async throws -> PreviewResponse {
+        try await decode(send("POST", "api/preview", body: ["url": url], timeout: 20))
+    }
+
+    /// `attachment_path` is vault-relative (`attachments/01J.png`); the daemon serves it by filename.
+    func attachmentURL(for attachmentPath: String?) -> URL? {
+        guard let name = attachmentPath?.split(separator: "/").last, !name.isEmpty else { return nil }
+        return baseURL.appendingPathComponent("api/attachments").appendingPathComponent(String(name))
+    }
+
+    /// The best image for a capture: its own attachment first, then the remote thumbnail.
+    /// A YouTube capture saved without a thumbnail gets the one YouTube serves for its video ID.
+    func imageURL(for capture: any CaptureDescribing) -> URL? {
+        attachmentURL(for: capture.attachmentPath)
+            ?? capture.thumbnailURL.flatMap { URL(string: $0) }
+            ?? Self.youTubeThumbnail(for: capture.sourceURL, quality: "mqdefault")
+    }
+
+    /// `quality` is one of YouTube's file names: `mqdefault` (320 wide, 16:9), `hqdefault`, `maxresdefault`.
+    static func youTubeThumbnail(for sourceURL: String?, quality: String) -> URL? {
+        guard let id = PageExtractor.youTubeVideoID(sourceURL) else { return nil }
+        return URL(string: "https://i.ytimg.com/vi/\(id)/\(quality).jpg")
+    }
+
+    // MARK: - Spaces
+
+    func createSpace(name: String, description: String) async throws {
+        _ = try await send("POST", "api/spaces", body: ["name": name, "description": description])
+        await didMutate()
+    }
+
+    func deleteSpace(slug: String) async throws {
+        _ = try await send("DELETE", "api/spaces/\(slug)")
+        await didMutate()
+    }
+
+    // MARK: - Sync
+
     func triggerSync(passphrase: String?) async throws -> SyncCycleReport {
-        var req = URLRequest(url: baseURL.appendingPathComponent("api/sync"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: String?] = ["passphrase": passphrase]
-        req.httpBody = try JSONEncoder().encode(body)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
+        let report: SyncCycleReport = try await decode(
+            send("POST", "api/sync", body: ["passphrase": passphrase], timeout: 180)
+        )
+        await didMutate()
+        return report
+    }
+
+    // MARK: - Transport
+
+    private func didMutate() async {
+        await fetchStatus()
+        revision += 1
+    }
+
+    private func get<T: Decodable>(
+        _ path: String, query: [URLQueryItem] = [], timeout: TimeInterval = 30
+    ) async throws -> T {
+        try decode(await send("GET", path, query: query, timeout: timeout))
+    }
+
+    private func decode<T: Decodable>(_ data: Data) throws -> T {
+        try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func send(
+        _ method: String, _ path: String, query: [URLQueryItem] = [], timeout: TimeInterval = 30
+    ) async throws -> Data {
+        try await perform(method, path, query: query, body: nil, timeout: timeout)
+    }
+
+    private func send<Body: Encodable>(
+        _ method: String, _ path: String, body: Body, timeout: TimeInterval = 30
+    ) async throws -> Data {
+        try await perform(method, path, query: [], body: Self.encoder.encode(body), timeout: timeout)
+    }
+
+    private func perform(
+        _ method: String, _ path: String, query: [URLQueryItem], body: Data?, timeout: TimeInterval
+    ) async throws -> Data {
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false
+        )!
+        if !query.isEmpty { components.queryItems = query }
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
         }
-        let rep = try JSONDecoder().decode(SyncCycleReport.self, from: data)
-        await refreshAll()
-        return rep
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            throw DaemonError(status: code, message: Self.errorMessage(in: data))
+        }
+        return data
     }
 
-    func mountSource(name: String, path: String) async {
-        var req = URLRequest(url: baseURL.appendingPathComponent("api/mounts"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body = ["name": name, "path": path, "kind": "skills_repo"]
-        req.httpBody = try? JSONEncoder().encode(body)
-        _ = try? await URLSession.shared.data(for: req)
-        await refreshAll()
-    }
-
-    func registerMcp(harness: String) async {
-        var req = URLRequest(url: baseURL.appendingPathComponent("api/harnesses/register-mcp"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONEncoder().encode(["harness": harness])
-        _ = try? await URLSession.shared.data(for: req)
-        await fetchScan()
+    /// Daemon errors arrive as `{"error": "..."}` or as plain text.
+    private static func errorMessage(in data: Data) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["error", "message", "detail"] {
+                if let text = object[key] as? String { return text }
+            }
+        }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
     }
 }

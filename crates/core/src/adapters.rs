@@ -47,7 +47,45 @@ struct AdapterDef {
 }
 
 fn builtin_adapters(home: &Path) -> Vec<AdapterDef> {
+    let claude_desktop_root = home
+        .join("Library")
+        .join("Application Support")
+        .join("Claude");
+    let windsurf_root = home.join(".codeium").join("windsurf");
     vec![
+        AdapterDef {
+            id: HarnessId::ClaudeDesktop,
+            display_name: "Claude Desktop".into(),
+            mcp_path: Some(claude_desktop_root.join("claude_desktop_config.json")),
+            root_dir: claude_desktop_root,
+            rules_path: None,
+            skills_dirs: vec![],
+            mcp_format: "claude_json".into(),
+            plugins_source: None,
+            ignore_skills: vec![],
+        },
+        AdapterDef {
+            id: HarnessId::Cursor,
+            display_name: "Cursor".into(),
+            root_dir: home.join(".cursor"),
+            rules_path: None,
+            skills_dirs: vec![],
+            mcp_path: Some(home.join(".cursor").join("mcp.json")),
+            mcp_format: "claude_json".into(),
+            plugins_source: None,
+            ignore_skills: vec![],
+        },
+        AdapterDef {
+            id: HarnessId::Windsurf,
+            display_name: "Windsurf".into(),
+            mcp_path: Some(windsurf_root.join("mcp_config.json")),
+            root_dir: windsurf_root,
+            rules_path: None,
+            skills_dirs: vec![],
+            mcp_format: "claude_json".into(),
+            plugins_source: None,
+            ignore_skills: vec![],
+        },
         AdapterDef {
             id: HarnessId::ClaudeCode,
             display_name: "Claude Code".into(),
@@ -190,7 +228,14 @@ pub fn scan_machine_with_home(home: &Path, paths: Option<&VaultPaths>) -> Result
         })
         .collect();
 
-    let drift = compute_drift(&reports);
+    // Only harnesses that actually manage rules/skills participate in rules/skill drift;
+    // MCP-only apps (Claude Desktop, Cursor, Windsurf) would otherwise flag every skill.
+    let skill_harnesses: BTreeSet<HarnessId> = adapters
+        .iter()
+        .filter(|a| !a.skills_dirs.is_empty() || a.rules_path.is_some())
+        .map(|a| a.id.clone())
+        .collect();
+    let drift = compute_drift(&reports, &skill_harnesses);
 
     Ok(ScanReport {
         scanned_at: Utc::now(),
@@ -258,6 +303,7 @@ fn scan_adapter(
     };
 
     let plugins = inspect_plugins(adapter);
+    let engram_connected = mcps.iter().any(|m| m.name == "engram");
 
     HarnessReport {
         id: adapter.id.clone(),
@@ -269,6 +315,7 @@ fn scan_adapter(
         mcps,
         plugins,
         warnings,
+        engram_connected,
     }
 }
 
@@ -614,11 +661,16 @@ fn parse_codex_mcp_entry(
     None
 }
 
-fn compute_drift(reports: &[HarnessReport]) -> Vec<DriftItem> {
-    let detected: Vec<&HarnessReport> = reports.iter().filter(|r| r.detected).collect();
-    if detected.len() < 2 {
+fn compute_drift(reports: &[HarnessReport], skill_harnesses: &BTreeSet<HarnessId>) -> Vec<DriftItem> {
+    let all_detected: Vec<&HarnessReport> = reports.iter().filter(|r| r.detected).collect();
+    if all_detected.len() < 2 {
         return Vec::new();
     }
+    let detected: Vec<&HarnessReport> = all_detected
+        .iter()
+        .copied()
+        .filter(|r| skill_harnesses.contains(&r.id))
+        .collect();
 
     let mut drift = Vec::new();
 
@@ -679,9 +731,10 @@ fn compute_drift(reports: &[HarnessReport]) -> Vec<DriftItem> {
         }
     }
 
-    // 3. MCP drift
+    // 3. MCP drift (across every detected harness, including MCP-only apps)
+    let all_ids: Vec<HarnessId> = all_detected.iter().map(|h| h.id.clone()).collect();
     let mut mcp_presence: BTreeMap<String, Vec<HarnessId>> = BTreeMap::new();
-    for h in &detected {
+    for h in &all_detected {
         for m in &h.mcps {
             mcp_presence
                 .entry(m.name.clone())
@@ -902,11 +955,7 @@ pub fn register_engram_mcp(
 
     match adapter.mcp_format.as_str() {
         "claude_json" | "antigravity_json" => {
-            let mut root: JsonValue = if mcp_path.exists() {
-                serde_json::from_str(&fs::read_to_string(&mcp_path)?)?
-            } else {
-                serde_json::json!({})
-            };
+            let mut root = read_json_config(&mcp_path)?;
             let servers = root
                 .as_object_mut()
                 .context("MCP JSON root must be an object")?
@@ -925,11 +974,7 @@ pub fn register_engram_mcp(
             fs::write(&mcp_path, serde_json::to_string_pretty(&root)?)?;
         }
         "opencode_json" => {
-            let mut root: JsonValue = if mcp_path.exists() {
-                serde_json::from_str(&fs::read_to_string(&mcp_path)?)?
-            } else {
-                serde_json::json!({})
-            };
+            let mut root = read_json_config(&mcp_path)?;
             let servers = root
                 .as_object_mut()
                 .context("OpenCode JSON root must be an object")?
@@ -972,6 +1017,56 @@ pub fn register_engram_mcp(
     }
 
     Ok(mcp_path)
+}
+
+/// Read a JSON config file, treating a missing or empty file as `{}`.
+fn read_json_config(path: &Path) -> Result<JsonValue> {
+    if !path.exists() {
+        return Ok(serde_json::json!({}));
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(&raw).with_context(|| format!("{} is not valid JSON", path.display()))
+}
+
+/// Result of registering Engram into one harness during a bulk connect.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpRegistration {
+    pub harness: HarnessId,
+    pub display_name: String,
+    pub file: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Register Engram into every built-in harness that is installed on this machine.
+///
+/// A harness counts as installed when its root directory or MCP config file exists.
+pub fn register_engram_mcp_all(
+    home: &Path,
+    engram_bin: &str,
+    vault_dir: &str,
+) -> Vec<McpRegistration> {
+    builtin_adapters(home)
+        .into_iter()
+        .filter(|a| a.root_dir.exists() || a.mcp_path.as_ref().is_some_and(|p| p.exists()))
+        .map(|a| match register_engram_mcp(home, &a.id, engram_bin, vault_dir) {
+            Ok(p) => McpRegistration {
+                harness: a.id.clone(),
+                display_name: a.display_name.clone(),
+                file: Some(p.to_string_lossy().to_string()),
+                error: None,
+            },
+            Err(e) => McpRegistration {
+                harness: a.id.clone(),
+                display_name: a.display_name.clone(),
+                file: None,
+                error: Some(format!("{e:#}")),
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1031,17 +1126,12 @@ mod tests {
     }
 
     #[test]
-    fn register_engram_mcp_across_all_four_formats() {
+    fn register_engram_mcp_across_all_builtin_harnesses() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         let vault = init_vault(home.join("Engram"), vec![]).unwrap();
 
-        for h in [
-            HarnessId::ClaudeCode,
-            HarnessId::Codex,
-            HarnessId::OpenCode,
-            HarnessId::Antigravity,
-        ] {
+        for h in HarnessId::builtins() {
             let written = register_engram_mcp(home, &h, "/usr/local/bin/engram", &vault.vault_dir)
                 .unwrap();
             assert!(written.exists());
@@ -1054,6 +1144,47 @@ mod tests {
                 "engram MCP missing in {}",
                 h.display_name
             );
+            assert!(h.engram_connected, "{} not marked connected", h.display_name);
+            assert!(h.detected);
         }
+    }
+
+    #[test]
+    fn register_all_targets_only_installed_harnesses_and_preserves_keys() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let vault = init_vault(home.join("Engram"), vec![]).unwrap();
+
+        // Cursor installed with an existing server; Windsurf installed with an empty file.
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::write(
+            home.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"github":{"command":"gh-mcp"}},"other":1}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".codeium/windsurf")).unwrap();
+        fs::write(home.join(".codeium/windsurf/mcp_config.json"), "").unwrap();
+
+        let results = register_engram_mcp_all(home, "/bin/engram", &vault.vault_dir);
+        let ids: Vec<HarnessId> = results.iter().map(|r| r.harness.clone()).collect();
+        assert_eq!(ids, vec![HarnessId::Cursor, HarnessId::Windsurf]);
+        assert!(results.iter().all(|r| r.error.is_none()));
+
+        let cursor: JsonValue =
+            serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
+        assert_eq!(cursor["other"], 1);
+        assert_eq!(cursor["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(cursor["mcpServers"]["engram"]["args"][2], "mcp");
+
+        let report = scan_machine_with_home(home, None).unwrap();
+        let claude_desktop = report
+            .harnesses
+            .iter()
+            .find(|h| h.id == HarnessId::ClaudeDesktop)
+            .unwrap();
+        assert!(!claude_desktop.detected);
+        assert!(!claude_desktop.engram_connected);
+        // MCP-only apps must not produce skill drift.
+        assert!(report.drift.iter().all(|d| d.category != "skill"));
     }
 }

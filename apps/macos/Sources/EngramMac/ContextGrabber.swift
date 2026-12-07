@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import UniformTypeIdentifiers
 
 struct GrabbedContext {
     var url: String?
@@ -8,6 +9,31 @@ struct GrabbedContext {
     var text: String
     var sourceApp: String
     var fromClipboard: Bool
+    /// PNG bytes when the capture is an image: a clipboard screenshot or a dropped file.
+    var clipboardImagePNG: Data?
+    /// Text highlighted in the target app, kept apart from `text`.
+    var selectedText: String?
+    /// The app the context came from, for background page extraction. Nil for clipboard and drops.
+    var targetPID: pid_t?
+    var targetBundleID: String?
+
+    static let clipboardImageSource = "Clipboard Image"
+
+    static func image(_ png: Data, sourceApp: String = clipboardImageSource, fromClipboard: Bool = true) -> GrabbedContext {
+        GrabbedContext(
+            url: nil, title: nil, text: "", sourceApp: sourceApp,
+            fromClipboard: fromClipboard, clipboardImagePNG: png
+        )
+    }
+
+    /// Builds a context from free text, pulling out the first web URL if there is one.
+    static func text(_ raw: String, sourceApp: String, fromClipboard: Bool = false) -> GrabbedContext {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return GrabbedContext(
+            url: ContextGrabber.extractFirstURL(from: trimmed), title: nil, text: trimmed,
+            sourceApp: sourceApp, fromClipboard: fromClipboard, clipboardImagePNG: nil
+        )
+    }
 }
 
 enum ContextGrabber {
@@ -23,7 +49,8 @@ enum ContextGrabber {
     /// 1. Dynamic `.sdef` inspection (handles Chromium/Dew/Helium/Ardia/Arc/Safari/Orion/etc.)
     /// 2. Accessibility (`AXUIElement`) inspection (handles Firefox/Zen `AXWebArea`/`AXURL`,
     ///    selected text in Slack/Notion/Obsidian/PDFs, and `AXDocument` file/web URLs)
-    /// 3. Clipboard fallback (clearly labeled as Clipboard)
+    /// 3. Clipboard image (a CleanShot or macOS screenshot), when no URL or selection was found
+    /// 4. Clipboard text fallback (clearly labeled as Clipboard)
     static func capture(targetApp: NSRunningApplication?) -> GrabbedContext {
         let app = targetApp ?? NSWorkspace.shared.frontmostApplication
         let appName = app?.localizedName ?? "macOS"
@@ -42,7 +69,7 @@ enum ContextGrabber {
                 end tell
                 """
                 if let ctx = runTabScript(script, appName: appName) {
-                    return ctx
+                    return withTarget(ctx, app: app)
                 }
             case .documentUrlBrowser:
                 let script = """
@@ -55,7 +82,7 @@ enum ContextGrabber {
                 end tell
                 """
                 if let ctx = runTabScript(script, appName: appName) {
-                    return ctx
+                    return withTarget(ctx, app: app)
                 }
             case .none:
                 break
@@ -63,13 +90,23 @@ enum ContextGrabber {
         }
 
         // 2. Universal Accessibility (AXUIElement) extraction for non-scriptable browsers & native/Electron apps
-        if let app, AXIsProcessTrusted() {
-            if let axCtx = captureViaAccessibility(app: app, appName: appName) {
-                return axCtx
-            }
+        var documentOnly: GrabbedContext?
+        if let app, AXIsProcessTrusted(),
+           let (axCtx, isDocumentOnly) = captureViaAccessibility(app: app, appName: appName)
+        {
+            if !isDocumentOnly { return withTarget(axCtx, app: app) }
+            documentOnly = withTarget(axCtx, app: app)
         }
 
-        // 3. Fallback to clipboard (clearly labeled so user always knows its origin)
+        // 3. A clipboard image beats a bare document path and clipboard text
+        if let png = clipboardImagePNG() {
+            return .image(png)
+        }
+        if let documentOnly {
+            return documentOnly
+        }
+
+        // 4. Fallback to clipboard text (clearly labeled so user always knows its origin)
         let clip = NSPasteboard.general.string(forType: .string)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let clipUrl = extractFirstURL(from: clip)
@@ -80,6 +117,64 @@ enum ContextGrabber {
             sourceApp: clip.isEmpty ? appName : "Clipboard",
             fromClipboard: !clip.isEmpty
         )
+    }
+
+    /// Adds the target app and, when Accessibility is granted, the highlighted text.
+    /// The `.sdef` path only reads the URL and title, so the highlight comes from one AX call.
+    private static func withTarget(_ context: GrabbedContext, app: NSRunningApplication) -> GrabbedContext {
+        var context = context
+        context.targetPID = app.processIdentifier
+        context.targetBundleID = app.bundleIdentifier
+        if context.selectedText == nil, AXIsProcessTrusted() {
+            context.selectedText = focusedSelectedText(in: AXUIElementCreateApplication(app.processIdentifier))
+        }
+        return context
+    }
+
+    private static func focusedSelectedText(in axApp: AXUIElement) -> String? {
+        guard let focused = axElementAttr(axApp, kAXFocusedUIElementAttribute),
+              let selection = axStringAttr(focused, kAXSelectedTextAttribute)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !selection.isEmpty
+        else { return nil }
+        return selection
+    }
+
+    // MARK: - Clipboard Images
+
+    /// PNG bytes for an image on the general pasteboard, or nil.
+    /// A copied file only counts when the file itself is an image, because Finder also
+    /// puts the file's icon on the pasteboard as TIFF.
+    static func clipboardImagePNG() -> Data? {
+        let pasteboard = NSPasteboard.general
+        if let files = pasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], let first = files.first {
+            return imagePNG(fromFile: first)
+        }
+        if let png = pasteboard.data(forType: .png) {
+            return png
+        }
+        if let tiff = pasteboard.data(forType: .tiff), let image = NSImage(data: tiff) {
+            return pngData(from: image)
+        }
+        if let image = pasteboard.readObjects(forClasses: [NSImage.self])?.first as? NSImage {
+            return pngData(from: image)
+        }
+        return nil
+    }
+
+    static func imagePNG(fromFile url: URL) -> Data? {
+        guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
+              let data = try? Data(contentsOf: url)
+        else { return nil }
+        if type == .png { return data }
+        return NSImage(data: data).flatMap(pngData(from:))
+    }
+
+    static func pngData(from image: NSImage) -> Data? {
+        guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
     }
 
     static var hasAccessibilityPermission: Bool {
@@ -102,13 +197,11 @@ enum ContextGrabber {
         return dialect
     }
 
-    private static func inspectSdef(app: NSRunningApplication) -> ScriptDialect {
-        guard let bundleURL = app.bundleURL,
-              let bundle = Bundle(url: bundleURL),
+    /// The app's AppleScript dictionary (`.sdef`) XML, or nil when it isn't scriptable.
+    static func scriptingDefinitionXML(bundleURL: URL) -> String? {
+        guard let bundle = Bundle(url: bundleURL),
               let sdefName = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String
-        else {
-            return .none
-        }
+        else { return nil }
 
         let resourcesDir = bundleURL.appendingPathComponent("Contents/Resources")
         var sdefURL = resourcesDir.appendingPathComponent(sdefName)
@@ -117,8 +210,11 @@ enum ContextGrabber {
         {
             sdefURL = resourcesDir.appendingPathComponent("\(sdefName).sdef")
         }
+        return try? String(contentsOf: sdefURL, encoding: .utf8)
+    }
 
-        guard let xml = try? String(contentsOf: sdefURL, encoding: .utf8) else {
+    private static func inspectSdef(app: NSRunningApplication) -> ScriptDialect {
+        guard let bundleURL = app.bundleURL, let xml = scriptingDefinitionXML(bundleURL: bundleURL) else {
             return .none
         }
 
@@ -164,7 +260,10 @@ enum ContextGrabber {
 
     // MARK: - Universal Accessibility (AXUIElement) Extraction
 
-    private static func captureViaAccessibility(app: NSRunningApplication, appName: String) -> GrabbedContext? {
+    /// The flag is true when all we found is the window's document path, with no URL or selection.
+    private static func captureViaAccessibility(
+        app: NSRunningApplication, appName: String
+    ) -> (context: GrabbedContext, isDocumentOnly: Bool)? {
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
 
         let windowTitle: String?
@@ -200,39 +299,39 @@ enum ContextGrabber {
 
         // Prefer selected text + URL if both exist (e.g. highlighted quote in Firefox/Zen or Notion/Slack)
         if let sel = selectedText {
-            let content = if let url = foundURL {
-                "\(sel)\n\nSource: \(url)"
-            } else {
-                sel
-            }
-            return GrabbedContext(
-                url: foundURL ?? extractFirstURL(from: sel),
+            let url = foundURL ?? extractFirstURL(from: sel)
+            let context = GrabbedContext(
+                url: url,
                 title: windowTitle,
-                text: content,
+                text: url ?? sel,
                 sourceApp: appName,
-                fromClipboard: false
+                fromClipboard: false,
+                selectedText: sel
             )
+            return (context, false)
         }
 
         if let url = foundURL {
-            return GrabbedContext(
+            let context = GrabbedContext(
                 url: url,
                 title: windowTitle,
                 text: url,
                 sourceApp: appName,
                 fromClipboard: false
             )
+            return (context, false)
         }
 
         // Native document path (e.g., Preview PDF, Obsidian note, Xcode/VS Code file)
         if let doc = windowDocURL, !doc.isEmpty {
-            return GrabbedContext(
+            let context = GrabbedContext(
                 url: nil,
                 title: windowTitle,
                 text: doc,
                 sourceApp: appName,
                 fromClipboard: false
             )
+            return (context, true)
         }
 
         return nil
@@ -317,7 +416,7 @@ enum ContextGrabber {
         return nil
     }
 
-    private static func extractFirstURL(from text: String) -> String? {
+    static func extractFirstURL(from text: String) -> String? {
         for token in text.components(separatedBy: .whitespacesAndNewlines) {
             if (token.hasPrefix("http://") || token.hasPrefix("https://")),
                URL(string: token) != nil

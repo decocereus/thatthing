@@ -1,0 +1,486 @@
+use serde_json::{json, Value};
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use tempfile::TempDir;
+
+struct DaemonGuard {
+    child: Child,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+#[tokio::test]
+async fn live_daemon_e2e_http_and_mcp() {
+    let vault = TempDir::new().expect("temp vault");
+    let port = free_port();
+    let bind = format!("127.0.0.1:{port}");
+    let base = format!("http://{bind}");
+
+    let bin = env!("CARGO_BIN_EXE_engram");
+    let child = Command::new(bin)
+        .arg("--vault")
+        .arg(vault.path())
+        .arg("daemon")
+        .arg("--bind")
+        .arg(&bind)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn engram daemon");
+    let _guard = DaemonGuard { child };
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+
+    // 1. Wait for GET /api/health
+    let mut healthy = false;
+    for _ in 0..50 {
+        if let Ok(resp) = http.get(format!("{base}/api/health")).send().await {
+            if resp.status().is_success() {
+                let body: Value = resp.json().await.expect("health json");
+                if body["ok"] == true {
+                    healthy = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(healthy, "daemon did not become healthy on {base}");
+
+    // 2. GET /api/status
+    let status: Value = http
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .expect("status request")
+        .error_for_status()
+        .expect("status 200")
+        .json()
+        .await
+        .expect("status json");
+    assert_eq!(status["capture_count"], 0);
+    assert_eq!(status["pinned_count"], 0);
+    assert!(status["type_counts"].is_object());
+    assert!(status["space_counts"].is_array());
+    assert!(status["sync"]["enabled"].is_boolean());
+
+    // 3. GET /api/scan
+    let scan: Value = http
+        .get(format!("{base}/api/scan"))
+        .send()
+        .await
+        .expect("scan request")
+        .error_for_status()
+        .expect("scan 200")
+        .json()
+        .await
+        .expect("scan json");
+    let harnesses = scan["harnesses"].as_array().expect("harnesses array");
+    assert!(!harnesses.is_empty());
+    let opencode = harnesses
+        .iter()
+        .find(|h| h["display_name"] == "OpenCode")
+        .expect("OpenCode harness present");
+    assert_eq!(opencode["id"], "opencode");
+    assert!(opencode["detected"].is_boolean());
+    assert!(opencode["engram_connected"].is_boolean());
+    assert!(opencode["root_dir"].is_string());
+    assert!(opencode["mcps"].is_array());
+
+    // 4. POST /api/spaces + GET /api/spaces + DELETE /api/spaces/{slug}
+    let created_spaces: Value = http
+        .post(format!("{base}/api/spaces"))
+        .json(&json!({
+            "name": "Typography Lab",
+            "description": "Type systems, optical sizing, and kerning notes"
+        }))
+        .send()
+        .await
+        .expect("add space")
+        .error_for_status()
+        .expect("add space 200")
+        .json()
+        .await
+        .expect("spaces json");
+    assert!(created_spaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["slug"] == "typography-lab"));
+
+    let listed_spaces: Value = http
+        .get(format!("{base}/api/spaces"))
+        .send()
+        .await
+        .expect("list spaces")
+        .error_for_status()
+        .expect("list spaces 200")
+        .json()
+        .await
+        .expect("spaces json");
+    assert!(listed_spaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["slug"] == "typography-lab"));
+
+    let after_delete_spaces: Value = http
+        .delete(format!("{base}/api/spaces/typography-lab"))
+        .send()
+        .await
+        .expect("delete space")
+        .error_for_status()
+        .expect("delete space 200")
+        .json()
+        .await
+        .expect("spaces json");
+    assert!(!after_delete_spaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["slug"] == "typography-lab"));
+
+    // 5. POST /api/preview returns `capture_type` and `suggested_space`
+    let preview: Value = http
+        .post(format!("{base}/api/preview"))
+        .json(&json!({ "url": "http://127.0.0.1:9/optical-typography-guide" }))
+        .send()
+        .await
+        .expect("preview request")
+        .error_for_status()
+        .expect("preview 200")
+        .json()
+        .await
+        .expect("preview json");
+    assert_eq!(preview["capture_type"], "link");
+    assert!(preview.get("type").is_none(), "preview must serialize capture_type, not type");
+    assert!(preview["suggested_space"].as_str().is_some());
+    assert!(preview["already_saved_id"].is_null());
+
+    // 6. POST /api/capture with extension-shaped article payload (`skip_enrich: true`)
+    let article: Value = http
+        .post(format!("{base}/api/capture"))
+        .json(&json!({
+            "content": "# Optical Sizing in Variable Fonts\n\nDetailed typography guide covering kerning pairs, optical sizing axes, and display legibility across retina displays.",
+            "intent": "reference when designing editorial headings",
+            "title": "Optical Sizing in Variable Fonts",
+            "author": "Jane Typographer",
+            "source_url": "http://127.0.0.1:9/optical-typography-guide?utm_source=newsletter",
+            "thumbnail_url": "https://example.com/thumb.jpg",
+            "space": "design",
+            "capture_type": "article",
+            "tags": ["typography", "fonts"],
+            "skip_enrich": true
+        }))
+        .send()
+        .await
+        .expect("capture article")
+        .error_for_status()
+        .expect("capture article 200")
+        .json()
+        .await
+        .expect("article json");
+    let article_id = article["frontmatter"]["id"]
+        .as_str()
+        .expect("article id")
+        .to_string();
+    assert_eq!(article["frontmatter"]["type"], "article");
+    assert_eq!(article["frontmatter"]["space"], "design");
+    assert_eq!(article["frontmatter"]["author"], "Jane Typographer");
+
+    // Preview of normalized URL now detects duplicate
+    let dup_preview: Value = http
+        .post(format!("{base}/api/preview"))
+        .json(&json!({ "url": "http://127.0.0.1:9/optical-typography-guide/" }))
+        .send()
+        .await
+        .expect("dup preview")
+        .error_for_status()
+        .expect("dup preview 200")
+        .json()
+        .await
+        .expect("dup preview json");
+    assert_eq!(dup_preview["already_saved_id"], article_id.as_str());
+
+    // 7. POST /api/capture with Mac-app-shaped base64 PNG screenshot payload
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let shot: Value = http
+        .post(format!("{base}/api/capture"))
+        .json(&json!({
+            "content": "Minimal pricing table screenshot",
+            "intent": "clean pricing hierarchy inspiration",
+            "title": "Pricing Table Screenshot",
+            "capture_type": "screenshot",
+            "tags": ["pricing", "ui"],
+            "attachment_base64": png_b64,
+            "attachment_ext": "png"
+        }))
+        .send()
+        .await
+        .expect("capture screenshot")
+        .error_for_status()
+        .expect("capture screenshot 200")
+        .json()
+        .await
+        .expect("screenshot json");
+    let shot_id = shot["frontmatter"]["id"]
+        .as_str()
+        .expect("screenshot id")
+        .to_string();
+    assert_eq!(shot["frontmatter"]["type"], "screenshot");
+    let att_path = shot["frontmatter"]["attachment_path"]
+        .as_str()
+        .expect("attachment_path");
+    let att_filename = att_path.strip_prefix("attachments/").expect("attachments/ prefix");
+
+    // 8. GET /api/attachments/{filename} returns image/png with valid PNG magic bytes
+    let att_resp = http
+        .get(format!("{base}/api/attachments/{att_filename}"))
+        .send()
+        .await
+        .expect("get attachment")
+        .error_for_status()
+        .expect("attachment 200");
+    assert_eq!(
+        att_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let att_bytes = att_resp.bytes().await.expect("attachment bytes");
+    assert_eq!(&att_bytes[..4], &[0x89, b'P', b'N', b'G']);
+
+    // 9. GET /api/captures/{id}
+    let fetched: Value = http
+        .get(format!("{base}/api/captures/{article_id}"))
+        .send()
+        .await
+        .expect("get capture")
+        .error_for_status()
+        .expect("get capture 200")
+        .json()
+        .await
+        .expect("capture json");
+    assert_eq!(fetched["frontmatter"]["id"], article_id.as_str());
+
+    // 10. PATCH /api/captures/{id} (title, intent, space, tags, pinned, status, capture_type)
+    let patched: Value = http
+        .patch(format!("{base}/api/captures/{article_id}"))
+        .json(&json!({
+            "title": "Variable Fonts & Optical Sizing",
+            "intent": "editorial typography handbook",
+            "space": "building",
+            "tags": ["typography", "#VariableFonts"],
+            "pinned": true,
+            "status": "archived"
+        }))
+        .send()
+        .await
+        .expect("patch capture")
+        .error_for_status()
+        .expect("patch capture 200")
+        .json()
+        .await
+        .expect("patched json");
+    assert_eq!(patched["frontmatter"]["title"], "Variable Fonts & Optical Sizing");
+    assert_eq!(patched["frontmatter"]["intent"], "editorial typography handbook");
+    assert_eq!(patched["frontmatter"]["space"], "building");
+    assert_eq!(patched["frontmatter"]["pinned"], true);
+    assert_eq!(patched["frontmatter"]["status"], "archived");
+    assert_eq!(
+        patched["frontmatter"]["tags"],
+        json!(["typography", "variablefonts"])
+    );
+
+    // Archived items are hidden unless include_archived=true
+    let archived_list: Value = http
+        .get(format!("{base}/api/captures?include_archived=true"))
+        .send()
+        .await
+        .expect("list archived")
+        .error_for_status()
+        .expect("list archived 200")
+        .json()
+        .await
+        .expect("archived json");
+    assert_eq!(archived_list.as_array().unwrap().len(), 2);
+
+    // Restore to active so search & MCP find it
+    let restored: Value = http
+        .patch(format!("{base}/api/captures/{article_id}"))
+        .json(&json!({ "status": "active", "capture_type": "article" }))
+        .send()
+        .await
+        .expect("restore capture")
+        .error_for_status()
+        .expect("restore capture 200")
+        .json()
+        .await
+        .expect("restored json");
+    assert_eq!(restored["frontmatter"]["status"], "active");
+    assert_eq!(restored["frontmatter"]["type"], "article");
+
+    // 11. GET /api/search?q=... including typo recall ("typogrphy")
+    let search_hits: Value = http
+        .get(format!("{base}/api/search?q=typogrphy&pinned=true"))
+        .send()
+        .await
+        .expect("search typo")
+        .error_for_status()
+        .expect("search typo 200")
+        .json()
+        .await
+        .expect("search json");
+    let hits = search_hits.as_array().expect("search hits array");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], article_id.as_str());
+    assert_eq!(hits[0]["pinned"], true);
+
+    // 12. POST /mcp Streamable HTTP: initialize, tools/list, brain_search, brain_recent
+    let init_resp = http
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .send()
+        .await
+        .expect("mcp initialize")
+        .error_for_status()
+        .expect("mcp initialize 200");
+    assert!(init_resp.headers().contains_key("mcp-session-id"));
+    let init_json: Value = init_resp.json().await.expect("mcp init json");
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "engram");
+
+    let tools_json: Value = http
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("mcp tools/list")
+        .error_for_status()
+        .expect("mcp tools/list 200")
+        .json()
+        .await
+        .expect("mcp tools json");
+    let tool_names: Vec<&str> = tools_json["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"brain_search"));
+    assert!(tool_names.contains(&"brain_recent"));
+
+    let mcp_search: Value = http
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "brain_search",
+                "arguments": { "query": "typogrphy" }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp brain_search")
+        .error_for_status()
+        .expect("mcp brain_search 200")
+        .json()
+        .await
+        .expect("mcp search json");
+    let mcp_search_text = mcp_search["result"]["content"][0]["text"]
+        .as_str()
+        .expect("search text");
+    assert!(mcp_search_text.contains(&article_id), "{mcp_search_text}");
+
+    let mcp_recent: Value = http
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "brain_recent",
+                "arguments": { "limit": 5 }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp brain_recent")
+        .error_for_status()
+        .expect("mcp brain_recent 200")
+        .json()
+        .await
+        .expect("mcp recent json");
+    let mcp_recent_text = mcp_recent["result"]["content"][0]["text"]
+        .as_str()
+        .expect("recent text");
+    let mcp_recent_payload: Value =
+        serde_json::from_str(mcp_recent_text).expect("recent payload json");
+    let recent_results = mcp_recent_payload["results"]
+        .as_array()
+        .expect("recent results");
+    assert_eq!(recent_results.len(), 2);
+    // Pinned capture appears first
+    assert_eq!(recent_results[0]["id"], article_id.as_str());
+
+    // 13. DELETE /api/captures/{id}
+    for id in [&article_id, &shot_id] {
+        let del: Value = http
+            .delete(format!("{base}/api/captures/{id}"))
+            .send()
+            .await
+            .expect("delete capture")
+            .error_for_status()
+            .expect("delete capture 200")
+            .json()
+            .await
+            .expect("delete json");
+        assert_eq!(del["deleted"], true);
+        assert_eq!(del["id"], id.as_str());
+    }
+
+    let att_after_del = http
+        .get(format!("{base}/api/attachments/{att_filename}"))
+        .send()
+        .await
+        .expect("attachment after delete");
+    assert_eq!(att_after_del.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let final_list: Value = http
+        .get(format!("{base}/api/captures"))
+        .send()
+        .await
+        .expect("final list")
+        .error_for_status()
+        .expect("final list 200")
+        .json()
+        .await
+        .expect("final list json");
+    assert!(final_list.as_array().unwrap().is_empty());
+}

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    extract::{Path as AxPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -15,15 +15,21 @@ use std::convert::Infallible;
 use uuid::Uuid;
 use clap::{Parser, Subcommand};
 use engram_core::{
-    apply_reconcile_plan, default_vault_dir, detect_capture_type, extract_url_from_content,
-    init_vault, list_captures, load_or_init_config, plan_reconcile, read_capture_by_id,
-    register_engram_mcp, save_capture_item, save_config, scan_machine, write_capture, VaultPaths,
+    apply_reconcile_plan, default_vault_dir, delete_capture_by_id, extract_domain,
+    extract_url_from_content, init_vault, list_captures, load_or_init_config,
+    parse_capture_markdown, plan_reconcile, read_capture_by_id, register_engram_mcp,
+    register_engram_mcp_all, save_capture_item, save_config, scan_machine, slugify, VaultPaths,
 };
+use engram_core::adapters::McpRegistration;
 use engram_crypto::VaultKey;
-use engram_index::{build_classifier, enrich_url, BrainIndex, ClassifyInput};
-use engram_mcp::McpServer;
+use engram_index::{
+    apply_enrichment_to_item, build_classifier, capture_with_enrichment, enrich_url,
+    initial_capture_type, preview_url, BrainIndex, CaptureFilter, ClassifyInput, LocalClassifier,
+};
+use engram_mcp::{apply_capture_edits, McpServer};
 use engram_protocol::{
-    CaptureRequest, CaptureType, DaemonStatus, HarnessId, SourceMountConfig,
+    CaptureItem, CaptureRequest, CaptureType, DaemonStatus, HarnessId, PreviewRequest,
+    PreviewResponse, SearchHit, SourceMountConfig, SpaceCount, SpaceDef,
 };
 use engram_sync::SyncEngine;
 use serde::Deserialize;
@@ -37,7 +43,7 @@ use tower_http::cors::CorsLayer;
 #[command(
     name = "engram",
     version,
-    about = "Engram — portable Second Brain & multi-harness AI setup manager"
+    about = "Engram — your local-first Second Brain, connected to every AI app on your Mac"
 )]
 struct Cli {
     /// Path to your Engram vault folder (defaults to ~/Engram or $ENGRAM_VAULT)
@@ -71,9 +77,10 @@ enum Commands {
         #[arg(long)]
         apply: bool,
     },
-    /// Register the `engram mcp` server inside one or all supported harnesses
+    /// Connect the `engram mcp` server to one or all installed AI apps (alias: `connect`)
+    #[command(visible_alias = "connect")]
     RegisterMcp {
-        /// Harness name (claude-code, codex, opencode, antigravity, or all)
+        /// claude-desktop, claude-code, cursor, codex, windsurf, opencode, antigravity, or all
         #[arg(default_value = "all")]
         harness: String,
     },
@@ -96,16 +103,22 @@ enum Commands {
         file: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Save instantly without fetching link metadata/transcripts
+        #[arg(long)]
+        no_enrich: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Search your Second Brain using boosted full-text search
+    /// Search your Second Brain (hybrid FTS + fuzzy local search)
     Search {
         query: String,
         #[arg(short, long)]
         space: Option<String>,
         #[arg(long = "type")]
         capture_type: Option<String>,
+        /// Only pinned captures
+        #[arg(long)]
+        pinned: bool,
         #[arg(short, long, default_value_t = 10)]
         limit: usize,
         #[arg(long)]
@@ -211,23 +224,14 @@ async fn main() -> Result<()> {
             if idx.count()? == 0 {
                 let _ = idx.reindex_from_vault(&paths);
             }
-            let sync = SyncEngine::new(paths.clone());
-            let status = DaemonStatus {
-                version: env!("CARGO_PKG_VERSION").into(),
-                vault_dir: cfg.vault_dir.clone(),
-                device_id: cfg.device_id.clone(),
-                device_name: cfg.device_name.clone(),
-                capture_count: idx.count()?,
-                space_counts: idx.space_counts(&cfg.spaces)?,
-                sync: sync.status_summary(&cfg),
-            };
+            let status = build_status(&paths, &cfg, &idx);
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!("Engram v{}", status.version);
                 println!("  Vault:    {}", status.vault_dir);
                 println!("  Device:   {} ({})", status.device_name, status.device_id);
-                println!("  Captures: {}", status.capture_count);
+                println!("  Captures: {} ({} pinned)", status.capture_count, status.pinned_count);
                 println!(
                     "  Sync:     {} (rev {}, {} pending)",
                     if status.sync.enabled {
@@ -270,20 +274,15 @@ async fn main() -> Result<()> {
             let bin = std::env::current_exe()?
                 .to_string_lossy()
                 .to_string();
-            let targets = if harness.eq_ignore_ascii_case("all") {
-                vec![
-                    HarnessId::ClaudeCode,
-                    HarnessId::Codex,
-                    HarnessId::OpenCode,
-                    HarnessId::Antigravity,
-                ]
-            } else {
-                vec![HarnessId::parse(&harness)]
-            };
-            for h in targets {
-                match register_engram_mcp(&home, &h, &bin, &paths.root.to_string_lossy()) {
-                    Ok(p) => println!("Registered `engram` MCP in {} ({})", h.display_name(), p.display()),
-                    Err(e) => eprintln!("Skipped {}: {e}", h.display_name()),
+            let results = connect_harnesses(&home, &harness, &bin, &paths.root.to_string_lossy());
+            if results.is_empty() {
+                println!("No supported AI apps detected. Install one (Claude Desktop, Cursor, …) or name it explicitly, e.g. `engram connect cursor`.");
+            }
+            for r in results {
+                match (&r.file, &r.error) {
+                    (Some(f), _) => println!("Connected Engram to {} ({f})", r.display_name),
+                    (None, Some(e)) => eprintln!("Skipped {}: {e}", r.display_name),
+                    _ => {}
                 }
             }
         }
@@ -296,6 +295,7 @@ async fn main() -> Result<()> {
             url,
             file,
             tags,
+            no_enrich,
             json,
         } => {
             let item = perform_capture(
@@ -304,12 +304,13 @@ async fn main() -> Result<()> {
                     content,
                     intent,
                     title,
-                    author: None,
                     source_url: url,
                     space,
                     capture_type: capture_type.as_deref().map(CaptureType::parse),
                     tags,
                     attachment_path: file,
+                    skip_enrich: no_enrich,
+                    ..Default::default()
                 },
             )
             .await?;
@@ -334,6 +335,7 @@ async fn main() -> Result<()> {
             query,
             space,
             capture_type,
+            pinned,
             limit,
             json,
         } => {
@@ -342,7 +344,16 @@ async fn main() -> Result<()> {
             if idx.count()? == 0 {
                 let _ = idx.reindex_from_vault(&paths);
             }
-            let hits = idx.search(&query, space.as_deref(), capture_type.as_deref(), limit)?;
+            let hits = idx.search_filtered(
+                &query,
+                &CaptureFilter {
+                    space,
+                    capture_type,
+                    pinned_only: pinned,
+                    limit,
+                    ..Default::default()
+                },
+            )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
             } else if hits.is_empty() {
@@ -424,33 +435,7 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 let enriched = enrich_url(&url, &item.frontmatter.capture_type).await;
-                let mut changed = false;
-                if let Some(t) = enriched.title {
-                    if item.frontmatter.title != t {
-                        item.frontmatter.title = t;
-                        changed = true;
-                    }
-                }
-                if let Some(a) = enriched.author {
-                    if item.frontmatter.author.as_deref() != Some(a.as_str()) {
-                        item.frontmatter.author = Some(a);
-                        changed = true;
-                    }
-                }
-                if let Some(st) = enriched.suggested_type {
-                    if item.frontmatter.capture_type != st {
-                        item.frontmatter.capture_type = st;
-                        changed = true;
-                    }
-                }
-                if let Some(b) = enriched.body {
-                    if body_is_bare_url || has_legacy_header {
-                        if item.body != b {
-                            item.body = b;
-                            changed = true;
-                        }
-                    }
-                }
+                let mut changed = apply_enrichment_to_item(&mut item, enriched);
                 if reclassify && (item.frontmatter.space == "inbox" || changed) {
                     if let Ok(res) = cls
                         .classify(&ClassifyInput {
@@ -545,76 +530,39 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn perform_capture(
-    vault_root: &PathBuf,
-    mut req: CaptureRequest,
-) -> Result<engram_protocol::CaptureItem> {
+async fn perform_capture(vault_root: &PathBuf, req: CaptureRequest) -> Result<CaptureItem> {
     let (paths, cfg) = load_or_init_config(vault_root)?;
-    let url_for_enrich = req
-        .source_url
-        .clone()
-        .or_else(|| extract_url_from_content(&req.content));
-    let mut ctype = req.capture_type.clone().unwrap_or_else(|| {
-        detect_capture_type(
-            url_for_enrich.as_deref(),
-            req.attachment_path.as_deref(),
-            &req.content,
-        )
-    });
+    Ok(capture_with_enrichment(&paths, &cfg, req).await?.item)
+}
 
-    // Best-effort metadata & text enrichment (tweets, X Articles, YouTube, web pages)
-    if let Some(u) = &url_for_enrich {
-        let enriched = enrich_url(u, &ctype).await;
-        if let Some(t) = enriched.title {
-            // Prefer clean oEmbed/article title over noisy browser tab titles like "(1) ... - YouTube"
-            let replace_title = req.title.as_deref().map_or(true, |existing| {
-                existing.trim().is_empty()
-                    || existing.contains(" - YouTube")
-                    || existing.ends_with(" / X")
-            });
-            if replace_title {
-                req.title = Some(t);
-            }
-        }
-        if req.author.is_none() {
-            req.author = enriched.author;
-        }
-        if req.capture_type.is_none() {
-            if let Some(st) = enriched.suggested_type {
-                ctype = st.clone();
-                req.capture_type = Some(st);
-            }
-        }
-        if let Some(rich_body) = enriched.body {
-            if req.content.trim() == u.trim() || req.content.trim().is_empty() {
-                req.content = rich_body;
-            } else {
-                req.content = format!("{}\n\n{rich_body}", req.content.trim());
-            }
-        }
+fn build_status(paths: &VaultPaths, cfg: &engram_protocol::EngramConfig, idx: &BrainIndex) -> DaemonStatus {
+    let sync = SyncEngine::new(paths.clone());
+    DaemonStatus {
+        version: env!("CARGO_PKG_VERSION").into(),
+        vault_dir: cfg.vault_dir.clone(),
+        device_id: cfg.device_id.clone(),
+        device_name: cfg.device_name.clone(),
+        capture_count: idx.count().unwrap_or(0),
+        space_counts: idx.space_counts(&cfg.spaces).unwrap_or_default(),
+        sync: sync.status_summary(cfg),
+        pinned_count: idx.pinned_count().unwrap_or(0),
+        type_counts: idx.type_counts().unwrap_or_default(),
     }
+}
 
-    let (space, auto_tags, confidence) = if let Some(sp) = &req.space {
-        (sp.clone(), Vec::new(), 1.0)
-    } else {
-        let cls = build_classifier(&cfg.classifier);
-        let res = cls
-            .classify(&ClassifyInput {
-                content: req.content.clone(),
-                intent: req.intent.clone(),
-                title: req.title.clone(),
-                source_url: url_for_enrich.clone(),
-                capture_type: ctype,
-                spaces: cfg.spaces.clone(),
-            })
-            .await?;
-        (res.space, res.tags, res.confidence)
-    };
-
-    let item = write_capture(&paths, &req, space, auto_tags, confidence)?;
-    let idx = BrainIndex::open(&paths.index_db)?;
-    idx.upsert_capture(&item)?;
-    Ok(item)
+/// Register Engram's MCP server in one harness, or every installed one for `all`.
+fn connect_harnesses(home: &std::path::Path, harness: &str, bin: &str, vault_dir: &str) -> Vec<McpRegistration> {
+    if harness.trim().eq_ignore_ascii_case("all") {
+        return register_engram_mcp_all(home, bin, vault_dir);
+    }
+    let h = HarnessId::parse(harness);
+    let res = register_engram_mcp(home, &h, bin, vault_dir);
+    vec![McpRegistration {
+        display_name: h.display_name().to_string(),
+        harness: h,
+        file: res.as_ref().ok().map(|p| p.to_string_lossy().to_string()),
+        error: res.err().map(|e| format!("{e:#}")),
+    }]
 }
 
 fn print_scan_report(report: &engram_protocol::ScanReport) {
@@ -714,6 +662,12 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
         vault_key: Arc::new(Mutex::new(initial_key)),
     };
 
+    // Keep the SQLite index live when captures are edited outside Engram (Obsidian, editors, sync).
+    match spawn_capture_watcher(paths.clone()) {
+        Ok(_) => tracing::info!("watching {} for external edits", paths.captures_dir.display()),
+        Err(e) => tracing::warn!("capture watcher disabled: {e:#}"),
+    }
+
     // Background periodic sync loop when sync + passphrase are enabled
     let bg_state = state.clone();
     tokio::spawn(async move {
@@ -734,27 +688,7 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
         }
     });
 
-    let local_api = Router::new()
-        .route("/api/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
-        .route("/api/status", get(api_status))
-        .route("/api/scan", get(api_scan))
-        .route("/api/spaces", get(api_spaces))
-        .route("/api/captures", get(api_captures))
-        .route("/api/search", get(api_search))
-        .route("/api/capture", post(api_capture))
-        .route("/api/sync", post(api_sync))
-        .route("/api/harnesses/reconcile", post(api_reconcile))
-        .route("/api/harnesses/register-mcp", post(api_register_mcp))
-        .route("/api/mounts", post(api_add_mount))
-        .layer(middleware::from_fn(require_localhost_host));
-
-    let app = Router::new()
-        .merge(local_api)
-        // Streamable HTTP MCP endpoint (for Grok Bot, Cursor, Claude/Codex HTTP, remote boxes)
-        .route("/mcp", post(mcp_http_post).get(mcp_http_get).delete(mcp_http_delete))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
-
+    let app = build_app(state);
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("Engram daemon listening on http://{addr} (vault: {})", vault_root.display());
@@ -762,9 +696,165 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
     Ok(())
 }
 
+fn local_api_router() -> Router<DaemonState> {
+    Router::new()
+        .route("/api/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
+        .route("/api/status", get(api_status))
+        .route("/api/scan", get(api_scan))
+        .route("/api/spaces", get(api_spaces).post(api_add_space))
+        .route("/api/spaces/{slug}", axum::routing::delete(api_delete_space))
+        .route("/api/captures", get(api_captures))
+        .route(
+            "/api/captures/{id}",
+            get(api_get_capture).patch(api_patch_capture).delete(api_delete_capture),
+        )
+        .route("/api/captures/{id}/enrich", post(api_enrich_capture))
+        .route("/api/search", get(api_search))
+        .route("/api/capture", post(api_capture))
+        .route("/api/preview", post(api_preview))
+        .route("/api/attachments/{filename}", get(api_attachment))
+        .route("/api/sync", post(api_sync))
+        .route("/api/harnesses/reconcile", post(api_reconcile))
+        .route("/api/harnesses/register-mcp", post(api_register_mcp))
+        .route("/api/mounts", post(api_add_mount))
+        .layer(middleware::from_fn(require_localhost_host))
+}
+
+fn build_app(state: DaemonState) -> Router {
+    Router::new()
+        .merge(local_api_router())
+        // Streamable HTTP MCP endpoint (for Grok Bot, Cursor, Claude/Codex HTTP, remote boxes)
+        .route("/mcp", post(mcp_http_post).get(mcp_http_get).delete(mcp_http_delete))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+// ----------------------------------------------------------------------------
+// Live filesystem watcher
+// ----------------------------------------------------------------------------
+
+/// Watch `<vault>/captures/` and upsert/remove index rows for externally changed `.md` files.
+/// The returned debouncer must stay alive; it is leaked into a dedicated thread.
+fn spawn_capture_watcher(paths: VaultPaths) -> Result<()> {
+    use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
+
+    std::fs::create_dir_all(&paths.captures_dir)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut debouncer = new_debouncer(std::time::Duration::from_millis(400), tx)?;
+    debouncer
+        .watcher()
+        .watch(&paths.captures_dir, RecursiveMode::Recursive)?;
+
+    std::thread::Builder::new()
+        .name("engram-capture-watcher".into())
+        .spawn(move || {
+            let _keep_alive = debouncer;
+            let idx = match BrainIndex::open(&paths.index_db) {
+                Ok(i) => i,
+                Err(e) => {
+                    tracing::warn!("watcher could not open index: {e:#}");
+                    return;
+                }
+            };
+            for res in rx {
+                match res {
+                    Ok(events) => {
+                        let mut seen = std::collections::BTreeSet::new();
+                        for ev in events {
+                            if seen.insert(ev.path.clone()) {
+                                if let Err(e) = sync_capture_path(&paths, &idx, &ev.path) {
+                                    tracing::debug!("watcher skipped {}: {e:#}", ev.path.display());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!("capture watcher error: {e:?}"),
+                }
+            }
+        })?;
+    Ok(())
+}
+
+/// Vault-relative path (`captures/...`) for an absolute path reported by the OS watcher.
+fn vault_rel_path(paths: &VaultPaths, abs: &std::path::Path) -> Option<String> {
+    let canon_root = std::fs::canonicalize(&paths.root).ok();
+    let rel = abs
+        .strip_prefix(&paths.root)
+        .ok()
+        .or_else(|| canon_root.as_ref().and_then(|r| abs.strip_prefix(r).ok()))?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Reconcile one changed path into the index. Returns what happened, for logs/tests.
+fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &std::path::Path) -> Result<&'static str> {
+    if abs.extension().and_then(|e| e.to_str()) != Some("md") {
+        return Ok("ignored");
+    }
+    let Some(rel) = vault_rel_path(paths, abs) else {
+        return Ok("ignored");
+    };
+    if !rel.starts_with("captures/") {
+        return Ok("ignored");
+    }
+    if !abs.exists() {
+        idx.delete_by_rel_path(&rel)?;
+        return Ok("removed");
+    }
+    let raw = std::fs::read_to_string(abs)?;
+    let item = parse_capture_markdown(&raw, rel.clone())?;
+    // A file whose frontmatter id changed should not leave its old row behind.
+    for old in idx.ids_for_rel_path(&rel)? {
+        if old != item.frontmatter.id {
+            idx.delete_capture(&old)?;
+        }
+    }
+    idx.upsert_capture(&item)?;
+    Ok("upserted")
+}
+
+// ----------------------------------------------------------------------------
+// Handlers
+// ----------------------------------------------------------------------------
+
+/// JSON error body: `{ "error": "..." }`.
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn new(code: StatusCode, msg: impl Into<String>) -> Self {
+        Self(code, msg.into())
+    }
+    fn not_found(what: &str) -> Self {
+        Self(StatusCode::NOT_FOUND, format!("{what} not found"))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+fn open_vault(st: &DaemonState) -> Result<(VaultPaths, engram_protocol::EngramConfig, BrainIndex), ApiError> {
+    let (paths, cfg) = load_or_init_config(&st.vault_root)?;
+    let idx = BrainIndex::open(&paths.index_db)?;
+    Ok((paths, cfg, idx))
+}
+
 async fn require_localhost_host(req: Request, next: Next) -> Result<Response, StatusCode> {
     if let Some(host) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
-        let bare = host.split(':').next().unwrap_or(host);
+        let bare = if host.starts_with('[') {
+            host.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+        } else {
+            host.split(':').next().unwrap_or(host).to_string()
+        };
         if bare != "127.0.0.1" && bare != "localhost" && bare != "[::1]" {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -772,33 +862,20 @@ async fn require_localhost_host(req: Request, next: Next) -> Result<Response, St
     Ok(next.run(req).await)
 }
 
-async fn api_status(State(st): State<DaemonState>) -> Result<Json<DaemonStatus>, StatusCode> {
-    let (paths, cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let idx = BrainIndex::open(&paths.index_db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let sync = SyncEngine::new(paths);
-    Ok(Json(DaemonStatus {
-        version: env!("CARGO_PKG_VERSION").into(),
-        vault_dir: cfg.vault_dir.clone(),
-        device_id: cfg.device_id.clone(),
-        device_name: cfg.device_name.clone(),
-        capture_count: idx.count().unwrap_or(0),
-        space_counts: idx.space_counts(&cfg.spaces).unwrap_or_default(),
-        sync: sync.status_summary(&cfg),
-    }))
+async fn api_status(State(st): State<DaemonState>) -> ApiResult<DaemonStatus> {
+    let (paths, cfg, idx) = open_vault(&st)?;
+    Ok(Json(build_status(&paths, &cfg, &idx)))
 }
 
-async fn api_scan(State(st): State<DaemonState>) -> Result<Json<engram_protocol::ScanReport>, StatusCode> {
+async fn api_scan(State(st): State<DaemonState>) -> ApiResult<engram_protocol::ScanReport> {
     let paths = VaultPaths::from_root(&st.vault_root);
-    let report = scan_machine(paths.config_file.exists().then_some(&paths))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let report = scan_machine(paths.config_file.exists().then_some(&paths))?;
     Ok(Json(report))
 }
 
-async fn api_spaces(State(st): State<DaemonState>) -> Result<Json<Vec<engram_protocol::SpaceCount>>, StatusCode> {
-    let (paths, cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let idx = BrainIndex::open(&paths.index_db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let counts = idx.space_counts(&cfg.spaces).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(counts))
+async fn api_spaces(State(st): State<DaemonState>) -> ApiResult<Vec<SpaceCount>> {
+    let (_paths, cfg, idx) = open_vault(&st)?;
+    Ok(Json(idx.space_counts(&cfg.spaces)?))
 }
 
 #[derive(Deserialize)]
@@ -808,6 +885,12 @@ struct SearchParams {
     space: Option<String>,
     #[serde(rename = "type")]
     capture_type: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    include_archived: bool,
+    /// `pinned` lists pinned captures first; anything else is newest-first.
+    sort: Option<String>,
     #[serde(default = "default_limit")]
     limit: usize,
 }
@@ -815,38 +898,278 @@ fn default_limit() -> usize {
     50
 }
 
+impl SearchParams {
+    fn filter(&self) -> CaptureFilter {
+        CaptureFilter {
+            space: self.space.clone().filter(|s| !s.is_empty() && s != "all"),
+            capture_type: self.capture_type.clone().filter(|s| !s.is_empty() && s != "all"),
+            pinned_only: self.pinned,
+            include_archived: self.include_archived,
+            limit: self.limit,
+            pinned_first: self.sort.as_deref() == Some("pinned"),
+        }
+    }
+}
+
 async fn api_captures(
     State(st): State<DaemonState>,
     Query(p): Query<SearchParams>,
-) -> Result<Json<Vec<engram_protocol::SearchHit>>, StatusCode> {
-    let (paths, _cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let idx = BrainIndex::open(&paths.index_db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let hits = idx
-        .list_recent(p.space.as_deref(), p.limit)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(hits))
+) -> ApiResult<Vec<SearchHit>> {
+    let (_paths, _cfg, idx) = open_vault(&st)?;
+    Ok(Json(idx.list_filtered(&p.filter())?))
 }
 
 async fn api_search(
     State(st): State<DaemonState>,
     Query(p): Query<SearchParams>,
-) -> Result<Json<Vec<engram_protocol::SearchHit>>, StatusCode> {
-    let (paths, _cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let idx = BrainIndex::open(&paths.index_db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let hits = idx
-        .search(&p.q, p.space.as_deref(), p.capture_type.as_deref(), p.limit)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(hits))
+) -> ApiResult<Vec<SearchHit>> {
+    let (_paths, _cfg, idx) = open_vault(&st)?;
+    Ok(Json(idx.search_filtered(&p.q, &p.filter())?))
+}
+
+async fn api_get_capture(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<CaptureItem> {
+    let (paths, _cfg) = load_or_init_config(&st.vault_root)?;
+    let item = read_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
+    Ok(Json(item))
+}
+
+async fn api_patch_capture(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+    Json(patch): Json<serde_json::Value>,
+) -> ApiResult<CaptureItem> {
+    if !patch.is_object() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "expected a JSON object"));
+    }
+    let (paths, _cfg, idx) = open_vault(&st)?;
+    let mut item = read_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
+    apply_capture_edits(&mut item, &patch);
+    if item.frontmatter.title.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "title cannot be empty"));
+    }
+    save_capture_item(&paths, &item)?;
+    idx.upsert_capture(&item)?;
+    Ok(Json(item))
+}
+
+async fn api_delete_capture(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let (paths, _cfg, idx) = open_vault(&st)?;
+    let item = delete_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
+    idx.delete_capture(&item.frontmatter.id)?;
+    Ok(Json(serde_json::json!({ "deleted": true, "id": item.frontmatter.id })))
+}
+
+async fn api_enrich_capture(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<CaptureItem> {
+    let (paths, _cfg, idx) = open_vault(&st)?;
+    let mut item = read_capture_by_id(&paths, &id)?.ok_or_else(|| ApiError::not_found("capture"))?;
+    let url = item
+        .frontmatter
+        .source_url
+        .clone()
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "capture has no source_url to enrich"))?;
+    let enriched = enrich_url(&url, &item.frontmatter.capture_type).await;
+    if apply_enrichment_to_item(&mut item, enriched) {
+        save_capture_item(&paths, &item)?;
+        idx.upsert_capture(&item)?;
+    }
+    Ok(Json(item))
 }
 
 async fn api_capture(
     State(st): State<DaemonState>,
     Json(req): Json<CaptureRequest>,
-) -> Result<Json<engram_protocol::CaptureItem>, StatusCode> {
-    let item = perform_capture(&st.vault_root, req)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(item))
+) -> ApiResult<CaptureItem> {
+    if req.content.trim().is_empty()
+        && req.intent.trim().is_empty()
+        && req.source_url.as_deref().is_none_or(|u| u.trim().is_empty())
+        && req.attachment_base64.is_none()
+        && req.attachment_path.is_none()
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "nothing to capture"));
+    }
+    let (paths, cfg) = load_or_init_config(&st.vault_root)?;
+    let outcome = capture_with_enrichment(&paths, &cfg, req).await.map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("base64") || msg.contains("too large") {
+            ApiError::new(StatusCode::BAD_REQUEST, msg)
+        } else {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
+    })?;
+    Ok(Json(outcome.item))
+}
+
+/// Fast link preview for the capture sheet. Never fails on network problems.
+async fn api_preview(
+    State(st): State<DaemonState>,
+    Json(req): Json<PreviewRequest>,
+) -> ApiResult<PreviewResponse> {
+    let url = extract_url_from_content(&req.url)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "url must be an http(s) URL"))?;
+    let (paths, cfg) = load_or_init_config(&st.vault_root)?;
+
+    let probe = CaptureRequest {
+        content: url.clone(),
+        source_url: Some(url.clone()),
+        ..Default::default()
+    };
+    let mut capture_type = initial_capture_type(&probe, Some(&url));
+    let enriched = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        preview_url(&url, &capture_type),
+    )
+    .await
+    .unwrap_or_default();
+    if let Some(t) = enriched.suggested_type.clone() {
+        capture_type = t;
+    }
+
+    let classification = LocalClassifier::new(cfg.classifier.confidence_threshold).classify_sync(&ClassifyInput {
+        content: enriched.body.clone().unwrap_or_else(|| url.clone()),
+        intent: String::new(),
+        title: enriched.title.clone(),
+        source_url: Some(url.clone()),
+        capture_type: capture_type.clone(),
+        spaces: cfg.spaces.clone(),
+    });
+    let already_saved_id = BrainIndex::open(&paths.index_db)?
+        .find_by_source_url(&url)
+        .ok()
+        .flatten()
+        .filter(|h| h.status != "archived")
+        .map(|h| h.id);
+
+    Ok(Json(PreviewResponse {
+        domain: enriched.domain.clone().or_else(|| extract_domain(&url)),
+        url,
+        capture_type,
+        title: enriched.title,
+        author: enriched.author,
+        thumbnail_url: enriched.thumbnail_url,
+        duration_secs: enriched.duration_secs,
+        summary: enriched.summary,
+        already_saved_id,
+        suggested_space: classification.space,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AddSpaceReq {
+    #[serde(default)]
+    slug: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn api_add_space(
+    State(st): State<DaemonState>,
+    Json(req): Json<AddSpaceReq>,
+) -> ApiResult<Vec<SpaceCount>> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "space name is required"));
+    }
+    let slug = slugify(req.slug.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&name));
+    if slug.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "space name needs letters or digits"));
+    }
+    let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
+    if cfg.spaces.iter().any(|s| s.slug == slug) {
+        return Err(ApiError::new(StatusCode::CONFLICT, format!("space `{slug}` already exists")));
+    }
+    cfg.spaces.push(SpaceDef {
+        slug,
+        name,
+        description: req.description.trim().to_string(),
+    });
+    save_config(&paths, &cfg)?;
+    let idx = BrainIndex::open(&paths.index_db)?;
+    Ok(Json(idx.space_counts(&cfg.spaces)?))
+}
+
+async fn api_delete_space(
+    State(st): State<DaemonState>,
+    AxPath(slug): AxPath<String>,
+) -> ApiResult<Vec<SpaceCount>> {
+    if slug == "inbox" {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "the inbox space cannot be deleted"));
+    }
+    let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
+    let before = cfg.spaces.len();
+    cfg.spaces.retain(|s| s.slug != slug);
+    let idx = BrainIndex::open(&paths.index_db)?;
+    let mut moved = 0usize;
+    for mut item in list_captures(&paths)? {
+        if item.frontmatter.space == slug {
+            item.frontmatter.space = "inbox".into();
+            save_capture_item(&paths, &item)?;
+            moved += 1;
+        }
+    }
+    if before == cfg.spaces.len() && moved == 0 {
+        return Err(ApiError::not_found("space"));
+    }
+    save_config(&paths, &cfg)?;
+    idx.reindex_from_vault(&paths)?;
+    Ok(Json(idx.space_counts(&cfg.spaces)?))
+}
+
+/// Validate an attachment file name: a single path component, no traversal or hidden files.
+fn safe_attachment_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn attachment_content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn api_attachment(
+    State(st): State<DaemonState>,
+    AxPath(filename): AxPath<String>,
+) -> Result<Response, ApiError> {
+    if !safe_attachment_name(&filename) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid attachment name"));
+    }
+    let paths = VaultPaths::from_root(&st.vault_root);
+    let path = paths.attachments_dir.join(&filename);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::not_found("attachment"))
+        }
+        Err(e) => return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, attachment_content_type(&filename)),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -857,21 +1180,30 @@ struct SyncTriggerRequest {
 async fn api_sync(
     State(st): State<DaemonState>,
     Json(req): Json<SyncTriggerRequest>,
-) -> Result<Json<engram_sync::SyncCycleReport>, StatusCode> {
-    let (paths, cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let salt = cfg.sync.key_salt_b64.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
+) -> ApiResult<engram_sync::SyncCycleReport> {
+    let (paths, cfg) = load_or_init_config(&st.vault_root)?;
+    let salt = cfg
+        .sync
+        .key_salt_b64
+        .as_deref()
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "sync is not configured (run `engram login` first)"))?;
     let key = if let Some(pass) = req.passphrase.filter(|s| !s.is_empty()) {
-        let derived = VaultKey::derive_from_passphrase(&pass, salt).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let derived = VaultKey::derive_from_passphrase(&pass, salt)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid passphrase: {e}")))?;
         *st.vault_key.lock().await = Some(derived.clone());
         derived
     } else {
-        st.vault_key.lock().await.clone().ok_or(StatusCode::UNAUTHORIZED)?
+        st.vault_key
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "enter your vault passphrase to sync"))?
     };
     let engine = SyncEngine::new(paths);
     let rep = engine
         .sync_once(&cfg, &key)
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     Ok(Json(rep))
 }
 
@@ -898,23 +1230,44 @@ async fn api_reconcile(
 
 #[derive(Deserialize)]
 struct RegisterMcpReq {
+    #[serde(default = "default_harness_all")]
     harness: String,
 }
+fn default_harness_all() -> String {
+    "all".into()
+}
 
+/// Connect Engram's MCP server to one harness or `all` installed ones.
+/// Response: `{ "registered": "<harness|all>", "file": <path of first success>, "results": [...] }`.
 async fn api_register_mcp(
     State(st): State<DaemonState>,
     Json(req): Json<RegisterMcpReq>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let (paths, _cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let home = dirs::home_dir().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+) -> ApiResult<serde_json::Value> {
+    let (paths, _cfg) = load_or_init_config(&st.vault_root)?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no home directory"))?;
     let bin = std::env::current_exe()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .to_string_lossy()
         .to_string();
-    let h = HarnessId::parse(&req.harness);
-    let written = register_engram_mcp(&home, &h, &bin, &paths.root.to_string_lossy())
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(serde_json::json!({ "registered": h.as_str(), "file": written })))
+    let all = req.harness.trim().eq_ignore_ascii_case("all");
+    let results = connect_harnesses(&home, &req.harness, &bin, &paths.root.to_string_lossy());
+    if !all {
+        if let Some(err) = results.first().and_then(|r| r.error.clone()) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, err));
+        }
+    }
+    let registered = if all {
+        "all".to_string()
+    } else {
+        HarnessId::parse(&req.harness).as_str().to_string()
+    };
+    let file = results.iter().find_map(|r| r.file.clone());
+    Ok(Json(serde_json::json!({
+        "registered": registered,
+        "file": file,
+        "results": results
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1033,3 +1386,199 @@ async fn mcp_http_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    fn test_app() -> (TempDir, Router, VaultPaths) {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let state = DaemonState {
+            vault_root: paths.root.clone(),
+            vault_key: Arc::new(Mutex::new(None)),
+        };
+        (tmp, build_app(state), paths)
+    }
+
+    async fn send(app: &Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, Vec<u8>, Option<String>) {
+        let mut req = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:47821");
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, bytes.to_vec(), ct)
+    }
+
+    async fn send_json(app: &Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+        let (status, bytes, _) = send(app, method, uri, body).await;
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn capture_crud_pin_search_and_attachments() {
+        let (_tmp, app, _paths) = test_app();
+
+        let png_b64 = "iVBORw0KGgo="; // PNG magic bytes
+        let (st, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Onboarding checklist layout",
+            "intent": "ui reference for onboarding #design",
+            "attachment_base64": png_b64,
+            "attachment_ext": "png",
+            "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
+        assert_eq!(item["frontmatter"]["type"], "screenshot");
+        let att = item["frontmatter"]["attachment_path"].as_str().unwrap().to_string();
+        let file_name = att.strip_prefix("attachments/").unwrap();
+
+        let (st, bytes, ct) = send(&app, "GET", &format!("/api/attachments/{file_name}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("image/png"));
+        assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G']);
+        for bad in ["..%2Fengram.toml", ".hidden", "a%2Fb.png"] {
+            let (st, _, _) = send(&app, "GET", &format!("/api/attachments/{bad}"), None).await;
+            assert!(st == StatusCode::BAD_REQUEST || st == StatusCode::NOT_FOUND, "{bad} -> {st}");
+        }
+
+        let (st, got) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(got["frontmatter"]["id"], id.as_str());
+        let (st, _) = send_json(&app, "GET", "/api/captures/NOPE", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, patched) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(serde_json::json!({
+            "pinned": true, "title": "Onboarding UI", "space": "building", "tags": ["design", "#Onboarding"],
+            "body": "A clean onboarding checklist with progress dots and skip links."
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["frontmatter"]["pinned"], true);
+        assert_eq!(patched["frontmatter"]["tags"], serde_json::json!(["design", "onboarding"]));
+        assert!(patched["frontmatter"]["word_count"].as_u64().unwrap() >= 9);
+
+        let (_, hits) = send_json(&app, "GET", "/api/search?q=onbording&pinned=true", None).await;
+        assert_eq!(hits[0]["id"], id.as_str());
+        assert_eq!(hits[0]["pinned"], true);
+        let (_, listed) = send_json(&app, "GET", "/api/captures?type=screenshot&space=building&pinned=true", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let (_, status) = send_json(&app, "GET", "/api/status", None).await;
+        assert_eq!(status["pinned_count"], 1);
+        assert_eq!(status["type_counts"]["screenshot"], 1);
+
+        let (st, del) = send_json(&app, "DELETE", &format!("/api/captures/{id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del, serde_json::json!({"deleted": true, "id": id}));
+        let (st, _, _) = send(&app, "GET", &format!("/api/attachments/{file_name}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (_, listed) = send_json(&app, "GET", "/api/captures", None).await;
+        assert!(listed.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spaces_add_and_delete_reassigns_to_inbox() {
+        let (_tmp, app, _paths) = test_app();
+        let (st, spaces) = send_json(&app, "POST", "/api/spaces", Some(serde_json::json!({"name": "Design Systems", "description": "tokens"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(spaces.as_array().unwrap().iter().any(|s| s["slug"] == "design-systems"));
+        let (st, _) = send_json(&app, "POST", "/api/spaces", Some(serde_json::json!({"name": "design systems"}))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        let (_, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Token naming", "intent": "x", "space": "design-systems", "skip_enrich": true
+        }))).await;
+        let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
+
+        let (st, _) = send_json(&app, "DELETE", "/api/spaces/inbox", None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, spaces) = send_json(&app, "DELETE", "/api/spaces/design-systems", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!spaces.as_array().unwrap().iter().any(|s| s["slug"] == "design-systems"));
+        let inbox = spaces.as_array().unwrap().iter().find(|s| s["slug"] == "inbox").unwrap();
+        assert_eq!(inbox["count"], 1);
+        let (_, got) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
+        assert_eq!(got["frontmatter"]["space"], "inbox");
+        let (st, _) = send_json(&app, "DELETE", "/api/spaces/nope", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_non_urls_and_flags_duplicates_offline() {
+        let (_tmp, app, _paths) = test_app();
+        let (st, _) = send_json(&app, "POST", "/api/preview", Some(serde_json::json!({"url": "not a url"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Unroutable host: enrichment fails fast but the preview still answers.
+        let (_, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "http://127.0.0.1:9/article?utm_source=a", "intent": "read later", "skip_enrich": true
+        }))).await;
+        let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
+        let (st, prev) = send_json(&app, "POST", "/api/preview", Some(serde_json::json!({"url": "http://127.0.0.1:9/article/"}))).await;
+        assert_eq!(st, StatusCode::OK, "{prev}");
+        assert_eq!(prev["already_saved_id"], id.as_str());
+        assert_eq!(prev["capture_type"], "link");
+        assert!(prev["suggested_space"].is_string());
+    }
+
+    #[test]
+    fn watcher_sync_handles_external_add_edit_delete() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+
+        let file = paths.captures_dir.join("01EXTERNAL-note.md");
+        std::fs::write(&file, "---\nid: 01EXTERNAL\ntype: note\ntitle: Obsidian note\ncaptured_at: 2025-01-01T00:00:00Z\nspace: inbox\nintent: written in obsidian\n---\n\nfirst draft about kerning").unwrap();
+        assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), "upserted");
+        assert_eq!(idx.search("kerning", None, None, 5).unwrap().len(), 1);
+
+        std::fs::write(&file, "---\nid: 01EXTERNAL\ntype: note\ntitle: Obsidian note\ncaptured_at: 2025-01-01T00:00:00Z\nspace: inbox\nintent: written in obsidian\npinned: true\n---\n\nsecond draft about ligatures").unwrap();
+        sync_capture_path(&paths, &idx, &file).unwrap();
+        assert!(idx.search("kerning", None, None, 5).unwrap().is_empty());
+        assert!(idx.search("ligatures", None, None, 5).unwrap()[0].pinned);
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), "removed");
+        assert_eq!(idx.count().unwrap(), 0);
+
+        let other = paths.root.join("engram.toml");
+        assert_eq!(sync_capture_path(&paths, &idx, &other).unwrap(), "ignored");
+    }
+
+    #[test]
+    fn connect_all_only_touches_installed_apps() {
+        let home = TempDir::new().unwrap();
+        std::fs::create_dir_all(home.path().join("Library/Application Support/Claude")).unwrap();
+        let results = connect_harnesses(home.path(), "all", "/bin/engram", "/vault");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].harness, HarnessId::ClaudeDesktop);
+        assert!(home.path().join("Library/Application Support/Claude/claude_desktop_config.json").exists());
+
+        let one = connect_harnesses(home.path(), "cursor", "/bin/engram", "/vault");
+        assert!(one[0].error.is_none());
+        assert!(home.path().join(".cursor/mcp.json").exists());
+        assert!(safe_attachment_name("01ABC.png"));
+        assert!(!safe_attachment_name("../x.png"));
+        assert!(!safe_attachment_name("a/b.png"));
+    }
+}

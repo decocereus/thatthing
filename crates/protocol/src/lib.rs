@@ -7,7 +7,11 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "kebab-case")]
 pub enum HarnessId {
     ClaudeCode,
+    ClaudeDesktop,
+    Cursor,
+    Windsurf,
     Codex,
+    #[serde(rename = "opencode", alias = "open-code")]
     OpenCode,
     Antigravity,
     Custom(String),
@@ -17,6 +21,9 @@ impl HarnessId {
     pub fn as_str(&self) -> &str {
         match self {
             HarnessId::ClaudeCode => "claude-code",
+            HarnessId::ClaudeDesktop => "claude-desktop",
+            HarnessId::Cursor => "cursor",
+            HarnessId::Windsurf => "windsurf",
             HarnessId::Codex => "codex",
             HarnessId::OpenCode => "opencode",
             HarnessId::Antigravity => "antigravity",
@@ -27,6 +34,9 @@ impl HarnessId {
     pub fn display_name(&self) -> &str {
         match self {
             HarnessId::ClaudeCode => "Claude Code",
+            HarnessId::ClaudeDesktop => "Claude Desktop",
+            HarnessId::Cursor => "Cursor",
+            HarnessId::Windsurf => "Windsurf",
             HarnessId::Codex => "Codex",
             HarnessId::OpenCode => "OpenCode",
             HarnessId::Antigravity => "Antigravity",
@@ -37,11 +47,27 @@ impl HarnessId {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-code" | "claudecode" => HarnessId::ClaudeCode,
+            "claude-desktop" | "claudedesktop" | "claude-app" => HarnessId::ClaudeDesktop,
+            "cursor" => HarnessId::Cursor,
+            "windsurf" | "codeium" => HarnessId::Windsurf,
             "codex" => HarnessId::Codex,
             "opencode" | "open-code" => HarnessId::OpenCode,
             "antigravity" | "gemini" => HarnessId::Antigravity,
             other => HarnessId::Custom(other.to_string()),
         }
+    }
+
+    /// All built-in harnesses Engram can connect its MCP server to.
+    pub fn builtins() -> Vec<HarnessId> {
+        vec![
+            HarnessId::ClaudeDesktop,
+            HarnessId::ClaudeCode,
+            HarnessId::Cursor,
+            HarnessId::Codex,
+            HarnessId::Windsurf,
+            HarnessId::OpenCode,
+            HarnessId::Antigravity,
+        ]
     }
 }
 
@@ -128,6 +154,9 @@ pub struct HarnessReport {
     pub mcps: Vec<McpServerDef>,
     pub plugins: Vec<String>,
     pub warnings: Vec<String>,
+    /// True when an MCP server named `engram` is configured in this harness.
+    #[serde(default)]
+    pub engram_connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +386,18 @@ pub struct CaptureFrontmatter {
     pub confidence: f32,
     #[serde(default = "default_status_active")]
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn default_status_active() -> String {
@@ -388,6 +429,20 @@ pub struct SearchHit {
     pub status: String,
     pub score: f64,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_path: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,7 +453,7 @@ pub struct SpaceCount {
     pub count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureRequest {
     pub content: String,
     pub intent: String,
@@ -410,12 +465,56 @@ pub struct CaptureRequest {
     pub source_url: Option<String>,
     #[serde(default)]
     pub space: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "type")]
     pub capture_type: Option<CaptureType>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub attachment_path: Option<String>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Inline attachment bytes (e.g. a pasted screenshot), base64-encoded.
+    #[serde(default)]
+    pub attachment_base64: Option<String>,
+    /// File extension for `attachment_base64` (png, jpg, jpeg, webp, gif, pdf).
+    #[serde(default)]
+    pub attachment_ext: Option<String>,
+    /// Skip network enrichment (the client already enriched, or wants an instant save).
+    #[serde(default)]
+    pub skip_enrich: bool,
+}
+
+/// Lightweight link preview request used by the capture sheet before saving.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewResponse {
+    pub url: String,
+    #[serde(alias = "type")]
+    pub capture_type: CaptureType,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// ID of an existing capture with the same normalized URL, if any.
+    #[serde(default)]
+    pub already_saved_id: Option<String>,
+    pub suggested_space: String,
 }
 
 // ============================================================================
@@ -509,4 +608,8 @@ pub struct DaemonStatus {
     pub capture_count: usize,
     pub space_counts: Vec<SpaceCount>,
     pub sync: SyncStatusSummary,
+    #[serde(default)]
+    pub pinned_count: usize,
+    #[serde(default)]
+    pub type_counts: BTreeMap<String, usize>,
 }

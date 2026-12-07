@@ -28,3 +28,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 futures-util.workspace = true
+notify-debouncer-mini.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
