@@ -195,6 +195,7 @@ struct HarnessStatus: Decodable, Equatable, Identifiable {
     let installed: Bool
     let version: String?
     let authState: String
+    let authDetail: String?
     let loginCommand: String?
     let supportsAsk: Bool
     let supportsHandoff: Bool
@@ -206,6 +207,7 @@ struct HarnessStatus: Decodable, Equatable, Identifiable {
         installed = c.value("installed", or: false)
         version = c.text("version")
         authState = c.value("auth_state", or: "unknown")
+        authDetail = c.text("auth_detail")
         loginCommand = c.text("login_command")
         supportsAsk = c.value("supports_ask", or: false)
         supportsHandoff = c.value("supports_handoff", or: false)

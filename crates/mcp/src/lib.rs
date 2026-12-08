@@ -1,14 +1,17 @@
 use anyhow::Result;
 use engram_core::{
-    load_or_init_config, merge_links, merge_ocr_text, normalize_group_path, normalize_media_category,
-    read_capture_by_id, refresh_derived_metadata, sanitize_link, scan_machine,
+    list_captures, load_or_init_config, lock_config, merge_links, merge_ocr_text,
+    normalize_group_path, normalize_media_category, read_capture_by_id, refresh_derived_metadata,
+    sanitize_link, save_config, scan_machine, slugify, VaultPaths,
 };
 use engram_index::{
-    capture_with_enrichment, find_duplicate, link_capture, resolve_link_target, unlink_capture, update_capture,
-    BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter, SemanticEngine,
+    capture_with_enrichment, find_duplicate, link_capture, resolve_link_target, unlink_capture,
+    update_capture, update_loaded_capture, BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter,
+    SemanticEngine,
 };
 use engram_protocol::{
-    BrainGraph, CaptureItem, CaptureLink, CaptureRequest, CaptureType, LinkSource, LinkTargetKind, SearchHit,
+    BrainGraph, CaptureItem, CaptureLink, CaptureRequest, CaptureType, LinkSource, LinkTargetKind,
+    SearchHit, SpaceDef,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,10 +60,14 @@ pub struct McpServer {
     agent_name: std::sync::Mutex<Option<String>>,
     /// Told about every successful `brain_get` as `(capture_id, agent_name)`.
     read_observer: Option<ReadObserver>,
+    /// Told after a successful `brain_space_create` or `brain_space_delete`.
+    space_observer: Option<SpaceObserver>,
 }
 
 /// Callback for agent reads: `(capture_id, agent_name)`.
 pub type ReadObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// Callback fired after a space list mutation (`brain_space_create`, `brain_space_delete`).
+pub type SpaceObserver = Arc<dyn Fn() + Send + Sync>;
 
 /// Agent name recorded when the client never says who it is.
 const DEFAULT_AGENT: &str = "mcp";
@@ -90,6 +97,7 @@ impl McpServer {
             semantic: OnceCell::new(),
             agent_name: std::sync::Mutex::new(None),
             read_observer: None,
+            space_observer: None,
         }
     }
 
@@ -104,6 +112,12 @@ impl McpServer {
     /// Call `observer(capture_id, agent_name)` after each successful `brain_get`.
     pub fn with_read_observer(mut self, observer: ReadObserver) -> Self {
         self.read_observer = Some(observer);
+        self
+    }
+
+    /// Call `observer()` after each successful `brain_space_create` or `brain_space_delete`.
+    pub fn with_space_observer(mut self, observer: SpaceObserver) -> Self {
+        self.space_observer = Some(observer);
         self
     }
 
@@ -573,6 +587,9 @@ impl McpServer {
                 }))?)
             }
             "brain_link" => {
+                if args.get("remove").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return self.handle_unlink(&paths, &index, &args);
+                }
                 let source = arg_str(&args, "source_id")
                     .or_else(|| arg_str(&args, "id"))
                     .ok_or_else(|| anyhow::anyhow!("missing required parameter: source_id"))?;
@@ -588,16 +605,6 @@ impl McpServer {
                     ),
                     None => None,
                 };
-                if args.get("remove").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    let (_, changed) = unlink_capture(&paths, &index, &source, &target, kind)?
-                        .ok_or_else(|| anyhow::anyhow!("capture not found: {source}"))?;
-                    return Ok(serde_json::to_string_pretty(&json!({
-                        "removed": !changed.is_empty(),
-                        "source_id": source,
-                        "target": target,
-                        "updated": changed
-                    }))?);
-                }
                 let link = CaptureLink {
                     target,
                     target_kind: kind.unwrap_or_default(),
@@ -620,6 +627,89 @@ impl McpServer {
                     "source_id": item.frontmatter.id,
                     "link": stored,
                     "note": if changed { "Link saved." } else { "Already linked (a link the user made is never replaced by an agent)." }
+                }))?)
+            }
+            "brain_unlink" => self.handle_unlink(&paths, &index, &args),
+            "brain_space_create" => {
+                let name = arg_str(&args, "name")
+                    .ok_or_else(|| anyhow::anyhow!("missing required parameter: name"))?;
+                let raw_slug = arg_str(&args, "slug").unwrap_or_else(|| name.clone());
+                let slug = slugify(&raw_slug);
+                if slug.is_empty() {
+                    anyhow::bail!("space name needs letters or digits");
+                }
+                let description = arg_str(&args, "description").unwrap_or_default();
+                let (created, spaces) = {
+                    let lock_paths = paths.clone();
+                    let _file_lock = tokio::task::spawn_blocking(move || lock_config(&lock_paths)).await??;
+                    let (_, mut cfg) = load_or_init_config(&self.vault_root)?;
+                    if cfg.spaces.iter().any(|s| s.slug == slug) {
+                        anyhow::bail!("space `{slug}` already exists");
+                    }
+                    let created = SpaceDef {
+                        slug: slug.clone(),
+                        name,
+                        description,
+                    };
+                    cfg.spaces.push(created.clone());
+                    save_config(&paths, &cfg)?;
+                    (created, index.space_counts(&cfg.spaces)?)
+                };
+                if let Some(observer) = &self.space_observer {
+                    observer();
+                }
+                Ok(serde_json::to_string_pretty(&json!({
+                    "created": true,
+                    "space": created,
+                    "spaces": spaces
+                }))?)
+            }
+            "brain_space_delete" => {
+                let slug = arg_str(&args, "slug")
+                    .ok_or_else(|| anyhow::anyhow!("missing required parameter: slug"))?;
+                if slug == "inbox" {
+                    anyhow::bail!("the inbox space cannot be deleted");
+                }
+                let (moved_ids, spaces) = {
+                    let lock_paths = paths.clone();
+                    let _file_lock = tokio::task::spawn_blocking(move || lock_config(&lock_paths)).await??;
+                    let (_, mut cfg) = load_or_init_config(&self.vault_root)?;
+                    let before = cfg.spaces.len();
+                    cfg.spaces.retain(|s| s.slug != slug);
+                    let mut moved_ids = Vec::new();
+                    for item in list_captures(&paths)? {
+                        if item.frontmatter.space != slug {
+                            continue;
+                        }
+                        let mut did_move = false;
+                        update_loaded_capture(&paths, &index, &item, |current| {
+                            let in_space = current.frontmatter.space == slug;
+                            if in_space {
+                                current.frontmatter.space = "inbox".into();
+                                current.frontmatter.group = None;
+                                did_move = true;
+                            }
+                            Ok(in_space)
+                        })?;
+                        if did_move {
+                            moved_ids.push(item.frontmatter.id);
+                        }
+                    }
+                    if before == cfg.spaces.len() && moved_ids.is_empty() {
+                        anyhow::bail!("space not found: {slug}");
+                    }
+                    save_config(&paths, &cfg)?;
+                    (moved_ids, index.space_counts(&cfg.spaces)?)
+                };
+                if let Some(observer) = &self.space_observer {
+                    observer();
+                }
+                Ok(serde_json::to_string_pretty(&json!({
+                    "deleted": true,
+                    "slug": slug,
+                    "reassigned_to_inbox": moved_ids.len(),
+                    "moved_ids": moved_ids,
+                    "spaces": spaces
                 }))?)
             }
             "brain_graph" => {
@@ -739,6 +829,32 @@ impl McpServer {
             }
             other => anyhow::bail!("unknown tool: {other}"),
         }
+    }
+
+    fn handle_unlink(&self, paths: &VaultPaths, index: &BrainIndex, args: &Value) -> Result<String> {
+        let source = arg_str(args, "source_id")
+            .or_else(|| arg_str(args, "id"))
+            .ok_or_else(|| anyhow::anyhow!("missing required parameter: source_id"))?;
+        let target = arg_str(args, "target")
+            .ok_or_else(|| anyhow::anyhow!("missing required parameter: target"))?;
+        let source = index
+            .resolve_id(&source)?
+            .ok_or_else(|| anyhow::anyhow!("capture not found: {source}"))?;
+        let kind = match arg_str(args, "target_kind") {
+            Some(k) => Some(
+                LinkTargetKind::parse(&k)
+                    .ok_or_else(|| anyhow::anyhow!("target_kind must be `capture` or `space`"))?,
+            ),
+            None => None,
+        };
+        let (_, changed) = unlink_capture(paths, index, &source, &target, kind)?
+            .ok_or_else(|| anyhow::anyhow!("capture not found: {source}"))?;
+        Ok(serde_json::to_string_pretty(&json!({
+            "removed": !changed.is_empty(),
+            "source_id": source,
+            "target": target,
+            "updated": changed
+        }))?)
     }
 }
 
@@ -1176,7 +1292,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "brain_link",
-            "description": "CONNECT two ideas in the user's Second Brain: link a capture to another capture or to a space, with a short reason. Pass remove=true to delete a link. Links the user made themselves are never overwritten.",
+            "description": "CONNECT two ideas in the user's Second Brain: link a capture to another capture or to a space, with a short reason. Pass remove=true (or call brain_unlink) to delete a link. Links the user made themselves are never overwritten.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1187,6 +1303,43 @@ fn tool_definitions() -> Value {
                     "remove": { "type": "boolean", "default": false }
                 },
                 "required": ["source_id", "target"]
+            }
+        },
+        {
+            "name": "brain_unlink",
+            "description": "Remove an explicit link between a capture and another capture or space (whichever end stores it).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_id": { "type": "string", "description": "Capture ID (or unique prefix)." },
+                    "target": { "type": "string", "description": "Target capture ID (or unique prefix), or space slug." },
+                    "target_kind": { "type": "string", "enum": ["capture", "space"] }
+                },
+                "required": ["source_id", "target"]
+            }
+        },
+        {
+            "name": "brain_space_create",
+            "description": "Create a new Space (area) in the user's Second Brain so future captures can be filed there.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Human-readable name, e.g. 'Design Systems'." },
+                    "description": { "type": "string", "description": "What belongs in this space (helps automatic filing)." },
+                    "slug": { "type": "string", "description": "Optional URL-safe slug (derived from name when omitted)." }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "brain_space_delete",
+            "description": "Delete a Space (area) other than 'inbox'. Any captures inside it are safely reassigned to 'inbox' instead of deleted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "Slug of the space to delete (cannot be 'inbox')." }
+                },
+                "required": ["slug"]
             }
         },
         {
@@ -1499,8 +1652,65 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        for n in ["brain_search", "brain_recent", "brain_get", "brain_list_spaces", "brain_capture", "brain_update", "brain_delete", "setup_status", "brain_related", "brain_link", "brain_graph"] {
+        for n in [
+            "brain_search", "brain_recent", "brain_get", "brain_list_spaces",
+            "brain_capture", "brain_update", "brain_delete", "setup_status",
+            "brain_related", "brain_link", "brain_unlink", "brain_graph",
+            "brain_space_create", "brain_space_delete",
+        ] {
             assert!(names.contains(&n.to_string()), "missing {n}");
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_space_crud_and_unlink_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let server = McpServer::new(tmp.path().to_path_buf()).offline(true);
+
+        // Create space + reject duplicate.
+        let (err, out) = call(&server, 1, "brain_space_create", json!({
+            "name": "Design Systems",
+            "description": "Tokens, spacing, and typography"
+        })).await;
+        assert!(!err, "{out}");
+        let created: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(created["space"]["slug"], "design-systems");
+
+        let (err, dup) = call(&server, 2, "brain_space_create", json!({"name": "design systems"})).await;
+        assert!(err && dup.contains("already exists"), "{dup}");
+
+        // Capture into the new space, link to a second capture, then unlink via brain_unlink.
+        let (_, a_out) = call(&server, 3, "brain_capture", json!({
+            "content": "Grid tokens", "intent": "spacing", "space": "design-systems", "group": "tokens"
+        })).await;
+        let a_id = serde_json::from_str::<Value>(&a_out).unwrap()["id"].as_str().unwrap().to_string();
+        let (_, b_out) = call(&server, 4, "brain_capture", json!({
+            "content": "Type scale", "intent": "fonts", "space": "reading"
+        })).await;
+        let b_id = serde_json::from_str::<Value>(&b_out).unwrap()["id"].as_str().unwrap().to_string();
+
+        let (err, _) = call(&server, 5, "brain_link", json!({"source_id": a_id, "target": b_id})).await;
+        assert!(!err);
+        let (err, unlinked) = call(&server, 6, "brain_unlink", json!({"source_id": b_id, "target": &a_id[..10]})).await;
+        assert!(!err, "{unlinked}");
+        assert_eq!(serde_json::from_str::<Value>(&unlinked).unwrap()["removed"], true);
+
+        // Deleting inbox fails; deleting design-systems reassigns its capture to inbox (clearing group).
+        let (err, msg) = call(&server, 7, "brain_space_delete", json!({"slug": "inbox"})).await;
+        assert!(err && msg.contains("inbox"), "{msg}");
+
+        let (err, del_out) = call(&server, 8, "brain_space_delete", json!({"slug": "design-systems"})).await;
+        assert!(!err, "{del_out}");
+        let del: Value = serde_json::from_str(&del_out).unwrap();
+        assert_eq!(del["reassigned_to_inbox"], 1);
+        assert_eq!(del["moved_ids"][0], a_id.as_str());
+
+        let (_, got_out) = call(&server, 9, "brain_get", json!({"id": a_id})).await;
+        let got: Value = serde_json::from_str(&got_out).unwrap();
+        assert_eq!(got["item"]["frontmatter"]["space"], "inbox");
+        assert!(got["group"].is_null());
+
+        let (err, missing) = call(&server, 10, "brain_space_delete", json!({"slug": "design-systems"})).await;
+        assert!(err && missing.contains("not found"), "{missing}");
     }
 }

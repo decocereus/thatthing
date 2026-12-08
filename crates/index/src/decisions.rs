@@ -38,10 +38,6 @@ const MAX_CAPTURE_LINKS: usize = 4;
 const CONTENT_CHARS: usize = 4_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Characters of an error response body kept in the error message.
-const ERROR_BODY_CHARS: usize = 200;
-/// Maximum error response body bytes read before redaction and truncation.
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Closed set of image categories. `other` is never stored (see [`DecisionOutcome::media_category`]).
 pub const IMAGE_CATEGORIES: &[(&str, &str)] = &[
@@ -570,38 +566,6 @@ impl RemoteDecisions {
         }
     }
 
-    /// `text` with the API key (raw and percent-encoded) replaced, then cut to [`ERROR_BODY_CHARS`].
-    fn redact(&self, text: &str) -> String {
-        let mut sanitized = text.to_string();
-        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
-            sanitized = sanitized.replace(key, "[redacted]");
-            let encoded = percent_encode_key(key);
-            if encoded != key {
-                sanitized = sanitized.replace(&encoded, "[redacted]");
-                let lower = encoded.to_ascii_lowercase();
-                if lower != encoded {
-                    sanitized = sanitized.replace(&lower, "[redacted]");
-                }
-            }
-        }
-        sanitized.chars().take(ERROR_BODY_CHARS).collect()
-    }
-
-    async fn read_bounded_error(mut resp: reqwest::Response) -> String {
-        let mut buf = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
-            if remaining == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            if buf.len() >= MAX_ERROR_BODY_BYTES {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    }
-
     async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
         let ask_image = self.asks_image_category(input);
         let questions = build_questions(input, ask_image);
@@ -625,8 +589,7 @@ impl RemoteDecisions {
             .map_err(|e| anyhow!("{} Decisions request to {host} failed: {}", self.name, e.without_url()))?;
         let status = resp.status();
         if !status.is_success() {
-            let text = Self::read_bounded_error(resp).await;
-            bail!("{} Decisions API returned HTTP {status}: {}", self.name, self.redact(&text));
+            bail!("{} Decisions API returned HTTP {status}", self.name);
         }
         let body: Value = resp
             .json()
@@ -848,19 +811,6 @@ fn guess_image_category(text: &str) -> Option<(&'static str, f32)> {
 // ----------------------------------------------------------------------------
 // Factory
 // ----------------------------------------------------------------------------
-
-/// RFC 3986 percent-encoding of an API key so echoed URL-encoded keys are also redacted.
-fn percent_encode_key(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    for b in key.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
 
 /// Check that `raw` is an absolute `http`/`https` URL with a host, no embedded credentials,
 /// and no query string (so API keys never travel in URLs).
@@ -1401,24 +1351,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redaction_happens_before_truncation_and_covers_percent_encoded_keys() {
+    async fn error_responses_omit_provider_body_secrets_and_capture_text() {
         let key = "sk+secret/key=99";
-        let encoded = percent_encode_key(key);
-        // `{"error":"` is 10 chars, so `ERROR_BODY_CHARS - 14` places `key` spanning char 200.
-        let padding = "x".repeat(ERROR_BODY_CHARS - 14);
-        let body = format!("{padding}{key}");
-        let (endpoint, _) = mock_server("/d", StatusCode::BAD_GATEWAY, json!({ "error": body })).await;
-        let engine = GeminiDecisionsEngine::new(&endpoint, "gemini-decision-1", Some(key.into()), DecisionThresholds::default()).unwrap();
+        let echoed_capture = "private capture text that must never hit daemon.log";
+        let (endpoint, _) = mock_server(
+            "/d",
+            StatusCode::BAD_GATEWAY,
+            json!({ "error": format!("bad {key} for {echoed_capture}") }),
+        )
+        .await;
+        let engine = GeminiDecisionsEngine::new(
+            &endpoint,
+            "gemini-decision-1",
+            Some(key.into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let err = engine.analyze(&input()).await.unwrap_err().to_string();
+        assert!(err.contains("gemini-decisions"), "{err}");
         assert!(err.contains("502"), "{err}");
-        assert!(!err.contains("sk+secret"), "key prefix leaked across boundary: {err}");
-        assert!(err.contains("[red"), "expected redacted marker across truncation boundary: {err}");
-
-        let (endpoint2, _) = mock_server("/d", StatusCode::BAD_GATEWAY, json!({ "error": format!("bad {encoded}") })).await;
-        let engine2 = GeminiDecisionsEngine::new(&endpoint2, "gemini-decision-1", Some(key.into()), DecisionThresholds::default()).unwrap();
-        let err2 = engine2.analyze(&input()).await.unwrap_err().to_string();
-        assert!(!err2.contains(&encoded), "percent-encoded key leaked: {err2}");
-        assert!(err2.contains("[redacted]"), "{err2}");
+        assert!(!err.contains(key), "key leaked into error: {err}");
+        assert!(!err.contains("private capture text"), "capture text leaked into error: {err}");
     }
 
     #[test]

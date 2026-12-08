@@ -299,6 +299,7 @@ pub(crate) async fn api_patch_decisions(
 ) -> ApiResult<SettingsResponse> {
     let cfg = {
         let _config = st.config_lock.lock().await;
+        let _file_lock = lock_vault_config(&st.vault_root).await?;
         let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
         cfg.decisions = apply_decisions_patch(&cfg.decisions, patch)?;
         save_config(&paths, &cfg)?;
@@ -316,6 +317,7 @@ pub(crate) async fn api_patch_agent_bridge(
 ) -> ApiResult<SettingsResponse> {
     let cfg = {
         let _config = st.config_lock.lock().await;
+        let _file_lock = lock_vault_config(&st.vault_root).await?;
         let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
         cfg.agent_bridge = apply_agent_bridge_patch(&cfg.agent_bridge, patch)?;
         save_config(&paths, &cfg)?;

@@ -17,6 +17,14 @@ let package = Package(
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
+        ),
+        .testTarget(
+            name: "EngramMacTests",
+            dependencies: ["EngramMac"],
+            path: "Tests/EngramMacTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
         )
     ]
 )

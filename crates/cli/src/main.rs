@@ -16,10 +16,10 @@ use uuid::Uuid;
 use clap::{Parser, Subcommand};
 use engram_core::{
     apply_reconcile_plan, default_vault_dir, extract_domain,
-    extract_url_from_content, init_vault, list_captures, load_or_init_config,
+    extract_url_from_content, init_vault, list_captures, load_or_init_config, lock_config,
     parse_capture_markdown, plan_reconcile, read_capture_by_id, register_engram_mcp,
     register_engram_mcp_all, save_capture_item, save_config, scan_machine, slugify,
-    unregister_engram_mcp, VaultPaths,
+    unregister_engram_mcp, ConfigFileLock, VaultPaths,
 };
 use engram_core::adapters::McpRegistration;
 use engram_core::SecretStore;
@@ -525,22 +525,42 @@ async fn main() -> Result<()> {
                 .ok();
             let observer_vault = vault_root.clone();
             let observer_pending = pending.clone();
-            let server = McpServer::new(vault_root).with_read_observer(Arc::new(move |capture_id, agent| {
-                let Some(http) = http.clone() else {
-                    return;
-                };
-                let Some(base) = resolve_stdio_daemon_url(&observer_vault) else {
-                    return;
-                };
-                let url = format!("{base}/api/captures/{capture_id}/agent-read");
-                let agent = agent.to_string();
-                let handle = tokio::spawn(async move {
-                    let _ = http.post(url).json(&serde_json::json!({ "agent": agent })).send().await;
-                });
-                let mut list = observer_pending.lock().unwrap_or_else(|p| p.into_inner());
-                list.retain(|h| !h.is_finished());
-                list.push(handle);
-            }));
+            let read_http = http.clone();
+            let space_vault = vault_root.clone();
+            let space_pending = pending.clone();
+            let space_http = http;
+            let server = McpServer::new(vault_root)
+                .with_read_observer(Arc::new(move |capture_id, agent| {
+                    let Some(http) = read_http.clone() else {
+                        return;
+                    };
+                    let Some(base) = resolve_stdio_daemon_url(&observer_vault) else {
+                        return;
+                    };
+                    let url = format!("{base}/api/captures/{capture_id}/agent-read");
+                    let agent = agent.to_string();
+                    let handle = tokio::spawn(async move {
+                        let _ = http.post(url).json(&serde_json::json!({ "agent": agent })).send().await;
+                    });
+                    let mut list = observer_pending.lock().unwrap_or_else(|p| p.into_inner());
+                    list.retain(|h| !h.is_finished());
+                    list.push(handle);
+                }))
+                .with_space_observer(Arc::new(move || {
+                    let Some(http) = space_http.clone() else {
+                        return;
+                    };
+                    let Some(base) = resolve_stdio_daemon_url(&space_vault) else {
+                        return;
+                    };
+                    let url = format!("{base}/api/spaces/notify");
+                    let handle = tokio::spawn(async move {
+                        let _ = http.post(url).send().await;
+                    });
+                    let mut list = space_pending.lock().unwrap_or_else(|p| p.into_inner());
+                    list.retain(|h| !h.is_finished());
+                    list.push(handle);
+                }));
             server.run_stdio().await?;
             let handles = std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner()));
             if !handles.is_empty() {
@@ -553,6 +573,8 @@ async fn main() -> Result<()> {
             }
         }
         Commands::McpToken { rotate } => {
+            let paths = VaultPaths::from_root(&vault_root);
+            let _file_lock = lock_config(&paths)?;
             let (paths, mut cfg) = load_or_init_config(&vault_root)?;
             if rotate || cfg.mcp_http_token.is_none() {
                 let tok = format!("eng_mcp_{}", Uuid::new_v4().simple());
@@ -1177,9 +1199,8 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
             interval.tick().await;
-            let key_opt = bg_state.vault_key.lock().await.clone();
-            if let Some(key) = key_opt {
-                if let Ok(_sync_guard) = bg_state.sync_lock.try_lock() {
+            if let Ok(_sync_guard) = bg_state.sync_lock.try_lock() {
+                if let Some(key) = bg_state.vault_key.lock().await.clone() {
                     if let Ok((paths, cfg)) = load_or_init_config(&bg_state.vault_root) {
                         if cfg.sync.enabled {
                             let engine = bg_state.sync_engine(paths);
@@ -1196,7 +1217,7 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
 
     let app = build_app(state);
     tracing::info!("Engram daemon listening on http://{local_addr} (vault: {})", vault_root.display());
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 
@@ -1207,6 +1228,7 @@ fn local_api_router() -> Router<DaemonState> {
         .route("/api/events", get(api_events))
         .route("/api/scan", get(api_scan))
         .route("/api/spaces", get(api_spaces).post(api_add_space))
+        .route("/api/spaces/notify", post(api_notify_spaces_changed))
         .route("/api/spaces/{slug}", axum::routing::delete(api_delete_space))
         .route("/api/spaces/{slug}/auto-group", post(auto_group::api_auto_group))
         .route("/api/classify/preview", post(settings::api_classify_preview))
@@ -2002,6 +2024,40 @@ struct AddSpaceReq {
     description: String,
 }
 
+pub(crate) async fn lock_vault_config(vault_root: &std::path::Path) -> Result<ConfigFileLock> {
+    let paths = VaultPaths::from_root(vault_root);
+    tokio::task::spawn_blocking(move || lock_config(&paths))
+        .await
+        .context("config lock task failed")?
+}
+
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// `POST /api/spaces/notify`: broadcast `spaces_changed` for a space edit performed by an external
+/// local process (such as stdio `engram mcp`). Checks the TCP peer address, not just `Host`.
+async fn api_notify_spaces_changed(
+    State(st): State<DaemonState>,
+    extensions: axum::http::Extensions,
+) -> StatusCode {
+    let Some(axum::extract::ConnectInfo(peer)) =
+        extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    else {
+        return StatusCode::FORBIDDEN;
+    };
+    if !is_loopback_ip(peer.ip()) {
+        return StatusCode::FORBIDDEN;
+    }
+    st.emit(DaemonEventKind::SpacesChanged, None);
+    StatusCode::NO_CONTENT
+}
+
 async fn api_add_space(
     State(st): State<DaemonState>,
     Json(req): Json<AddSpaceReq>,
@@ -2015,6 +2071,7 @@ async fn api_add_space(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "space name needs letters or digits"));
     }
     let _config = st.config_lock.lock().await;
+    let _file_lock = lock_vault_config(&st.vault_root).await?;
     let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
     if cfg.spaces.iter().any(|s| s.slug == slug) {
         return Err(ApiError::new(StatusCode::CONFLICT, format!("space `{slug}` already exists")));
@@ -2025,6 +2082,7 @@ async fn api_add_space(
         description: req.description.trim().to_string(),
     });
     save_config(&paths, &cfg)?;
+    drop(_file_lock);
     st.emit(DaemonEventKind::SpacesChanged, None);
     let idx = BrainIndex::open(&paths.index_db)?;
     Ok(Json(idx.space_counts(&cfg.spaces)?))
@@ -2038,6 +2096,7 @@ async fn api_delete_space(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "the inbox space cannot be deleted"));
     }
     let _config = st.config_lock.lock().await;
+    let _file_lock = lock_vault_config(&st.vault_root).await?;
     let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
     let before = cfg.spaces.len();
     cfg.spaces.retain(|s| s.slug != slug);
@@ -2064,6 +2123,7 @@ async fn api_delete_space(
         return Err(ApiError::not_found("space"));
     }
     save_config(&paths, &cfg)?;
+    drop(_file_lock);
     idx.reindex_from_vault(&paths)?;
     for id in moved_ids {
         st.queue_embedding(id);
@@ -2129,6 +2189,7 @@ async fn api_sync(
     State(st): State<DaemonState>,
     Json(req): Json<SyncTriggerRequest>,
 ) -> ApiResult<engram_sync::SyncCycleReport> {
+    let _sync_guard = st.sync_lock.lock().await;
     let (paths, cfg) = load_or_init_config(&st.vault_root)?;
     let salt = cfg
         .sync
@@ -2147,7 +2208,6 @@ async fn api_sync(
             .clone()
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "enter your vault passphrase to sync"))?
     };
-    let _sync_guard = st.sync_lock.lock().await;
     let engine = st.sync_engine(paths);
     let rep = engine
         .sync_once(&cfg, &key)
@@ -2385,7 +2445,7 @@ async fn api_sync_register(
     }
     let vault_id = req.vault_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
-    let _sync_guard = st.sync_lock.lock().await;
+    let sync_guard = st.sync_lock.clone().lock_owned().await;
     let (paths, initial_cfg) = load_or_init_config(&st.vault_root)?;
     let target_changed = initial_cfg.sync.enabled
         && (initial_cfg.sync.server_url.as_deref() != Some(server_url.as_str())
@@ -2406,36 +2466,28 @@ async fn api_sync_register(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "could not derive the vault key from this passphrase"))?;
 
-    // 3. Store token in Keychain outside `config_lock`, then acquire `config_lock` only for the fast
-    //    local read-modify-write of `cfg.sync` (preserving any concurrent Settings/Spaces edits).
-    let (in_store, prev_token) = engine
-        .store_registration_token(&reg.vault_id, &initial_cfg.device_id, &reg.auth_token)
-        .await;
-    let cfg = {
-        let _config = st.config_lock.lock().await;
-        let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
-        cfg.sync.enabled = true;
-        cfg.sync.server_url = Some(server_url.clone());
-        cfg.sync.vault_id = Some(reg.vault_id.clone());
-        cfg.sync.key_salt_b64 = Some(reg.key_salt_b64.clone());
-        cfg.sync.auth_token = (!in_store).then(|| reg.auth_token.clone());
-        match save_config(&paths, &cfg) {
-            Ok(()) => cfg,
-            Err(e) => {
-                drop(_config);
-                if in_store {
-                    engine
-                        .rollback_registration_token(&reg.vault_id, &cfg.device_id, prev_token)
-                        .await;
-                }
-                return Err(ApiError::from(e));
-            }
+    // 3. Run token write, `engram.toml` commit, cursor reset, and in-memory key update in one
+    //    spawned task owning `sync_guard` so request cancellation cannot leave the daemon with
+    //    a new config/token paired against a stale cursor or stale key.
+    let st_commit = st.clone();
+    let paths_commit = paths.clone();
+    let server_commit = server_url.clone();
+    let reg_commit = reg.clone();
+    let key_commit = key.clone();
+    let (cfg, _sync_guard) = tokio::spawn(async move {
+        let _config = st_commit.config_lock.lock().await;
+        let cfg = st_commit
+            .sync_engine(paths_commit.clone())
+            .commit_registration(&server_commit, &reg_commit)
+            .await?;
+        if target_changed {
+            let _ = std::fs::remove_file(&paths_commit.sync_state_file);
         }
-    };
-    if target_changed {
-        let _ = std::fs::remove_file(&paths.sync_state_file);
-    }
-    *st.vault_key.lock().await = Some(key.clone());
+        *st_commit.vault_key.lock().await = Some(key_commit);
+        Ok::<_, anyhow::Error>((cfg, sync_guard))
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     let (synced, latest_rev, warning) = match engine.sync_once(&cfg, &key).await {
         Ok(rep) => {
@@ -2565,6 +2617,9 @@ async fn api_add_mount(
     Json(req): Json<AddMountReq>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let _config = st.config_lock.lock().await;
+    let _file_lock = lock_vault_config(&st.vault_root)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (paths, mut cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if !cfg.sources.iter().any(|s| s.path == req.path) {
         cfg.sources.push(SourceMountConfig {
@@ -2720,10 +2775,14 @@ async fn mcp_http_post(
     };
 
     let events = st.events.clone();
+    let space_events = st.events.clone();
     let mut server = McpServer::new(st.vault_root.clone())
         .with_semantic(st.semantic())
         .with_read_observer(Arc::new(move |capture_id: &str, agent: &str| {
             events.emit_agent_read(capture_id, agent);
+        }))
+        .with_space_observer(Arc::new(move || {
+            space_events.emit(DaemonEventKind::SpacesChanged, None);
         }));
     if let Some(agent) = effective_agent {
         server = server.with_agent_name(&agent);
@@ -4283,5 +4342,91 @@ esac
             rows[0]["agent_counts"],
             serde_json::json!({ "claude-code": 1, "codex": 2 })
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_http_space_crud_emits_spaces_changed_sse() {
+        let (_tmp, app, _paths, _state) = test_app_with_state();
+
+        let events = HttpRequest::get("/api/events")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
+
+        let create = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "brain_space_create",
+                "arguments": { "name": "Design Systems", "description": "UI notes" }
+            }
+        });
+        let (st, reply) = send_json(&app, "POST", "/mcp", Some(create)).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "spaces_changed");
+
+        let delete = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "brain_space_delete",
+                "arguments": { "slug": "design-systems" }
+            }
+        });
+        let (st, reply) = send_json(&app, "POST", "/mcp", Some(delete)).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "spaces_changed");
+    }
+
+    #[tokio::test]
+    async fn spaces_notify_requires_loopback_peer_address() {
+        let (_tmp, app, _paths, _state) = test_app_with_state();
+
+        // Missing ConnectInfo fails closed even with localhost Host header.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/spaces/notify")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Non-loopback peer fails closed even with spoofed Host header.
+        let mut remote_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/spaces/notify")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        remote_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo("203.0.113.5:54321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(app.clone().oneshot(remote_req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Loopback peer succeeds and emits spaces_changed.
+        let events = HttpRequest::get("/api/events")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
+
+        let mut local_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/spaces/notify")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        local_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(app.clone().oneshot(local_req).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "spaces_changed");
     }
 }

@@ -15,17 +15,19 @@ RUN_ID=""
 WITH_SYNC=0
 WITH_MACOS=0
 REBUILD=0
+DEV_SPACE="${ENGRAM_DEV_SPACE:-}"
 
 usage() {
     cat >&2 <<'EOF'
 Usage: launch.sh [OPTIONS]
 
 Options:
-  --run-id <id>   Explicit run identifier (default: YYYYMMDD-HHMMSS-<pid>-<rand>)
-  --with-sync     Also launch an isolated engram-server on a second free port
-  --with-macos    Also launch EngramMac pointed at the isolated daemon via ENGRAM_DAEMON_URL
-  --rebuild       Force cargo/swift rebuild even if debug binaries already exist
-  -h, --help      Show this help
+  --run-id <id>       Explicit run identifier (default: YYYYMMDD-HHMMSS-<pid>-<rand>)
+  --with-sync         Also launch an isolated engram-server on a second free port
+  --with-macos        Also launch EngramMac pointed at the isolated daemon via ENGRAM_DAEMON_URL
+  --dev-space <id>    macOS ManagedSpaceID for DevSpace isolation (auto-picks Desktop 3 if available)
+  --rebuild           Force cargo/swift rebuild even if debug binaries already exist
+  -h, --help          Show this help
 EOF
 }
 
@@ -42,6 +44,10 @@ while [[ $# -gt 0 ]]; do
         --with-macos)
             WITH_MACOS=1
             shift
+            ;;
+        --dev-space)
+            DEV_SPACE="${2:-}"
+            shift 2
             ;;
         --rebuild)
             REBUILD=1
@@ -125,8 +131,10 @@ VAULT_DIR="${RUN_DIR}/vault"
 EVIDENCE_DIR="/tmp/engram-verify-evidence/${RUN_ID}"
 STATE_FILE="${RUN_DIR}/state.json"
 DAEMON_LOG="${RUN_DIR}/daemon.log"
+APP_LOG_DIR="${RUN_DIR}/logs"
+KEYCHAIN_FILE="${RUN_DIR}/keychain.json"
 
-mkdir -p "$VAULT_DIR" "$EVIDENCE_DIR"
+mkdir -p "$VAULT_DIR" "$EVIDENCE_DIR" "$APP_LOG_DIR"
 
 SPAWNED_PIDS=()
 cleanup_on_failure() {
@@ -155,8 +163,16 @@ DAEMON_PORT="$(free_port)"
 DAEMON_BIND="127.0.0.1:${DAEMON_PORT}"
 DAEMON_URL="http://${DAEMON_BIND}"
 
+# Never let an inherited ENGRAM_KEYCHAIN_BACKEND=default|macos touch the real macOS Keychain.
+if [[ "${ENGRAM_KEYCHAIN_BACKEND:-}" == "none" ]]; then
+    KEYCHAIN_BACKEND="none"
+else
+    KEYCHAIN_BACKEND="file:${KEYCHAIN_FILE}"
+fi
+
 echo "[launch] Starting isolated engram daemon on $DAEMON_URL" >&2
-"$ENGRAM_BIN" --vault "$VAULT_DIR" daemon --bind "$DAEMON_BIND" >"$DAEMON_LOG" 2>&1 &
+ENGRAM_KEYCHAIN_BACKEND="$KEYCHAIN_BACKEND" \
+    "$ENGRAM_BIN" --vault "$VAULT_DIR" daemon --bind "$DAEMON_BIND" >"$DAEMON_LOG" 2>&1 &
 DAEMON_PID=$!
 SPAWNED_PIDS+=("$DAEMON_PID")
 
@@ -245,10 +261,105 @@ MACOS_PID="null"
 MACOS_LOG="null"
 
 if [[ "$WITH_MACOS" -eq 1 ]]; then
+    DEV_SPACE="$(python3 - "$DEV_SPACE" <<'PY'
+import pathlib, plistlib, sys
+
+MAX_U64 = (1 << 64) - 1
+requested = sys.argv[1].strip()
+p = pathlib.Path.home() / "Library/Preferences/com.apple.spaces.plist"
+if not p.exists():
+    print("[launch] Cannot locate com.apple.spaces.plist to verify an inactive Desktop space; refusing to launch EngramMac on the active desktop.", file=sys.stderr)
+    sys.exit(1)
+
+data = plistlib.loads(p.read_bytes())
+monitors = data.get("SpacesDisplayConfiguration", {}).get("Management Data", {}).get("Monitors", [])
+if not isinstance(monitors, list) or not monitors:
+    print("[launch] com.apple.spaces.plist has no display monitor records; refusing to launch EngramMac.", file=sys.stderr)
+    sys.exit(1)
+
+active_ids = set()
+regular_spaces = []
+desktop3_id = None
+
+def is_valid_space_id(v):
+    return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= MAX_U64
+
+for idx, m in enumerate(monitors):
+    if not isinstance(m, dict):
+        print(f"[launch] Malformed monitor entry {idx} in com.apple.spaces.plist; refusing to launch EngramMac.", file=sys.stderr)
+        sys.exit(1)
+    if "Collapsed Space" in m and "Spaces" not in m and "Current Space" not in m:
+        # Collapsed historical entry for a disconnected display.
+        continue
+    raw_spaces = m.get("Spaces")
+    if not isinstance(raw_spaces, list):
+        print(f"[launch] Display {idx} has missing or malformed Spaces list; refusing to launch EngramMac.", file=sys.stderr)
+        sys.exit(1)
+    cur = m.get("Current Space")
+    cur_id = cur.get("ManagedSpaceID") if isinstance(cur, dict) else None
+    if not is_valid_space_id(cur_id):
+        print(f"[launch] Display {idx} has no valid Current Space.ManagedSpaceID; refusing to launch EngramMac.", file=sys.stderr)
+        sys.exit(1)
+    active_ids.add(cur_id)
+    spaces = [
+        s for s in raw_spaces
+        if isinstance(s, dict) and s.get("type", 0) == 0 and is_valid_space_id(s.get("ManagedSpaceID"))
+    ]
+    if desktop3_id is None and len(spaces) >= 3:
+        desktop3_id = spaces[2]["ManagedSpaceID"]
+    regular_spaces.extend(s["ManagedSpaceID"] for s in spaces)
+
+if not active_ids or not regular_spaces:
+    print("[launch] com.apple.spaces.plist has no active display or regular Desktop spaces; refusing to launch EngramMac.", file=sys.stderr)
+    sys.exit(1)
+
+if requested:
+    if not requested.isdigit():
+        print(f"[launch] Invalid --dev-space value '{requested}' (expected a positive UInt64 ManagedSpaceID).", file=sys.stderr)
+        sys.exit(1)
+    space_id = int(requested)
+    if not (1 <= space_id <= MAX_U64):
+        print(f"[launch] --dev-space value '{requested}' exceeds UInt64 range; refusing to launch EngramMac.", file=sys.stderr)
+        sys.exit(1)
+    if space_id in active_ids:
+        print(f"[launch] Refusing to launch EngramMac on active Desktop space {space_id}; pass an inactive space ID.", file=sys.stderr)
+        sys.exit(1)
+    if space_id not in regular_spaces:
+        print(f"[launch] Desktop space {space_id} does not exist in com.apple.spaces.plist; refusing to launch EngramMac.", file=sys.stderr)
+        sys.exit(1)
+    print(space_id)
+    sys.exit(0)
+
+if desktop3_id is not None and desktop3_id not in active_ids:
+    print(desktop3_id)
+    sys.exit(0)
+
+for sid in regular_spaces:
+    if sid not in active_ids:
+        print(sid)
+        sys.exit(0)
+
+print("[launch] No inactive Desktop space is available; refusing to launch EngramMac on the active desktop with global hotkeys. Add a second Desktop space and retry.", file=sys.stderr)
+sys.exit(1)
+PY
+)"
+    if [[ ! "$DEV_SPACE" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[launch] Failed to resolve a valid inactive ENGRAM_DEV_SPACE." >&2
+        exit 1
+    fi
     MACOS_LOG_PATH="${RUN_DIR}/macos.log"
-    echo "[launch] Starting EngramMac pointed at $DAEMON_URL" >&2
-    ENGRAM_DAEMON_URL="$DAEMON_URL" \
-    ENGRAM_BIN="$ENGRAM_BIN" \
+    echo "[launch] Starting EngramMac pointed at $DAEMON_URL (dev_space=$DEV_SPACE)" >&2
+    env \
+        ENGRAM_DAEMON_URL="$DAEMON_URL" \
+        ENGRAM_BIN="$ENGRAM_BIN" \
+        ENGRAM_LOG_DIR="$APP_LOG_DIR" \
+        ENGRAM_KEYCHAIN_BACKEND="$KEYCHAIN_BACKEND" \
+        ENGRAM_DEV_SPACE="$DEV_SPACE" \
+        ${ENGRAM_DEV_ONBOARDING:+ENGRAM_DEV_ONBOARDING="$ENGRAM_DEV_ONBOARDING"} \
+        ${ENGRAM_DEV_SETTINGS:+ENGRAM_DEV_SETTINGS="$ENGRAM_DEV_SETTINGS"} \
+        ${ENGRAM_DEV_CAPTURE:+ENGRAM_DEV_CAPTURE="$ENGRAM_DEV_CAPTURE"} \
+        ${ENGRAM_START_TAB:+ENGRAM_START_TAB="$ENGRAM_START_TAB"} \
+        ENGRAM_SKIP_ONBOARDING="${ENGRAM_SKIP_ONBOARDING:-1}" \
         "$MACOS_BIN" >"$MACOS_LOG_PATH" 2>&1 &
     MACOS_PID_NUM=$!
     SPAWNED_PIDS+=("$MACOS_PID_NUM")

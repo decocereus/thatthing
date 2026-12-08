@@ -397,6 +397,9 @@ private struct AgentsPane: View {
                     trailing(for: row)
                 }
             }
+            T3CodeSetupRow(client: client, harnesses: $harnesses) { message, ok in
+                app.show(message, dot: ok ? Palette.ok : nil)
+            }
             if unattributedReads > 0 {
                 SettingRow(
                     title: "Unattributed reads",
@@ -452,7 +455,7 @@ private struct AgentsPane: View {
     private var rows: [AgentRow] {
         let scanned = client.scan?.harnesses ?? []
         let order = AgentCatalog.supported.map(\.slug)
-        var rows = scanned
+        return scanned
             .sorted { a, b in
                 if a.detected != b.detected { return a.detected }
                 return (order.firstIndex(of: a.slug) ?? 99) < (order.firstIndex(of: b.slug) ?? 99)
@@ -467,14 +470,6 @@ private struct AgentsPane: View {
                     detail: detail(report: report, status: status)
                 )
             }
-        if let t3 = harnesses.first(where: { $0.id == "t3-code" }) {
-            rows.append(AgentRow(
-                id: "t3-code", name: t3.name.isEmpty ? "T3 Code" : t3.name,
-                detected: t3.installed, connected: t3.installed, usesMcp: false,
-                detail: t3.installed ? "Threads can be started from Ask" : "Not found on this Mac"
-            ))
-        }
-        return rows
     }
 
     private func detail(report: HarnessReport, status: HarnessStatus?) -> String {
@@ -565,6 +560,149 @@ private struct AgentsPane: View {
           }
         }
         """
+    }
+}
+
+/// Shared T3 Code connection row used in Settings → Agents and Onboarding Step 4.
+/// Detects `/Applications/T3 Code*.app` and lets the user paste or clear `t3_code_mcp_url`.
+struct T3CodeSetupRow: View {
+    @ObservedObject var client: DaemonClient
+    @Binding var harnesses: [HarnessStatus]
+    var onFeedback: ((String, Bool) -> Void)? = nil
+
+    @State private var editing = false
+    @State private var urlDraft = ""
+    @State private var configuredURL: String?
+    @State private var saving = false
+    @State private var error: String?
+
+    private var status: HarnessStatus? { harnesses.first { $0.id == "t3-code" } }
+    private var appPresent: Bool { T3CodeApp.isInstalledOnMac }
+    private var hasSavedURL: Bool { configuredURL?.isEmpty == false }
+    private var isConfigured: Bool { status?.installed == true || hasSavedURL }
+    private var canSaveURL: Bool {
+        !urlDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !saving
+    }
+
+    private var detail: String {
+        if saving {
+            return "Checking connection…"
+        }
+        if let status, status.installed {
+            let viaEnv = !hasSavedURL
+            if status.authState == "authenticated" {
+                return viaEnv
+                    ? "Connected via environment · Threads can be started from Ask"
+                    : "Connected · Threads can be started from Ask"
+            }
+            if let note = status.authDetail, !note.isEmpty {
+                return viaEnv ? "Configured via environment · \(note)" : "Configured · \(note)"
+            }
+            return viaEnv
+                ? "Configured via environment · Threads can be started from Ask"
+                : "Configured · Threads can be started from Ask"
+        }
+        if appPresent {
+            return "Found on this Mac · Paste its MCP URL to start threads from Ask"
+        }
+        return "Not found on this Mac"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(title: "T3 Code", detail: detail) {
+                if saving {
+                    ProgressView().controlSize(.small)
+                } else if isConfigured {
+                    Button(editing ? "Close" : "Edit") {
+                        error = nil
+                        editing.toggle()
+                    }
+                    .buttonStyle(.outlineSmall)
+                } else {
+                    Button(editing ? "Close" : (appPresent ? "Connect" : "Set URL")) {
+                        error = nil
+                        editing.toggle()
+                    }
+                    .buttonStyle(.outlineSmall)
+                }
+            }
+            if editing {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("T3 Code MCP URL").textStyle(.secondary, Palette.text2)
+                    TextField("http://127.0.0.1:3773/mcp", text: $urlDraft)
+                        .textFieldStyle(.plain)
+                        .textStyle(.body)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .ringed(Palette.panel, radius: 8, ring: Palette.line2)
+                        .onSubmit {
+                            if canSaveURL { save(url: urlDraft) }
+                        }
+                    HStack(spacing: 8) {
+                        Button("Save") { save(url: urlDraft) }
+                            .buttonStyle(.primarySmall)
+                            .disabled(!canSaveURL)
+                        if hasSavedURL {
+                            Button("Clear saved URL") { save(url: "") }
+                                .buttonStyle(.outlineSmall)
+                                .disabled(saving)
+                        }
+                        Button("Cancel") {
+                            urlDraft = configuredURL ?? ""
+                            error = nil
+                            editing = false
+                        }
+                        .buttonStyle(.outlineSmall)
+                    }
+                    if let error {
+                        Text(error).textStyle(.secondary, Palette.accent)
+                    }
+                }
+                .padding(.bottom, 14)
+            }
+        }
+        .task { await loadConfiguredURL() }
+    }
+
+    private func loadConfiguredURL() async {
+        guard let url = (try? await client.fetchSettings())?.agentBridge.t3CodeMcpURL else { return }
+        configuredURL = url
+        if !editing { urlDraft = url }
+    }
+
+    private func save(url raw: String) {
+        guard !saving else { return }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                let updated = try await client.patchAgentBridge(t3CodeMcpURL: trimmed)
+                configuredURL = updated.agentBridge.t3CodeMcpURL
+                urlDraft = configuredURL ?? ""
+                harnesses.removeAll { $0.id == "t3-code" }
+                let rechecked = try? await client.fetchHarnessStatus(recheck: true)
+                if let rechecked {
+                    harnesses = rechecked
+                }
+                editing = false
+                let stillActiveFromEnv = rechecked?.first { $0.id == "t3-code" }?.installed == true
+                let msg: String
+                if trimmed.isEmpty {
+                    msg = stillActiveFromEnv
+                        ? "Cleared saved URL · still active via ENGRAM_T3_MCP_URL"
+                        : "Cleared T3 Code MCP URL"
+                } else {
+                    msg = "Saved T3 Code MCP URL"
+                }
+                onFeedback?(msg, true)
+            } catch {
+                self.error = error.localizedDescription
+                onFeedback?("Couldn't update T3 Code. \(error.localizedDescription)", false)
+            }
+        }
     }
 }
 
@@ -917,10 +1055,19 @@ private struct AboutPane: View {
             .padding(.bottom, 18)
             SettingRow(title: "App") { RowValue(AppVersion.display) }
             SettingRow(title: "Engine") { RowValue(client.status.map { "engram \($0.version)" } ?? "Not running") }
+            SettingRow(title: "Diagnostics", detail: "~/Library/Logs/Engram · daemon.log and app.jsonl") {
+                Button("Show logs") { openLogs() }.buttonStyle(.outlineSmall)
+            }
             SettingRow(title: "Typefaces", detail: "Geist and Bricolage Grotesque, SIL Open Font License") {
                 Button("Licenses") { openLicenses() }.buttonStyle(.outlineSmall)
             }
         }
+    }
+
+    private func openLogs() {
+        let dir = Diagnostics.logDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     private func openLicenses() {

@@ -32,6 +32,7 @@ final class DaemonClient: ObservableObject {
     @Published private(set) var revision: Int = 0
 
     private var daemonProcess: Process?
+    private var daemonLogSink: Diagnostics.DaemonLogSink?
     private var eventStreamTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var ocrAttachTasks: [UUID: Task<Void, Never>] = [:]
@@ -93,23 +94,32 @@ final class DaemonClient: ObservableObject {
         let process = Process()
         process.executableURL = binary
         process.arguments = ["daemon"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        let logSink = Diagnostics.makeDaemonLogSink()
+        process.standardOutput = logSink.pipe
+        process.standardError = logSink.pipe
         do {
             try process.run()
+            logSink.closeParentWriteHandle()
+            daemonLogSink = logSink
             daemonProcess = process
+            Diagnostics.log("daemon_spawned", fields: ["pid": "\(process.processIdentifier)", "binary": binary.lastPathComponent])
         } catch {
+            logSink.close()
+            let ns = error as NSError
             lastError = "Could not launch the Engram daemon: \(error.localizedDescription)"
+            Diagnostics.log("daemon_spawn_failed", level: "error", fields: ["error_kind": "\(ns.domain):\(ns.code)"])
             return
         }
         for _ in 0..<30 {
             try? await Task.sleep(for: .milliseconds(150))
             if await checkHealth() {
+                Diagnostics.log("daemon_ready", fields: ["url": baseURL.absoluteString])
                 await refreshAll()
                 return
             }
         }
         lastError = "The Engram daemon started but did not answer on \(baseURL.absoluteString)."
+        Diagnostics.log("daemon_health_timeout", level: "error", fields: ["url": baseURL.absoluteString])
     }
 
     func stopManagedDaemon() {
@@ -123,6 +133,8 @@ final class DaemonClient: ObservableObject {
         ocrAttachTasks.removeAll()
         daemonProcess?.terminate()
         daemonProcess = nil
+        daemonLogSink?.close()
+        daemonLogSink = nil
     }
 
     /// Looks in the app bundle, then a dev checkout's `target/` above the executable
@@ -464,10 +476,29 @@ final class DaemonClient: ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let started = ContinuousClock.now
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            if !(error is CancellationError), path != "api/health" {
+                let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
+                let ns = error as NSError
+                Diagnostics.log("http_transport_error", level: "error", fields: [
+                    "method": method, "path": path, "ms": "\(ms)", "error_kind": "\(ns.domain):\(ns.code)",
+                ])
+            }
+            throw error
+        }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
-            throw DaemonError(status: code, message: Self.errorMessage(in: data))
+            let msg = Self.errorMessage(in: data)
+            let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
+            Diagnostics.log("http_error", level: "error", fields: [
+                "method": method, "path": path, "status": "\(code)", "ms": "\(ms)", "error_kind": "http_\(code)",
+            ])
+            throw DaemonError(status: code, message: msg)
         }
         return data
     }

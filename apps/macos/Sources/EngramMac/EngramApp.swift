@@ -37,6 +37,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private(set) var captureShortcutConflict = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Diagnostics.log("app_launched", fields: [
+            "version": AppVersion.display,
+            "dev_space": DevSpace.isOn ? "1" : "0",
+        ])
         Typeface.registerBundledFonts()
         NSApp.applicationIconImage = OrbitMark.appIconImage()
         app.applyTheme()
@@ -140,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             captureShortcutConflict = false
         } else {
             captureShortcutConflict = true
+            Diagnostics.log("hotkey_conflict", level: "warn", fields: ["shortcut": shortcut.display])
             if shortcut != .captureFallback, hotkeys.register("capture", .captureFallback, handler: handler) {
                 activeCaptureShortcut = .captureFallback
             }

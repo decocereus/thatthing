@@ -149,16 +149,24 @@ impl SecretStore {
     }
 
     /// Move a plaintext `sync.auth_token` out of `engram.toml` into this store. Returns whether it
-    /// moved. The token is removed from `engram.toml` only after the store has it.
+    /// moved. The token is removed from `engram.toml` only after the store has it, under the
+    /// cross-process config lock after reloading the latest `engram.toml`.
     pub fn migrate_legacy_sync_token(&self, paths: &VaultPaths, cfg: &mut EngramConfig) -> Result<bool> {
-        let (Some(vault), Some(token)) = (cfg.sync.vault_id.clone(), cfg.sync.auth_token.clone()) else {
-            return Ok(false);
-        };
-        if !self.store_sync_token(&vault, &cfg.device_id, &token)? {
+        if cfg.sync.vault_id.is_none() || cfg.sync.auth_token.is_none() {
             return Ok(false);
         }
-        cfg.sync.auth_token = None;
-        save_config(paths, cfg)?;
+        let _file_lock = crate::lock_config(paths)?;
+        let mut latest = crate::load_config(paths)?;
+        let (Some(vault), Some(token)) = (latest.sync.vault_id.clone(), latest.sync.auth_token.clone()) else {
+            *cfg = latest;
+            return Ok(false);
+        };
+        if !self.store_sync_token(&vault, &latest.device_id, &token)? {
+            return Ok(false);
+        }
+        latest.sync.auth_token = None;
+        save_config(paths, &latest)?;
+        *cfg = latest;
         Ok(true)
     }
 }

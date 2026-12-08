@@ -67,13 +67,6 @@ impl SyncEngine {
         &self.secrets
     }
 
-    /// The bearer token for `cfg`: the secret store first, then a legacy `sync.auth_token`.
-    async fn resolve_token(&self, cfg: &EngramConfig) -> Option<String> {
-        let secrets = self.secrets.clone();
-        let cfg = cfg.clone();
-        tokio::task::spawn_blocking(move || secrets.resolve_sync_token(&cfg)).await.ok().flatten()
-    }
-
     pub fn load_state(&self) -> LocalSyncState {
         fs::read_to_string(&self.paths.sync_state_file)
             .ok()
@@ -160,53 +153,55 @@ impl SyncEngine {
         Ok(resp.json().await?)
     }
 
-    /// Store `reg.auth_token` in the secret store (when enabled), returning whether it was stored
-    /// there and the previous stored token (if any) so callers can roll back on a later error.
-    pub async fn store_registration_token(
+    /// Atomically commit a completed registration under `<vault>/.engram/config.lock` inside a
+    /// single blocking task so caller cancellation can never drop the lock while a Keychain write,
+    /// `engram.toml` save, or Keychain rollback is still in flight.
+    pub async fn commit_registration(
         &self,
-        vault_id: &str,
-        device_id: &str,
-        token: &str,
-    ) -> (bool, Option<String>) {
+        server_url: &str,
+        reg: &RegisterDeviceResponse,
+    ) -> Result<EngramConfig> {
+        let paths = self.paths.clone();
         let secrets = self.secrets.clone();
-        let (vault, device, tok) = (vault_id.to_string(), device_id.to_string(), token.to_string());
-        let res = tokio::task::spawn_blocking(move || {
-            let prev = secrets.load_sync_token(&vault, &device).ok().flatten();
-            let stored = secrets.store_sync_token(&vault, &device, &tok)?;
-            Ok::<_, anyhow::Error>((stored, prev))
-        })
-        .await;
-        match res {
-            Ok(Ok((stored, prev))) => (stored, prev),
-            Ok(Err(e)) => {
-                tracing::warn!("keeping the sync token in engram.toml: {e:#}");
-                (false, None)
-            }
-            Err(e) => {
-                tracing::warn!("secret store task failed, keeping token in engram.toml: {e}");
-                (false, None)
-            }
-        }
-    }
+        let server_str = server_url.trim_end_matches('/').to_string();
+        let vault_id = reg.vault_id.clone();
+        let key_salt = reg.key_salt_b64.clone();
+        let auth_token = reg.auth_token.clone();
 
-    /// Restore or remove the token stored for `(vault_id, device_id)` after a failed `save_config`.
-    pub async fn rollback_registration_token(
-        &self,
-        vault_id: &str,
-        device_id: &str,
-        prev_token: Option<String>,
-    ) {
-        let secrets = self.secrets.clone();
-        let (vault, device) = (vault_id.to_string(), device_id.to_string());
-        let _ = tokio::task::spawn_blocking(move || match prev_token {
-            Some(old) => {
-                let _ = secrets.store_sync_token(&vault, &device, &old);
+        tokio::task::spawn_blocking(move || -> Result<EngramConfig> {
+            let _file_lock = engram_core::lock_config(&paths)?;
+            let (_, mut latest) = engram_core::load_or_init_config(&paths.root)?;
+            let device_id = latest.device_id.clone();
+            let prev_token = secrets.load_sync_token(&vault_id, &device_id).ok().flatten();
+            let in_store = match secrets.store_sync_token(&vault_id, &device_id, &auth_token) {
+                Ok(stored) => stored,
+                Err(e) => {
+                    tracing::warn!("keeping the sync token in engram.toml: {e:#}");
+                    false
+                }
+            };
+            latest.sync.enabled = true;
+            latest.sync.server_url = Some(server_str);
+            latest.sync.vault_id = Some(vault_id.clone());
+            latest.sync.key_salt_b64 = Some(key_salt);
+            latest.sync.auth_token = (!in_store).then_some(auth_token);
+            if let Err(e) = save_config(&paths, &latest) {
+                if in_store {
+                    match prev_token {
+                        Some(old) => {
+                            let _ = secrets.store_sync_token(&vault_id, &device_id, &old);
+                        }
+                        None => {
+                            let _ = secrets.delete_sync_token(&vault_id, &device_id);
+                        }
+                    }
+                }
+                return Err(e);
             }
-            None => {
-                let _ = secrets.delete_sync_token(&vault, &device);
-            }
+            Ok(latest)
         })
-        .await;
+        .await
+        .context("registration commit task failed")?
     }
 
     /// Register this device against a sync server and persist vault_id/salt in `engram.toml`.
@@ -221,21 +216,8 @@ impl SyncEngine {
     ) -> Result<RegisterDeviceResponse> {
         let base = server_url.trim_end_matches('/');
         let reg = self.request_registration(cfg, base, vault_id_override, false).await?;
-        let (in_store, prev_token) = self
-            .store_registration_token(&reg.vault_id, &cfg.device_id, &reg.auth_token)
-            .await;
-        cfg.sync.enabled = true;
-        cfg.sync.server_url = Some(base.to_string());
-        cfg.sync.vault_id = Some(reg.vault_id.clone());
-        cfg.sync.key_salt_b64 = Some(reg.key_salt_b64.clone());
-        cfg.sync.auth_token = (!in_store).then(|| reg.auth_token.clone());
-        if let Err(e) = save_config(&self.paths, cfg) {
-            if in_store {
-                self.rollback_registration_token(&reg.vault_id, &cfg.device_id, prev_token)
-                    .await;
-            }
-            return Err(e);
-        }
+        let latest = self.commit_registration(base, &reg).await?;
+        *cfg = latest;
         Ok(reg)
     }
 
@@ -276,22 +258,49 @@ impl SyncEngine {
         vault_key: &VaultKey,
     ) -> Result<SyncCycleReport> {
         let _sync_lock = self.acquire_sync_lock().await?;
-        let server_url = cfg
-            .sync
-            .server_url
-            .as_deref()
-            .context("sync.server_url is not configured (run `engram login` first)")?
-            .trim_end_matches('/');
-        let token = self
-            .resolve_token(cfg)
-            .await
-            .context("the sync token is missing (run `engram login` first)")?;
+        // Snapshot the sync target and its credential together under `config.lock`, and ensure
+        // the caller's config/vault_key still match what is on disk so a concurrent registration
+        // to another server can never pair server B's bearer token with server A's URL.
+        let snapshot_paths = self.paths.clone();
+        let snapshot_secrets = self.secrets.clone();
+        let expected_cfg = cfg.clone();
+        let (server_url, vault_id, token) = tokio::task::spawn_blocking(move || -> Result<(String, String, String)> {
+            let _file_lock = engram_core::lock_config(&snapshot_paths)?;
+            let latest = if snapshot_paths.config_file.exists() {
+                engram_core::load_config(&snapshot_paths)?
+            } else {
+                expected_cfg.clone()
+            };
+            let norm = |u: Option<&str>| u.map(|s| s.trim_end_matches('/').to_string());
+            if latest.device_id != expected_cfg.device_id
+                || norm(latest.sync.server_url.as_deref()) != norm(expected_cfg.sync.server_url.as_deref())
+                || latest.sync.vault_id != expected_cfg.sync.vault_id
+                || latest.sync.key_salt_b64 != expected_cfg.sync.key_salt_b64
+            {
+                anyhow::bail!("sync target changed on disk; retry sync with the updated configuration");
+            }
+            let server_url = latest
+                .sync
+                .server_url
+                .as_deref()
+                .context("sync.server_url is not configured (run `engram login` first)")?
+                .trim_end_matches('/')
+                .to_string();
+            let vault_id = latest
+                .sync
+                .vault_id
+                .clone()
+                .context("sync.vault_id is missing")?;
+            let token = snapshot_secrets
+                .resolve_sync_token(&latest)
+                .context("the sync token is missing (run `engram login` first)")?;
+            Ok((server_url, vault_id, token))
+        })
+        .await
+        .context("sync credential snapshot task failed")??;
+        let server_url = server_url.as_str();
+        let vault_id = vault_id.as_str();
         let token = token.as_str();
-        let vault_id = cfg
-            .sync
-            .vault_id
-            .as_deref()
-            .context("sync.vault_id is missing")?;
 
         let mut state = self.load_state();
         let mut report = SyncCycleReport {
@@ -1409,5 +1418,23 @@ mod tests {
         store.delete_sync_token(&reg_a.vault_id, &cfg_a.device_id).unwrap();
         let err = sync_a.sync_once(&cfg_a, &key_a).await.unwrap_err().to_string();
         assert!(err.contains("sync token is missing"), "{err}");
+
+        // If another registration retargets the vault to server B (same vault_id/device_id),
+        // a sync holding server A's stale config refuses to run instead of sending B's token to A.
+        let server_b_tmp = TempDir::new().unwrap();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url_b = format!("http://{}", listener_b.local_addr().unwrap());
+        let state_b = build_state_from_env(server_b_tmp.path().to_path_buf(), base_url_b.clone()).await.unwrap();
+        let router_b = build_router(state_b);
+        tokio::spawn(async move { axum::serve(listener_b, router_b).await.unwrap() });
+
+        let stale_cfg_a = cfg_a.clone();
+        let mut updated_cfg_a = cfg_a.clone();
+        let _reg_b2 = sync_a
+            .register_device(&mut updated_cfg_a, &base_url_b, Some(reg_a.vault_id.clone()))
+            .await
+            .unwrap();
+        let err = sync_a.sync_once(&stale_cfg_a, &key_a).await.unwrap_err().to_string();
+        assert!(err.contains("sync target changed"), "{err}");
     }
 }

@@ -427,9 +427,15 @@ private struct AgentsStep: View {
     @ObservedObject var client: DaemonClient
     let next: () -> Void
     @State private var chosen: Set<String> = []
+    @State private var harnesses: [HarnessStatus] = []
+    @State private var sawT3Code = false
     @State private var seeded = false
     @State private var busy = false
     @State private var failed: [String] = []
+
+    private var showT3Code: Bool {
+        sawT3Code || T3CodeApp.isInstalledOnMac || harnesses.first(where: { $0.id == "t3-code" })?.installed == true
+    }
 
     private var found: [HarnessReport] {
         let order = AgentCatalog.supported.map(\.slug)
@@ -449,7 +455,10 @@ private struct AgentsStep: View {
                                 .disabled(agent.isEngramConnected)
                         }
                     }
-                    if found.isEmpty {
+                    if showT3Code {
+                        T3CodeSetupRow(client: client, harnesses: $harnesses)
+                    }
+                    if found.isEmpty && !showT3Code {
                         Text(client.scan == nil ? "Looking for agents…" : "No agents found. You can connect one later in Settings.")
                             .textStyle(.body, Palette.text2)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -476,7 +485,14 @@ private struct AgentsStep: View {
         }
         .task {
             if client.scan == nil { await client.fetchScan() }
+            harnesses = (try? await client.fetchHarnessStatus(recheck: false)) ?? []
+            if harnesses.first(where: { $0.id == "t3-code" })?.installed == true {
+                sawT3Code = true
+            }
             seed()
+        }
+        .onChange(of: harnesses.first(where: { $0.id == "t3-code" })?.installed) { _, installed in
+            if installed == true { sawT3Code = true }
         }
         .onChange(of: client.scan) { _, _ in seed() }
     }

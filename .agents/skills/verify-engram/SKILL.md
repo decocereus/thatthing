@@ -5,12 +5,16 @@ description: "Drive and prove real user-facing behavior of Engram — its local 
 
 # Verify Engram
 
-Engram is a local-first Second Brain with a single Rust binary (`engram`: CLI, local HTTP daemon, and stdio/HTTP MCP server), an optional E2EE sync server (`engram-server`), and a native macOS SwiftUI + AppKit app (`EngramMac`: 3-column Reader & Inspector plus floating `⌥⌘E` Capture and `⌥⌘K` Recall HUDs).
+Engram is a local-first Second Brain with a single Rust binary (`engram`: CLI, local HTTP daemon, and stdio/HTTP MCP server), an optional E2EE sync server (`engram-server`), and a native macOS SwiftUI + AppKit app (`EngramMac`: Graphite Quiet UI with Ask, Brain 3D point cloud, Library + ItemCard, Quick Capture floating HUD with live `/api/classify/preview`, Settings, and 5-step Onboarding).
+
+**Baseline automated checks (run before live verification):**
+- `ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets`
+- `cd apps/macos && xcrun swift test` (unit tests for `AnswerParser`, `AnswerInline`, `CaptureModel`, `ModelsBrain`, and `Diagnostics`)
 
 **Primary verification surface:** the live `engram daemon` HTTP API + `engram` CLI + MCP server (stdio & Streamable HTTP `/mcp`) backed by real Markdown files and SQLite FTS5 on disk.
-**Secondary surfaces:** `engram-server` E2EE two-device sync and the native `EngramMac` SwiftUI window/HUDs pointed at the isolated daemon via `ENGRAM_DAEMON_URL`.
+**Secondary surfaces:** `engram-server` E2EE two-device sync and the native `EngramMac` SwiftUI window/HUDs pointed at the isolated daemon via `ENGRAM_DAEMON_URL`, isolated on Desktop 3 via `ENGRAM_DEV_SPACE` and writing logs to `ENGRAM_LOG_DIR`.
 
-> **Hard isolation rule:** A live user `engram daemon` (port `47821`, vault `~/Engram`) and/or `Engram.app` may already be running on this Mac. NEVER touch `~/Engram`, NEVER bind `47821` or `47890`, and NEVER run `pkill` or `killall`. Every verification run uses its own disposable vault under `/tmp/engram-verify-run-<run-id>/vault`, ephemeral `127.0.0.1` ports, and exact PID tracking in `state.json`.
+> **Hard isolation rule:** A live user `engram daemon` (port `47821`, vault `~/Engram`) and/or `/Applications/Engram.app` may already be running on this Mac. NEVER touch `~/Engram`, `~/Library/Logs/Engram`, the real macOS Keychain (`ai.engram.sync`), port `47821` or `47890`, or the user's active Desktop Space, and NEVER run `pkill` or `killall`. Every verification run uses its own disposable vault under `/tmp/engram-verify-run-<run-id>/vault`, `ENGRAM_LOG_DIR` inside the run dir, `ENGRAM_KEYCHAIN_BACKEND=file:...` or `none`, ephemeral `127.0.0.1` ports, `ENGRAM_DEV_SPACE` (Desktop 3), and exact PID tracking in `state.json`.
 
 Before driving a feature, read [`features/README.md`](./features/README.md) and open the matching feature recipe.
 
@@ -152,15 +156,9 @@ sqlite3 -header -column "$VAULT_DIR/.engram/index.sqlite" \
 
 ### 5. Native macOS App (`EngramMac`)
 
-Launch with `--with-macos`. Drive menu actions via AppleScript / System Events (e.g., `File -> Quick Capture`, `File -> Instant Recall`, `Edit -> Find`) or global hotkeys (`⌥⌘E`, `⌥⌘K`) when Accessibility permission is granted, and capture live window screenshots by exact PID using [`scripts/window-screenshot.sh`](./scripts/window-screenshot.sh):
+Launch with `--with-macos` (auto-isolates on Desktop 3 via `ENGRAM_DEV_SPACE`, routes logs to `$RUN_DIR/logs` via `ENGRAM_LOG_DIR`, and skips Dock icon, menu bar item, and global shortcuts). Use dev hooks (`ENGRAM_START_TAB=ask|brain|library`, `ENGRAM_DEV_SETTINGS=general|capture|agents|sync|vault|updates|about`, `ENGRAM_DEV_CAPTURE=1`, `ENGRAM_DEV_ONBOARDING=0..5`) to open specific surfaces cleanly without touching the user's active desktop, and inspect `$RUN_DIR/logs/app.jsonl` + `$RUN_DIR/macos.log` for zero errors.
 
-```bash
-# Dashboard main window
-.agents/skills/verify-engram/scripts/window-screenshot.sh "$MACOS_PID" "$EVIDENCE_DIR/macos-dashboard.png" --main
-
-# Floating Quick Capture / Instant Recall HUD panel
-.agents/skills/verify-engram/scripts/window-screenshot.sh "$MACOS_PID" "$EVIDENCE_DIR/macos-hud.png" --floating
-```
+For live dogfooding diagnostics on the user's real installation, inspect `~/Library/Logs/Engram/daemon.log` and `~/Library/Logs/Engram/app.jsonl` (read-only).
 
 ## Evidence
 

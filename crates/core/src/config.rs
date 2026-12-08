@@ -215,6 +215,27 @@ pub fn load_or_init_config(vault_root: impl AsRef<Path>) -> Result<(VaultPaths, 
     }
 }
 
+pub struct ConfigFileLock(#[allow(dead_code)] fs::File);
+
+/// Wait for an exclusive cross-process OS lock on `<vault>/.engram/config.lock`.
+/// Hold this around any read-modify-write of `engram.toml` so the daemon, CLI, and stdio MCP
+/// never clobber each other's writes.
+pub fn lock_config(paths: &VaultPaths) -> Result<ConfigFileLock> {
+    fs::create_dir_all(&paths.local_state_dir)
+        .with_context(|| format!("failed to create {}", paths.local_state_dir.display()))?;
+    let path = paths.local_state_dir.join("config.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("failed to lock {}", path.display()))?;
+    Ok(ConfigFileLock(file))
+}
+
 pub fn save_config(paths: &VaultPaths, cfg: &EngramConfig) -> Result<()> {
     paths.ensure_dirs()?;
     let serialized = toml::to_string_pretty(cfg)?;
@@ -290,5 +311,28 @@ mod tests {
         let partial = load_config(&paths).unwrap();
         assert_eq!(partial.agent_bridge.default_harness.as_deref(), Some("codex"));
         assert_eq!(partial.agent_bridge.probe_timeout_secs, 5);
+    }
+
+    #[test]
+    fn lock_config_serializes_concurrent_writers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = VaultPaths::from_root(tmp.path());
+        let guard = lock_config(&paths).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let paths_clone = paths.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard2 = lock_config(&paths_clone).unwrap();
+            tx.send(()).unwrap();
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "second locker must block while first holds config.lock"
+        );
+        drop(guard);
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("second locker should proceed after release");
+        handle.join().unwrap();
     }
 }

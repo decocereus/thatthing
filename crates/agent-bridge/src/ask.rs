@@ -79,7 +79,7 @@ const ALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__engram__brain_search,mcp__engram__b
 
 /// Engram write MCP tools and built-in write/shell tools explicitly denied during Ask, even if
 /// previously approved in the user's Claude Code settings.
-const DISALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,Bash,Edit,Write,NotebookEdit";
+const DISALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,mcp__engram__brain_unlink,mcp__engram__brain_space_create,mcp__engram__brain_space_delete,Bash,Edit,Write,NotebookEdit";
 
 /// Ephemeral `0600` JSON file holding only the Ask-scoped Engram MCP config so bearer tokens
 /// never appear in argv and `--strict-mcp-config` excludes all other MCP servers.

@@ -19,8 +19,8 @@ pub use captures::{
     write_capture_with_status, OCR_HEADING,
 };
 pub use config::{
-    default_spaces, default_vault_dir, init_vault, load_config, load_or_init_config, save_config,
-    VaultPaths,
+    default_spaces, default_vault_dir, init_vault, load_config, load_or_init_config, lock_config,
+    save_config, ConfigFileLock, VaultPaths,
 };
 pub use keychain::{
     delete_sync_token, load_sync_token, resolve_sync_token, store_sync_token, SecretStore, KEYCHAIN_BACKEND_ENV,

@@ -105,10 +105,16 @@ extension DaemonClient {
         return response
     }
 
-    /// `defaultHarness` is a bridge id ("claude", "codex", "t3-code"); an empty string clears it.
+    /// `defaultHarness` is a bridge id ("claude", "codex", "opencode", "t3-code"); an empty string clears it.
     @discardableResult
     func patchAgentBridge(defaultHarness: String) async throws -> SettingsResponse {
         try decode(await send("PATCH", "api/config/agent-bridge", body: ["default_harness": defaultHarness]))
+    }
+
+    /// Sets or clears T3 Code's Streamable HTTP MCP URL (`""` clears it).
+    @discardableResult
+    func patchAgentBridge(t3CodeMcpURL: String) async throws -> SettingsResponse {
+        try decode(await send("PATCH", "api/config/agent-bridge", body: ["t3_code_mcp_url": t3CodeMcpURL]))
     }
 
     /// Turns on end-to-end encrypted sync with a relay. The passphrase derives the vault key on this Mac.

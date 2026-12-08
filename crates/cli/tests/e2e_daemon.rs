@@ -1698,3 +1698,64 @@ async fn live_stdio_mcp_brain_get_emits_agent_read_sse_event() {
     assert_eq!(rows[0]["agent_reads"].as_u64(), Some(1));
     assert_eq!(rows[0]["agent_counts"], json!({ "claude-code": 1 }));
 }
+
+#[tokio::test]
+async fn live_stdio_mcp_space_crud_emits_spaces_changed_sse() {
+    use std::io::Write;
+
+    let vault = TempDir::new().expect("temp vault");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
+
+    let mut events = EventStream::open(&base).await;
+    events.expect_next("connected", None, Duration::from_secs(5)).await;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_engram"))
+        .arg("--vault")
+        .arg(vault.path())
+        .arg("mcp")
+        .env_remove("ENGRAM_DAEMON_URL")
+        .env("ENGRAM_KEYCHAIN_BACKEND", "none")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn engram mcp");
+
+    {
+        let mut stdin = child.stdin.take().expect("mcp stdin");
+        let create = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "brain_space_create", "arguments": { "name": "Temp Space" } }
+        });
+        let delete = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "brain_space_delete", "arguments": { "slug": "temp-space" } }
+        });
+        writeln!(stdin, "{create}").expect("write create");
+        writeln!(stdin, "{delete}").expect("write delete");
+    }
+
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().expect("wait mcp"))
+        .await
+        .expect("join mcp");
+    assert!(
+        output.status.success(),
+        "engram mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    events
+        .expect_next("spaces_changed", None, Duration::from_secs(5))
+        .await;
+    events
+        .expect_next("spaces_changed", None, Duration::from_secs(5))
+        .await;
+}
