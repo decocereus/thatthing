@@ -27,7 +27,7 @@ final class CaptureModel: ObservableObject {
     @Published var text = "" { didSet { if text != oldValue { textChanged(old: oldValue) } } }
     @Published var link: CaptureLinkCard?
     @Published var image: CaptureImageCard?
-    @Published var highlight: String?
+    @Published var highlight: String? { didSet { if highlight != oldValue { refile() } } }
     @Published var view: View = .compose
     @Published var isSaving = false
     @Published var error: String?
@@ -42,7 +42,33 @@ final class CaptureModel: ObservableObject {
     private var extractTask: Task<Void, Never>?
     private var ocrTask: Task<String?, Never>?
     private var labelTask: Task<Void, Never>?
+    private var classifyTask: Task<Void, Never>?
+    /// The daemon's guess for `classifiedInput`. Kept until the next answer so the label never flickers.
+    private var classified: ClassifyPreviewResponse?
+    private var classifiedInput: ClassifyInput?
     private var extractionTarget: (pid: pid_t, bundleID: String?)?
+
+    /// What the live guess is computed from. Requests go out only when it changes.
+    private struct ClassifyInput: Equatable {
+        var content: String
+        var intent: String
+        var title: String?
+        var sourceURL: String?
+        var captureType: String?
+        var ocrText: String?
+
+        var isEmpty: Bool {
+            content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && intent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && title == nil && sourceURL == nil
+                && ocrText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+        }
+    }
+
+    /// How long typing must pause before the daemon is asked again.
+    private static let classifyDebounce: Duration = .milliseconds(120)
+    /// The daemon reads at most 16 KB of a preview, so there is no point sending more.
+    private static let classifyMaxChars = 16_000
 
     init(client: DaemonClient) {
         self.client = client
@@ -51,14 +77,15 @@ final class CaptureModel: ObservableObject {
     enum FileLabel: Equatable {
         case unknown
         case draftKept
-        case guess(slug: String)
+        /// `group` is an existing group of the area that the text names ("storytelling/hooks").
+        case guess(slug: String, group: String?)
         case saved(slug: String)
 
         var id: String {
             switch self {
             case .unknown: "u"
             case .draftKept: "d"
-            case .guess(let s): "g" + s
+            case .guess(let s, let g): "g" + s + "/" + (g ?? "")
             case .saved(let s): "s" + s
             }
         }
@@ -111,18 +138,92 @@ final class CaptureModel: ObservableObject {
         return URL(string: t)?.host?.contains(".") == true
     }
 
-    /// Updates "Filing under …" from the link preview or the words typed.
+    /// Updates "Filing under …" right away from what is known, then asks the daemon once typing
+    /// pauses. A daemon answer replaces the local guess until the draft changes again.
     func refile() {
         guard view == .compose, !isSaving else { return }
+        scheduleClassify()
+        updateFileLabel()
+    }
+
+    private func updateFileLabel() {
+        guard view == .compose, !isSaving else { return }
         if case .draftKept = fileLabel { return }
-        let slug = guessSpace()
-        let next: FileLabel = slug.map { .guess(slug: $0) } ?? .unknown
+        let next: FileLabel = guessSpace().map { .guess(slug: $0, group: guessGroup()) } ?? .unknown
         if next != fileLabel { fileLabel = next }
     }
 
-    /// The daemon has no classify endpoint for plain text (see the gap list), so this matches
-    /// the typed words against area names and descriptions. A link uses the daemon's own guess.
+    /// Asks `POST /api/classify/preview` about the current draft, debounced. Any earlier request
+    /// is cancelled. If the daemon can't be reached the local guess stays.
+    private func scheduleClassify() {
+        let input = classifyInput()
+        guard input != classifiedInput || classified == nil else { return }
+        classifyTask?.cancel()
+        guard !input.isEmpty else {
+            classified = nil
+            classifiedInput = nil
+            return
+        }
+        classifyTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.classifyDebounce)
+            guard !Task.isCancelled, let self else { return }
+            let answer = try? await self.client.classifyPreview(
+                content: input.content, intent: input.intent, title: input.title,
+                sourceURL: input.sourceURL, captureType: input.captureType, ocrText: input.ocrText
+            )
+            guard !Task.isCancelled, self.classifyInput() == input else { return }
+            self.classified = answer
+            self.classifiedInput = answer == nil ? nil : input
+            self.updateFileLabel()
+        }
+    }
+
+    /// The draft as the daemon will see it, without the image bytes.
+    private func classifyInput() -> ClassifyInput {
+        let thought = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = highlight.map { "\n\n" + $0 } ?? ""
+        let input: ClassifyInput
+        if let image {
+            // Send the exact same `content`, `title`, and `ocrText` fields as `payload()` so the
+            // daemon runs identical OCR cleaning (20k char cap + heading strip) on preview and save.
+            input = ClassifyInput(content: thought.isEmpty ? "Screenshot" : thought, intent: thought,
+                                  title: Self.ocrTitle(from: image.ocrText),
+                                  captureType: "screenshot", ocrText: image.ocrText)
+        } else if let link {
+            let page = link.page?.hasRichBody == true ? (link.page?.bodyMarkdown).map { "\n\n" + $0 } ?? "" : ""
+            input = ClassifyInput(content: thought + quote + page, intent: thought,
+                                  title: link.preview?.title ?? link.page?.title, sourceURL: link.url,
+                                  captureType: link.preview?.captureType ?? link.page?.captureTypeHint)
+        } else {
+            input = ClassifyInput(content: thought + quote, intent: "", captureType: "note")
+        }
+        var capped = input
+        capped.content = String(input.content.prefix(Self.classifyMaxChars))
+        return capped
+    }
+
+    /// First readable line of OCR text, skipping blank lines and the `## Text in Image` heading
+    /// so preview and save match the daemon's `clean_ocr_text`.
+    private static func ocrTitle(from raw: String?) -> String? {
+        raw?.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty && $0 != "## Text in Image" }
+    }
+
+    /// The daemon's group for the guessed area, if it found one the draft names.
+    private func guessGroup() -> String? {
+        guard let classified, classified.space != "inbox", classified.space == guessSpace() else { return nil }
+        return classified.group
+    }
+
+    /// The daemon's live guess when it has one. Otherwise the link preview's area, then the
+    /// typed words matched against area names and descriptions (works with the daemon down).
     func guessSpace() -> String? {
+        if let classified {
+            if classified.space != "inbox" { return classified.space }
+            if let suggested = link?.preview?.suggestedSpace, suggested != "inbox" { return suggested }
+            return nil
+        }
         if let suggested = link?.preview?.suggestedSpace, suggested != "inbox" { return suggested }
         let words = Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 })
         guard !words.isEmpty, let spaces = client.status?.spaceCounts else { return nil }
@@ -168,6 +269,7 @@ final class CaptureModel: ObservableObject {
                 guard !Task.isCancelled, link?.url == url, page.source != .none else { return }
                 link?.page = page
                 if highlight == nil, let selection = page.selectedText { highlight = selection }
+                refile()
             }
         }
         refile()
@@ -185,6 +287,7 @@ final class CaptureModel: ObservableObject {
                 image?.ocrText = text
                 image?.ocrDone = true
             }
+            refile()
         }
         refile()
     }
@@ -197,7 +300,9 @@ final class CaptureModel: ObservableObject {
     }
 
     func clearDraft() {
-        previewTask?.cancel(); extractTask?.cancel(); ocrTask?.cancel(); labelTask?.cancel()
+        previewTask?.cancel(); extractTask?.cancel(); ocrTask?.cancel(); labelTask?.cancel(); classifyTask?.cancel()
+        classified = nil
+        classifiedInput = nil
         text = ""
         link = nil
         image = nil
@@ -220,7 +325,7 @@ final class CaptureModel: ObservableObject {
         if let image {
             return CaptureRequestPayload(
                 content: thought.isEmpty ? "Screenshot" : thought, intent: thought,
-                title: image.ocrText.flatMap { $0.split(separator: "\n").first.map(String.init) },
+                title: Self.ocrTitle(from: image.ocrText),
                 captureType: "screenshot",
                 attachmentBase64: image.png.base64EncodedString(), attachmentExt: "png",
                 ocrText: image.ocrText

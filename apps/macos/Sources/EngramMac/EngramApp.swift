@@ -74,7 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         } else {
             showOnboarding()
         }
-        Task { await client.ensureDaemonRunning() }
+        Task {
+            await client.ensureDaemonRunning()
+            await app.syncHandoffTargetFromDaemon()
+        }
         openDevHooks()
     }
 

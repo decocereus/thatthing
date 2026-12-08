@@ -1619,3 +1619,82 @@ esac
     let resp = http.post(format!("{base}/api/sync")).json(&json!({})).send().await.expect("sync");
     assert_eq!(resp.status(), 200, "a manual sync authenticates with the stored token");
 }
+
+#[tokio::test]
+async fn live_stdio_mcp_brain_get_emits_agent_read_sse_event() {
+    use std::io::Write;
+
+    let vault = TempDir::new().expect("temp vault");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client");
+    let (_guard, base) = start_daemon(vault.path(), &http).await;
+
+    let (status, created) = post_json(
+        &http,
+        format!("{base}/api/capture"),
+        json!({ "content": "Stdio MCP read test note", "intent": "verify SSE", "skip_enrich": true }),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["frontmatter"]["id"].as_str().expect("id").to_string();
+
+    let mut events = EventStream::open(&base).await;
+    events.expect_next("connected", None, Duration::from_secs(5)).await;
+
+    // Run the registered stdio MCP command (`engram --vault <tmp> mcp`) without setting
+    // ENGRAM_DAEMON_URL so it discovers the daemon through <vault>/.engram/daemon.url.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_engram"))
+        .arg("--vault")
+        .arg(vault.path())
+        .arg("mcp")
+        .env_remove("ENGRAM_DAEMON_URL")
+        .env("ENGRAM_KEYCHAIN_BACKEND", "none")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn engram mcp");
+
+    {
+        let mut stdin = child.stdin.take().expect("mcp stdin");
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "claude-code", "version": "1.0" }
+            }
+        });
+        let get = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "brain_get", "arguments": { "id": id } }
+        });
+        writeln!(stdin, "{init}").expect("write init");
+        writeln!(stdin, "{get}").expect("write brain_get");
+    }
+
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().expect("wait mcp"))
+        .await
+        .expect("join mcp");
+    assert!(
+        output.status.success(),
+        "engram mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let data = events
+        .expect_next("agent_read", Some(&id), Duration::from_secs(5))
+        .await;
+    assert_eq!(data["agent"], "claude-code", "{data}");
+
+    let (status, rows) = get_json(&http, format!("{base}/api/activity?capture_id={id}")).await;
+    assert_eq!(status, 200, "{rows}");
+    assert_eq!(rows[0]["agent_reads"].as_u64(), Some(1));
+    assert_eq!(rows[0]["agent_counts"], json!({ "claude-code": 1 }));
+}

@@ -696,6 +696,27 @@ pub struct SearchHit {
     /// Times this capture was opened (app + agents); `None` when never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_count: Option<u64>,
+    /// Times an agent read this capture over MCP; `None` when never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_reads: Option<u64>,
+    /// The agent that read this capture last; `None` when no agent has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<String>,
+}
+
+/// Local usage telemetry for one capture, as served by `GET /api/activity`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityRow {
+    pub capture_id: String,
+    pub access_count: u64,
+    pub agent_reads: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<String>,
+    /// Per-agent read counts for this capture (`agent_name -> reads`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_counts: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -795,6 +816,9 @@ pub struct BrainNode {
     pub link_count: usize,
     /// Zooming in shows more (sub-groups or captures).
     pub has_children: bool,
+    /// Distinct groups inside a space node (0 on group and capture nodes).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub group_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1008,6 +1032,9 @@ pub enum DaemonEventKind {
     /// The client may have missed events and should refresh everything.
     VaultReindexed,
     Synced,
+    /// An agent read a capture over MCP; `id` is the capture and `agent` names the agent.
+    #[serde(rename = "agent_read")]
+    AgentRead,
 }
 
 impl DaemonEventKind {
@@ -1021,6 +1048,7 @@ impl DaemonEventKind {
             Self::SpacesChanged => "spaces_changed",
             Self::VaultReindexed => "vault_reindexed",
             Self::Synced => "synced",
+            Self::AgentRead => "agent_read",
         }
     }
 }
@@ -1031,7 +1059,14 @@ pub struct DaemonEvent {
     pub kind: DaemonEventKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// The agent behind an `agent_read` event; `None` for every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub revision: u64,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 // ============================================================================
@@ -1192,6 +1227,8 @@ pub struct ClassifyPreviewRequest {
     pub source_url: Option<String>,
     #[serde(default)]
     pub capture_type: Option<CaptureType>,
+    #[serde(default)]
+    pub ocr_text: Option<String>,
 }
 
 /// Instant, offline guess at where a capture will land, for the live area badge.

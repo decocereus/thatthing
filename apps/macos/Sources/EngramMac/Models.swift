@@ -48,6 +48,8 @@ extension Decoder {
 struct DaemonEvent: Decodable, Equatable {
     let kind: String
     let id: String?
+    /// The agent behind an `agent_read` event.
+    let agent: String?
     let revision: UInt64
 }
 
@@ -171,6 +173,8 @@ protocol CaptureDescribing {
     var status: String { get }
     var pinned: Bool { get }
     var enrichmentStatus: String? { get }
+    /// What an image shows ("ui-design", "receipt"), set when Engram files a screenshot.
+    var mediaCategory: String? { get }
 }
 
 extension CaptureDescribing {
@@ -218,6 +222,10 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
     let linkCount: Int
     /// Opens from the app and agents combined.
     let accessCount: Int
+    /// Reads by agents over MCP. Zero when the daemon omits it.
+    let agentReads: Int
+    /// The agent that read it last, as it named itself ("claude-code").
+    let lastAgent: String?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.fields()
@@ -225,6 +233,8 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
         mediaCategory = c.text("media_category")
         linkCount = c.int("link_count") ?? 0
         accessCount = c.int("access_count") ?? 0
+        agentReads = c.int("agent_reads") ?? 0
+        lastAgent = c.text("last_agent")
         id = c.text("id") ?? UUID().uuidString
         type = c.value("type", or: "link")
         title = c.value("title", or: "")
@@ -271,12 +281,14 @@ struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
     /// Background enrichment state: "pending", "done", "failed", or nil.
     let enrichmentStatus: String?
     let group: String?
+    let mediaCategory: String?
     let links: [CaptureLink]
     let handoffs: [CaptureHandoff]
 
     init(from decoder: Decoder) throws {
         let c = try decoder.fields()
         group = c.text("group")
+        mediaCategory = c.text("media_category")
         links = c.value("links", or: [])
         handoffs = c.value("handoffs", or: [])
         id = c.value("id", or: "")

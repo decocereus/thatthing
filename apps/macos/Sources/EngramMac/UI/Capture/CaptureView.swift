@@ -239,12 +239,21 @@ struct CaptureView: View {
         .hairline(.top)
     }
 
+    /// The last segment of a group path, as words: "storytelling/cold-open" reads "cold open".
+    private static func groupLeaf(_ path: String) -> String? {
+        let leaf = path.split(separator: "/").last.map { $0.replacingOccurrences(of: "-", with: " ") }
+        return leaf?.isEmpty == false ? leaf : nil
+    }
+
     private var fileLabel: some View {
         let (dot, text): (Color, Text) = {
             switch model.fileLabel {
             case .unknown: return (Palette.text3, Text("Engram will file it"))
             case .draftKept: return (Palette.text3, Text("Draft kept"))
-            case .guess(let slug): return (Palette.area(slug), Text("Filing under ") + Text(app.spaceName(slug)).foregroundColor(Palette.text).fontWeight(.medium))
+            case .guess(let slug, let group):
+                let area = Text("Filing under ") + Text(app.spaceName(slug)).foregroundColor(Palette.text).fontWeight(.medium)
+                guard let leaf = group.flatMap(Self.groupLeaf) else { return (Palette.area(slug), area) }
+                return (Palette.area(slug), area + Text(" · ") + Text(leaf).foregroundColor(Palette.text))
             case .saved(let slug): return (Palette.area(slug), Text("Saved to ") + Text(app.spaceName(slug)).foregroundColor(Palette.text).fontWeight(.medium))
             }
         }()
@@ -278,7 +287,8 @@ struct CaptureView: View {
                 }
                 HStack(spacing: 8) {
                     ForEach(Array(HandoffTarget.allCases.enumerated()), id: \.element) { index, target in
-                        AgentChoice(target: target, number: index + 1, primary: index == 0 && model.handoffChoice == nil,
+                        let preferred = app.handoffTarget ?? .claudeCode
+                        AgentChoice(target: target, number: index + 1, primary: target == preferred && model.handoffChoice == nil,
                                     selected: model.handoffChoice == target, dimmed: model.handoffChoice != nil && model.handoffChoice != target) {
                             choose(target)
                         }

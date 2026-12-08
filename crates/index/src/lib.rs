@@ -23,12 +23,13 @@ pub use decisions::{
 };
 pub use grouping::{
     build_group_naming_prompt, clamp_min_cluster_size, cluster_ungrouped, default_similarity_floor,
-    group_name_collides, sanitize_generated_group_name, suggest_local_group_name, UngroupedVector,
+    group_name_collides, match_existing_group, sanitize_generated_group_name, suggest_local_group_name,
+    UngroupedVector,
 };
 pub use enrich::{enrich_url, enrich_url_with, preview_url, EnrichOptions, EnrichedContent};
 pub use pipeline::{
     analyze_capture_by_id, apply_auto_links, apply_enrichment_to_item, apply_enrichment_to_request, capture_with_enrichment,
-    capture_without_enrichment, delete_capture_locked, enrich_capture_by_id, enrichment_target,
+    capture_without_enrichment, classification_content, delete_capture_locked, enrich_capture_by_id, enrichment_target,
     find_duplicate, initial_capture_type, link_capture, resolve_link_target, unlink_capture,
     update_capture, update_loaded_capture, CaptureOutcome, ENRICHMENT_DONE, ENRICHMENT_FAILED,
     ENRICHMENT_PENDING, MAX_AUTO_LINKS,

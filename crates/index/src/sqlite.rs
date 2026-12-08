@@ -8,7 +8,7 @@ use engram_core::{
     list_captures, normalize_group_path, normalize_media_category, normalize_url_for_dedup, VaultPaths,
 };
 use engram_protocol::{
-    CaptureItem, CaptureLink, CaptureType, LinkSource, LinkTargetKind, RelatedHit, SearchHit, SpaceCount,
+    ActivityRow, CaptureItem, CaptureLink, CaptureType, LinkSource, LinkTargetKind, RelatedHit, SearchHit, SpaceCount,
     SpaceDef,
 };
 use rusqlite::types::Value as SqlValue;
@@ -131,9 +131,11 @@ const HIT_COLUMNS: &str = "c.id, c.capture_type, c.title, c.author, c.space, c.i
      c.group_path, c.media_category, \
      (SELECT COUNT(*) FROM capture_links l WHERE l.source_id = c.id) \
        + (SELECT COUNT(*) FROM capture_links l WHERE l.target_id = c.id AND l.target_kind = 'capture'), \
-     (SELECT a.access_count FROM capture_activity a WHERE a.capture_id = c.id)";
+     (SELECT a.access_count FROM capture_activity a WHERE a.capture_id = c.id), \
+     (SELECT a.agent_reads FROM capture_activity a WHERE a.capture_id = c.id), \
+     (SELECT a.last_agent FROM capture_activity a WHERE a.capture_id = c.id)";
 /// Index of the first column after `HIT_COLUMNS`.
-const EXTRA_COL: usize = 24;
+const EXTRA_COL: usize = 26;
 const FTS_CANDIDATES: usize = 200;
 const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
@@ -285,6 +287,16 @@ impl BrainIndex {
                 last_accessed_at TEXT,
                 last_agent TEXT
             );
+
+            -- Per-agent read counts so multiple agents reading one capture each keep their own total.
+            CREATE TABLE IF NOT EXISTS capture_agent_reads (
+                capture_id TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                read_count INTEGER NOT NULL DEFAULT 0,
+                last_read_at TEXT,
+                PRIMARY KEY (capture_id, agent)
+            );
+            CREATE INDEX IF NOT EXISTS idx_capture_agent_reads_agent ON capture_agent_reads(lower(agent));
             "#,
         )?;
 
@@ -521,6 +533,7 @@ impl BrainIndex {
             params![id],
         )?;
         tx.execute("DELETE FROM capture_activity WHERE capture_id = ?1", params![id])?;
+        tx.execute("DELETE FROM capture_agent_reads WHERE capture_id = ?1", params![id])?;
         tx.commit()?;
         Ok(())
     }
@@ -579,6 +592,10 @@ impl BrainIndex {
         )?;
         tx.execute(
             "DELETE FROM capture_activity WHERE capture_id NOT IN (SELECT id FROM captures)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM capture_agent_reads WHERE capture_id NOT IN (SELECT id FROM captures)",
             [],
         )?;
         tx.commit()?;
@@ -780,7 +797,9 @@ impl BrainIndex {
     /// `agent_name`. Only SQLite is touched. Returns `false` when no such capture is indexed.
     pub fn record_access(&self, capture_id: &str, is_agent: bool, agent_name: Option<&str>) -> Result<bool> {
         let agent = if is_agent { agent_name.map(str::trim).filter(|a| !a.is_empty()) } else { None };
-        let n = self.conn.execute(
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             "INSERT INTO capture_activity (capture_id, access_count, agent_reads, last_accessed_at, last_agent)
              SELECT ?1, 1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM captures WHERE id = ?1)
              ON CONFLICT(capture_id) DO UPDATE SET
@@ -788,8 +807,21 @@ impl BrainIndex {
                 agent_reads = agent_reads + excluded.agent_reads,
                 last_accessed_at = excluded.last_accessed_at,
                 last_agent = COALESCE(excluded.last_agent, last_agent)",
-            params![capture_id, is_agent as i64, Utc::now().to_rfc3339(), agent],
+            params![capture_id, is_agent as i64, now, agent],
         )?;
+        if n > 0 {
+            if let Some(agent) = agent {
+                tx.execute(
+                    "INSERT INTO capture_agent_reads (capture_id, agent, read_count, last_read_at)
+                     VALUES (?1, ?2, 1, ?3)
+                     ON CONFLICT(capture_id, agent) DO UPDATE SET
+                        read_count = read_count + 1,
+                        last_read_at = excluded.last_read_at",
+                    params![capture_id, agent, now],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -818,6 +850,69 @@ impl BrainIndex {
         for row in rows {
             let (id, a, g) = row?;
             out.insert(id, (a.max(0) as u64, g.max(0) as u64));
+        }
+        Ok(out)
+    }
+
+    /// Activity rows, most recently opened first. `capture_id` narrows to one capture and
+    /// `agent` to captures read by that agent (case-insensitive).
+    pub fn list_activity(
+        &self,
+        capture_id: Option<&str>,
+        agent: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ActivityRow>> {
+        let mut sql = String::from(
+            "SELECT capture_id, access_count, agent_reads, last_accessed_at, last_agent
+             FROM capture_activity WHERE 1=1",
+        );
+        let mut binds: Vec<SqlValue> = Vec::new();
+        if let Some(id) = capture_id.map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(SqlValue::Text(id.to_string()));
+            sql.push_str(&format!(" AND capture_id = ?{}", binds.len()));
+        }
+        if let Some(a) = agent.map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(SqlValue::Text(a.to_lowercase()));
+            let idx = binds.len();
+            sql.push_str(&format!(
+                " AND agent_reads > 0 AND (EXISTS (SELECT 1 FROM capture_agent_reads r WHERE r.capture_id = capture_activity.capture_id AND lower(r.agent) = ?{idx}) OR lower(last_agent) = ?{idx})"
+            ));
+        }
+        binds.push(SqlValue::Integer(limit.clamp(1, 10_000) as i64));
+        sql.push_str(&format!(
+            " ORDER BY last_accessed_at IS NULL, last_accessed_at DESC, capture_id LIMIT ?{}",
+            binds.len()
+        ));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), |r| {
+            Ok(ActivityRow {
+                capture_id: r.get(0)?,
+                access_count: r.get::<_, i64>(1)?.max(0) as u64,
+                agent_reads: r.get::<_, i64>(2)?.max(0) as u64,
+                last_accessed_at: r.get(3)?,
+                last_agent: r
+                    .get::<_, Option<String>>(4)?
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty()),
+                agent_counts: BTreeMap::new(),
+            })
+        })?;
+        let mut out: Vec<ActivityRow> = rows.collect::<rusqlite::Result<_>>()?;
+        if !out.is_empty() {
+            let mut count_stmt = self.conn.prepare(
+                "SELECT agent, read_count FROM capture_agent_reads WHERE capture_id = ?1 AND read_count > 0",
+            )?;
+            for row in &mut out {
+                let pairs = count_stmt.query_map(params![&row.capture_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+                })?;
+                for pair in pairs {
+                    let (name, count) = pair?;
+                    if !name.trim().is_empty() && count > 0 {
+                        row.agent_counts.insert(name, count);
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -1457,6 +1552,11 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
             media_category: r.get(21)?,
             link_count: r.get::<_, Option<i64>>(22)?.filter(|n| *n > 0).map(|n| n as usize),
             access_count: r.get::<_, Option<i64>>(23)?.filter(|n| *n > 0).map(|n| n as u64),
+            agent_reads: r.get::<_, Option<i64>>(24)?.filter(|n| *n > 0).map(|n| n as u64),
+            last_agent: r
+                .get::<_, Option<String>>(25)?
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty()),
         },
         body,
         fts_score,
@@ -2174,7 +2274,19 @@ mod tests {
             .query_row("SELECT last_agent FROM capture_activity WHERE capture_id = ?1", params![a_id], |r| r.get(0))
             .unwrap();
         assert_eq!(last_agent.as_deref(), Some("mcp"));
+        assert_eq!((hit(a_id).agent_reads, hit(a_id).last_agent.as_deref()), (Some(1), Some("mcp")));
+        assert!(hit(b_id).agent_reads.is_none() && hit(b_id).last_agent.is_none());
         assert!(idx.record_access(c_id, false, None).unwrap());
+        let all = idx.list_activity(None, None, 50).unwrap();
+        assert_eq!(all.len(), 2);
+        let one = idx.list_activity(Some(a_id), None, 50).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].access_count, one[0].agent_reads, one[0].last_agent.as_deref()), (2, 1, Some("mcp")));
+        assert!(one[0].last_accessed_at.is_some());
+        let by_agent = idx.list_activity(None, Some("MCP"), 50).unwrap();
+        assert_eq!(by_agent.iter().map(|r| r.capture_id.as_str()).collect::<Vec<_>>(), vec![a_id.as_str()]);
+        assert!(idx.list_activity(None, Some("cursor"), 50).unwrap().is_empty());
+        assert_eq!(idx.list_activity(None, None, 1).unwrap().len(), 1);
         let map = idx.activity_map().unwrap();
         assert_eq!(map.len(), 2);
         assert_eq!(map[a_id.as_str()], (2, 1));
@@ -2433,5 +2545,35 @@ mod tests {
             assert!(hits.is_empty(), "{q:?} -> {:?}", hits.iter().map(|h| &h.title).collect::<Vec<_>>());
         }
         eprintln!("apple embedder: load {load_ms}ms, {embed_ms:.1}ms per capture");
+    }
+
+    #[test]
+    fn activity_tracks_per_agent_read_counts_independently() {
+        let (_tmp, paths) = vault();
+        let a = cap(&paths, "Shared reference", "hooks", "body", "video-editing", &[]);
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.upsert_capture(&a).unwrap();
+
+        assert!(idx.record_access(&a.frontmatter.id, true, Some("claude-code")).unwrap());
+        assert!(idx.record_access(&a.frontmatter.id, true, Some("codex")).unwrap());
+        assert!(idx.record_access(&a.frontmatter.id, true, Some("claude-code")).unwrap());
+        assert!(idx.record_access(&a.frontmatter.id, false, None).unwrap());
+
+        let rows = idx.list_activity(Some(&a.frontmatter.id), None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].access_count, 4);
+        assert_eq!(rows[0].agent_reads, 3);
+        assert_eq!(rows[0].last_agent.as_deref(), Some("claude-code"));
+        assert_eq!(rows[0].agent_counts.get("claude-code"), Some(&2));
+        assert_eq!(rows[0].agent_counts.get("codex"), Some(&1));
+
+        // Filtering by an earlier reader still returns the row.
+        let codex_rows = idx.list_activity(None, Some("codex"), 10).unwrap();
+        assert_eq!(codex_rows.len(), 1);
+        assert_eq!(codex_rows[0].capture_id, a.frontmatter.id);
+
+        // Deleting the capture removes its per-agent counters too.
+        idx.delete_capture(&a.frontmatter.id).unwrap();
+        assert!(idx.list_activity(None, None, 10).unwrap().is_empty());
     }
 }

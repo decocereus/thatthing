@@ -1,8 +1,8 @@
 import AppKit
-import CoreImage.CIFilterBuiltins
+import Combine
 import SwiftUI
 
-/// Welcome, then six steps: vault, first thought, permissions, agents, phone, proof.
+/// Welcome, then five steps: vault, first thought, permissions, agents, proof.
 struct OnboardingView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -11,7 +11,7 @@ struct OnboardingView: View {
 
     @State private var forward = true
 
-    static let stepCount = 6
+    static let stepCount = 5
 
     var body: some View {
         ZStack {
@@ -23,7 +23,6 @@ struct OnboardingView: View {
                 case 2: FirstThoughtStep(app: app, client: client, next: next)
                 case 3: PermissionsStep(next: next)
                 case 4: AgentsStep(app: app, client: client, next: next)
-                case 5: PhoneStep(next: next)
                 default: ProofStep(app: app, client: client, finish: finish)
                 }
             }
@@ -49,7 +48,7 @@ struct OnboardingView: View {
 
 // MARK: - Step frame
 
-/// Shared layout: "Step N of 6", title, body, the step's content, then progress dashes and an action.
+/// Shared layout: "Step N of 5", title, body, the step's content, then progress dashes and an action.
 private struct StepFrame<Content: View, Action: View>: View {
     let step: Int
     var eyebrow: String? = nil
@@ -511,61 +510,7 @@ private struct AgentsStep: View {
     }
 }
 
-// MARK: - 5. Phone
-
-private struct PhoneStep: View {
-    let next: () -> Void
-
-    var body: some View {
-        StepFrame(step: 5, title: "Bring your phone", message: "Scan to pair. Everything is encrypted before it leaves a device.") {
-            HStack(alignment: .top, spacing: 24) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("The phone app isn't out yet. You can pair it later from Settings › Sync and devices.")
-                        .textStyle(.body, Palette.text2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: 260, alignment: .leading)
-                Spacer()
-                PlaceholderQR()
-            }
-        } action: {
-            Button("Later", action: next).buttonStyle(.outline).keyboardShortcut(.defaultAction)
-        }
-    }
-}
-
-/// A greyed QR shape. Pairing has no endpoint yet, so it encodes nothing useful and says so.
-private struct PlaceholderQR: View {
-    private static let image: NSImage? = {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data("engram-pairing-not-available".utf8)
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 6, y: 6)) else { return nil }
-        let rep = NSCIImageRep(ciImage: output)
-        let image = NSImage(size: rep.size)
-        image.addRepresentation(rep)
-        return image
-    }()
-
-    var body: some View {
-        ZStack {
-            if let image = Self.image {
-                Image(nsImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 128, height: 128)
-                    .opacity(0.18)
-                    .blur(radius: 1.5)
-            }
-            Text("Coming soon").textStyle(.label, Palette.text2)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .ringed(Palette.panel, radius: Radius.chip, ring: Palette.line2)
-        }
-        .padding(12)
-        .ringed(Palette.panel, radius: 14, ring: Palette.line2)
-    }
-}
-
-// MARK: - 6. Proof
+// MARK: - 5. Proof
 
 private struct ProofStep: View {
     @ObservedObject var app: AppModel
@@ -575,7 +520,7 @@ private struct ProofStep: View {
     @State private var shown = false
 
     var body: some View {
-        StepFrame(step: 6, title: "Now ask any agent", message: "Open one and ask what you just saved.") {
+        StepFrame(step: 5, title: "Now ask any agent", message: "Open one and ask what you just saved.") {
             VStack(alignment: .trailing, spacing: 16) {
                 Text("What did I just save?")
                     .textStyle(.bodyLarge)

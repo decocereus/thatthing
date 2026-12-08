@@ -154,6 +154,28 @@ enum Clipboard {
     }
 }
 
+/// Runs a shell command in a new Terminal window by opening a `.command` script that deletes
+/// itself first. Opening a file needs no Automation permission, unlike scripting Terminal.
+enum TerminalLauncher {
+    /// `command` must already be shell-quoted (the daemon's `launch_command` is). Returns false
+    /// when nothing was opened, including in test runs, which never open Terminal.
+    @discardableResult
+    static func launch(command: String) -> Bool {
+        guard !DevSpace.isOn else { return false }
+        let fm = FileManager.default
+        let url = fm.temporaryDirectory.appendingPathComponent("engram-handoff-\(UUID().uuidString).command")
+        let script = "#!/bin/sh\nrm -f -- \"$0\"\n\(command)\n"
+        guard fm.createFile(atPath: url.path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700]) else {
+            return false
+        }
+        guard NSWorkspace.shared.open(url) else {
+            try? fm.removeItem(at: url)
+            return false
+        }
+        return true
+    }
+}
+
 final class ImageCache {
     static let shared = ImageCache()
     private let cache = NSCache<NSURL, NSImage>()
@@ -241,6 +263,30 @@ enum AgentCatalog {
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
             .joined(separator: "-")
+    }
+
+    /// MCP client names that don't start with their agent's slug.
+    private static let clientAliases = ["claudeai": "claude-desktop"]
+
+    /// The agent slug an MCP read was recorded under (`claude-code`, `codex-mcp-client`,
+    /// `cursor-vscode`), or nil when it isn't one Engram knows.
+    static func slug(forAgent raw: String) -> String? {
+        let k = key(raw)
+        guard !k.isEmpty else { return nil }
+        if let alias = clientAliases.first(where: { k.hasPrefix($0.key) }) { return alias.value }
+        return supported
+            .sorted { key($0.slug).count > key($1.slug).count }
+            .first { k.hasPrefix(key($0.slug)) }?
+            .slug
+    }
+
+    /// A readable name for the agent an MCP read was recorded under. Nil when the client never
+    /// named itself (recorded as `mcp`).
+    static func displayName(agent raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.lowercased() != "mcp" else { return nil }
+        let slug = slug(forAgent: name)
+        return supported.first { $0.slug == slug }?.name ?? name
     }
 
     /// Compares slugs without case or punctuation, so `ClaudeCode` matches `claude-code`.

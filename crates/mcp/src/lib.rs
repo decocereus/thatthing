@@ -52,6 +52,24 @@ pub struct McpServer {
     offline: bool,
     /// Semantic embedder: handed over by the daemon, or loaded on first use in stdio mode.
     semantic: OnceCell<Option<Arc<SemanticEngine>>>,
+    /// Who reads through this server, for read telemetry: set by the host, else taken from
+    /// `clientInfo.name` on `initialize`, else `mcp`.
+    agent_name: std::sync::Mutex<Option<String>>,
+    /// Told about every successful `brain_get` as `(capture_id, agent_name)`.
+    read_observer: Option<ReadObserver>,
+}
+
+/// Callback for agent reads: `(capture_id, agent_name)`.
+pub type ReadObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Agent name recorded when the client never says who it is.
+const DEFAULT_AGENT: &str = "mcp";
+
+/// A trimmed agent name of at most 64 characters, or `None` when blank.
+fn clean_agent_name(raw: &str) -> Option<String> {
+    let name: String = raw.trim().chars().take(64).collect();
+    let name = name.trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Search falls back to lexical-only when the query cannot be embedded this fast.
@@ -70,7 +88,31 @@ impl McpServer {
             vault_root,
             offline: false,
             semantic: OnceCell::new(),
+            agent_name: std::sync::Mutex::new(None),
+            read_observer: None,
         }
+    }
+
+    /// Record reads under this agent name instead of the client's `clientInfo.name`.
+    pub fn with_agent_name(self, name: &str) -> Self {
+        if let Some(name) = clean_agent_name(name) {
+            *self.agent_name.lock().unwrap_or_else(|p| p.into_inner()) = Some(name);
+        }
+        self
+    }
+
+    /// Call `observer(capture_id, agent_name)` after each successful `brain_get`.
+    pub fn with_read_observer(mut self, observer: ReadObserver) -> Self {
+        self.read_observer = Some(observer);
+        self
+    }
+
+    fn agent(&self) -> String {
+        self.agent_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| DEFAULT_AGENT.to_string())
     }
 
     /// Disable network enrichment for captures made through this server.
@@ -233,6 +275,17 @@ impl McpServer {
 
         let response = match req.method.as_str() {
             "initialize" => {
+                let client = req
+                    .params
+                    .pointer("/clientInfo/name")
+                    .and_then(Value::as_str)
+                    .and_then(clean_agent_name);
+                if let Some(client) = client {
+                    let mut agent = self.agent_name.lock().unwrap_or_else(|p| p.into_inner());
+                    if agent.is_none() {
+                        *agent = Some(client);
+                    }
+                }
                 let negotiated = req
                     .params
                     .get("protocolVersion")
@@ -360,8 +413,15 @@ impl McpServer {
                 };
                 let fm = &item.frontmatter;
                 // Agent reads make the capture more established in the Brain view. Best-effort.
-                if let Err(e) = index.record_access(&fm.id, true, Some("mcp")) {
-                    debug!("could not record access to {}: {e:#}", fm.id);
+                let agent = self.agent();
+                match index.record_access(&fm.id, true, Some(&agent)) {
+                    Ok(true) => {
+                        if let Some(observer) = &self.read_observer {
+                            observer(&fm.id, &agent);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => debug!("could not record access to {}: {e:#}", fm.id),
                 }
                 let (access_count, agent_reads) = index.activity(&fm.id).unwrap_or_default();
                 Ok(serde_json::to_string_pretty(&json!({
@@ -1260,6 +1320,39 @@ mod tests {
 
         let (_, out) = call(&server, 11, "brain_list_spaces", json!({})).await;
         assert!(out.contains("type_counts"));
+    }
+
+    #[tokio::test]
+    async fn brain_get_reports_reads_to_the_observer_under_the_client_name() {
+        let tmp = TempDir::new().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink = seen.clone();
+        let server = McpServer::new(tmp.path().to_path_buf())
+            .offline(true)
+            .with_read_observer(Arc::new(move |id: &str, agent: &str| {
+                sink.lock().unwrap().push((id.to_string(), agent.to_string()));
+            }));
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":" claude-code "}}});
+        server.handle_value(init).await.unwrap();
+        let (err, out) = call(&server, 2, "brain_capture", json!({"content": "Pricing grid idea", "intent": "pricing"})).await;
+        assert!(!err, "{out}");
+        let id = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().to_string();
+
+        let (err, _) = call(&server, 3, "brain_get", json!({"id": id})).await;
+        assert!(!err);
+        let (err, _) = call(&server, 4, "brain_get", json!({"id": "NOPE"})).await;
+        assert!(err);
+        assert_eq!(*seen.lock().unwrap(), vec![(id.clone(), "claude-code".to_string())]);
+
+        // A host-set name wins over clientInfo; reads land in SQLite under it.
+        let named = McpServer::new(tmp.path().to_path_buf()).offline(true).with_agent_name("cursor");
+        named
+            .handle_value(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"other"}}}))
+            .await;
+        call(&named, 2, "brain_get", json!({"id": id})).await;
+        let index = BrainIndex::open(&engram_core::VaultPaths::from_root(tmp.path()).index_db).unwrap();
+        let rows = index.list_activity(Some(&id), None, 5).unwrap();
+        assert_eq!((rows[0].agent_reads, rows[0].last_agent.as_deref()), (2, Some("cursor")));
     }
 
     #[tokio::test]

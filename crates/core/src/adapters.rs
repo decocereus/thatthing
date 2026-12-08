@@ -1019,6 +1019,101 @@ pub fn register_engram_mcp(
     Ok(mcp_path)
 }
 
+/// Outcome of removing Engram's MCP entry from one harness.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUnregistration {
+    pub harness: HarnessId,
+    pub display_name: String,
+    /// The harness's MCP config file.
+    pub file: String,
+    /// `false` when there was no `engram` entry to remove (nothing was written).
+    pub removed: bool,
+}
+
+/// Remove only the `engram` MCP server entry from a harness config file, leaving every other
+/// key and server as it was. The file is replaced atomically. Removing an absent entry (or
+/// from a missing file) is a no-op.
+pub fn unregister_engram_mcp(home: &Path, harness: &HarnessId) -> Result<McpUnregistration> {
+    let adapter = builtin_adapters(home)
+        .into_iter()
+        .find(|a| &a.id == harness)
+        .with_context(|| format!("unknown harness {}", harness))?;
+    let mcp_path = adapter
+        .mcp_path
+        .clone()
+        .with_context(|| format!("harness {} has no MCP config file", harness))?;
+    let removed = if mcp_path.exists() {
+        remove_engram_entry(&mcp_path, &adapter.mcp_format)?
+    } else {
+        false
+    };
+    Ok(McpUnregistration {
+        harness: adapter.id,
+        display_name: adapter.display_name,
+        file: mcp_path.to_string_lossy().to_string(),
+        removed,
+    })
+}
+
+/// Drop the `engram` server from `path`. Returns whether anything was removed.
+fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
+    match format {
+        "claude_json" | "antigravity_json" | "opencode_json" => {
+            let key = if format == "opencode_json" { "mcp" } else { "mcpServers" };
+            let mut root = read_json_config(path)?;
+            let removed = root
+                .get_mut(key)
+                .and_then(JsonValue::as_object_mut)
+                .is_some_and(|servers| servers.remove("engram").is_some());
+            if removed {
+                write_atomic(path, serde_json::to_string_pretty(&root)?.as_bytes())?;
+            }
+            Ok(removed)
+        }
+        "codex_toml" => {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let mut doc = raw
+                .parse::<toml_edit::DocumentMut>()
+                .with_context(|| format!("{} is not valid TOML", path.display()))?;
+            let removed = doc
+                .get_mut("mcp_servers")
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .is_some_and(|servers| servers.remove("engram").is_some());
+            if removed {
+                write_atomic(path, doc.to_string().as_bytes())?;
+            }
+            Ok(removed)
+        }
+        other => anyhow::bail!("unsupported MCP format: {other}"),
+    }
+}
+
+/// Replace `path` with `contents` through a temp file and rename in the same directory, so a
+/// crash never leaves a half-written config. A symlinked config is written through to its
+/// target, and the original file's permissions are kept.
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let target = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(path).with_context(|| format!("failed to resolve {}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    let dir = target.parent().context("config file has no parent directory")?;
+    let tmp = dir.join(format!(".engram-tmp-{}.tmp", ulid::Ulid::new()));
+    let result = (|| -> Result<()> {
+        fs::write(&tmp, contents)?;
+        if let Ok(meta) = fs::metadata(&target) {
+            fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("failed to replace {}", target.display()))
+}
+
 /// Read a JSON config file, treating a missing or empty file as `{}`.
 fn read_json_config(path: &Path) -> Result<JsonValue> {
     if !path.exists() {
@@ -1147,6 +1242,89 @@ mod tests {
             assert!(h.engram_connected, "{} not marked connected", h.display_name);
             assert!(h.detected);
         }
+    }
+
+    #[test]
+    fn unregister_removes_only_engram_from_json_and_codex_toml() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let vault = init_vault(home.join("Engram"), vec![]).unwrap();
+
+        // JSON (Cursor): a sibling server and an unrelated key must survive.
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::write(
+            home.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"github":{"command":"gh-mcp"}},"other":1}"#,
+        )
+        .unwrap();
+        register_engram_mcp(home, &HarnessId::Cursor, "/bin/engram", &vault.vault_dir).unwrap();
+        let read = |p: &str| -> JsonValue { serde_json::from_str(&fs::read_to_string(home.join(p)).unwrap()).unwrap() };
+        assert!(read(".cursor/mcp.json")["mcpServers"]["engram"].is_object());
+        let out = unregister_engram_mcp(home, &HarnessId::Cursor).unwrap();
+        assert!(out.removed);
+        assert_eq!(out.display_name, "Cursor");
+        let cursor = read(".cursor/mcp.json");
+        assert!(cursor["mcpServers"].get("engram").is_none());
+        assert_eq!(cursor["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(cursor["other"], 1);
+        // Idempotent: nothing left to remove, file untouched.
+        let before = fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
+        assert!(!unregister_engram_mcp(home, &HarnessId::Cursor).unwrap().removed);
+        assert_eq!(fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(), before);
+
+        // OpenCode keeps its servers under `mcp`.
+        fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        fs::write(home.join(".config/opencode/opencode.json"), r#"{"mcp":{"linear":{"type":"remote"}},"theme":"x"}"#).unwrap();
+        register_engram_mcp(home, &HarnessId::OpenCode, "/bin/engram", &vault.vault_dir).unwrap();
+        assert!(unregister_engram_mcp(home, &HarnessId::OpenCode).unwrap().removed);
+        let oc = read(".config/opencode/opencode.json");
+        assert!(oc["mcp"].get("engram").is_none());
+        assert_eq!((oc["mcp"]["linear"]["type"].as_str(), oc["theme"].as_str()), (Some("remote"), Some("x")));
+
+        // Codex TOML: comments, other servers and top-level keys stay byte-for-byte.
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let original = "# my codex config\nmodel = \"o4\"\n\n[mcp_servers.node_repl]\ncommand = \"node\" # keep me\n";
+        fs::write(home.join(".codex/config.toml"), original).unwrap();
+        register_engram_mcp(home, &HarnessId::Codex, "/bin/engram", &vault.vault_dir).unwrap();
+        let registered = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(registered.contains("[mcp_servers.engram]"));
+        let out = unregister_engram_mcp(home, &HarnessId::Codex).unwrap();
+        assert!(out.removed);
+        assert!(out.file.ends_with("config.toml"));
+        assert_eq!(fs::read_to_string(home.join(".codex/config.toml")).unwrap(), original);
+        assert!(!unregister_engram_mcp(home, &HarnessId::Codex).unwrap().removed);
+
+        // A missing config file is a no-op and is not created; leftover temp files never remain.
+        let windsurf = unregister_engram_mcp(home, &HarnessId::Windsurf).unwrap();
+        assert!(!windsurf.removed);
+        assert!(!home.join(".codeium/windsurf/mcp_config.json").exists());
+        for dir in [".cursor", ".codex", ".config/opencode"] {
+            let stray = fs::read_dir(home.join(dir))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with(".engram-tmp-"));
+            assert!(!stray, "temp file left in {dir}");
+        }
+
+        // Scan agrees Engram is gone; unknown harnesses are rejected.
+        let report = scan_machine_with_home(home, None).unwrap();
+        assert!(report.harnesses.iter().all(|h| !h.engram_connected));
+        assert!(unregister_engram_mcp(home, &HarnessId::Custom("nope".into())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unregister_writes_through_a_symlinked_config() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join("dotfiles")).unwrap();
+        fs::write(home.join("dotfiles/claude.json"), r#"{"mcpServers":{"engram":{"command":"x"},"a":{"command":"y"}}}"#).unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/claude.json"), home.join(".claude.json")).unwrap();
+        assert!(unregister_engram_mcp(home, &HarnessId::ClaudeCode).unwrap().removed);
+        assert!(fs::symlink_metadata(home.join(".claude.json")).unwrap().file_type().is_symlink());
+        let v: JsonValue = serde_json::from_str(&fs::read_to_string(home.join("dotfiles/claude.json")).unwrap()).unwrap();
+        assert!(v["mcpServers"].get("engram").is_none());
+        assert_eq!(v["mcpServers"]["a"]["command"], "y");
     }
 
     #[test]

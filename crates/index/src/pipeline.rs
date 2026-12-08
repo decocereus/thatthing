@@ -54,7 +54,7 @@ pub fn enrichment_target(req: &CaptureRequest) -> Option<String> {
 }
 
 /// Text the classifier reads: the content plus any cleaned OCR text from an attached image.
-fn classification_content(req: &CaptureRequest) -> String {
+pub fn classification_content(req: &CaptureRequest) -> String {
     match req.ocr_text.as_deref().and_then(clean_ocr_text) {
         Some(ocr) => format!("{}\n\n{ocr}", req.content),
         None => req.content.clone(),
@@ -167,6 +167,7 @@ pub async fn capture_with_enrichment(
         }
     };
 
+    resolve_auto_group(paths, &mut req, &space);
     let item = write_capture(paths, &req, space, auto_tags, confidence)?;
     BrainIndex::open(&paths.index_db)?.upsert_capture(&item)?;
     Ok(CaptureOutcome {
@@ -208,6 +209,7 @@ pub fn capture_without_enrichment(
         }
     };
 
+    resolve_auto_group(paths, &mut req, &space);
     let status = pending.then(|| ENRICHMENT_PENDING.to_string());
     let item = write_capture_with_status(paths, &req, space, auto_tags, confidence, status)?;
     BrainIndex::open(&paths.index_db)?.upsert_capture(&item)?;
@@ -215,6 +217,29 @@ pub fn capture_without_enrichment(
         item,
         runner_up_space,
     })
+}
+
+/// If the caller did not specify a group and the resolved space already has a group whose name
+/// appears in the capture's intent, title, or content, file directly into that group so save
+/// matches `/api/classify/preview`.
+fn resolve_auto_group(paths: &VaultPaths, req: &mut CaptureRequest, space: &str) {
+    if req.group.as_deref().is_some_and(|g| !g.trim().is_empty()) || space == "inbox" {
+        return;
+    }
+    let Ok(idx) = BrainIndex::open(&paths.index_db) else {
+        return;
+    };
+    let Ok(mut by_space) = idx.distinct_groups_by_space() else {
+        return;
+    };
+    let Some(groups) = by_space.remove(space) else {
+        return;
+    };
+    let content = classification_content(req);
+    let text = format!("{} {} {content}", req.intent, req.title.as_deref().unwrap_or(""));
+    if let Some(group) = crate::grouping::match_existing_group(&groups, &text) {
+        req.group = Some(group);
+    }
 }
 
 /// Read-modify-write one capture under its write lock, then re-index it.

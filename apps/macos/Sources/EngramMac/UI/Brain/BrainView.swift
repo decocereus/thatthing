@@ -8,6 +8,7 @@ struct BrainView: View {
     @ObservedObject var client: DaemonClient
     @StateObject private var scene: BrainScene
     @State private var magnify: CGFloat = 1
+    @State private var organizing = false
     @FocusState private var focused: Bool
 
     init(app: AppModel, client: DaemonClient) {
@@ -199,10 +200,53 @@ struct BrainView: View {
                 }
             }
             Spacer()
-            Text(stats).textStyle(.secondary, Palette.text3)
+            HStack(spacing: 12) {
+                Text(stats).textStyle(.secondary, Palette.text3)
+                if let slug = organizableSpace {
+                    Button { organize(slug) } label: {
+                        Text(organizing ? "Organizing…" : "Organize")
+                            .textStyle(.secondary, organizing ? Palette.text3 : Palette.text2)
+                            .fontWeight(.medium)
+                    }
+                    .buttonStyle(PlainPressStyle())
+                    .disabled(organizing)
+                    .help("Group this area's loose saves by topic")
+                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 13)
+    }
+
+    /// The area shown, when it is one auto-grouping works on (any area but Inbox).
+    private var organizableSpace: String? {
+        guard let root = scene.graph?.root, root.hasPrefix("space:") else { return nil }
+        let slug = String(root.dropFirst("space:".count))
+        return slug.isEmpty || slug == "inbox" ? nil : slug
+    }
+
+    private func organize(_ slug: String) {
+        organizing = true
+        Task {
+            defer { organizing = false }
+            do {
+                let result = try await client.autoGroup(space: slug)
+                let groups = result.groupsCreated.count
+                if result.capturesAssigned == 0 || groups == 0 {
+                    if client.status?.embeddingModel == nil {
+                        app.show("Auto-grouping needs a local search index")
+                    } else {
+                        app.show("No new groups found")
+                    }
+                } else {
+                    let saves = "\(result.capturesAssigned) \(result.capturesAssigned == 1 ? "save" : "saves")"
+                    app.show("Organized \(saves) into \(groups) \(groups == 1 ? "group" : "groups")", dot: Palette.ok)
+                }
+                // `autoGroup` bumps `client.revision`, which reloads the graph.
+            } catch {
+                app.show("Couldn't organize. \(error.localizedDescription)")
+            }
+        }
     }
 
     private var stats: String {
@@ -293,6 +337,7 @@ private struct AreaCard: View {
             }
             .padding(.bottom, 6)
             row("Saves", area.itemCount)
+            if area.groupCount > 0 { row("Groups", area.groupCount) }
             if area.kind == "space" { row("Connections", area.linkCount) }
             let reads = captures.reduce(0) { $0 + $1.agentReads }
             if reads > 0 {

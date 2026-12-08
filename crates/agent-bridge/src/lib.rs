@@ -13,7 +13,10 @@ mod proc;
 
 pub use acp::McpEndpoint;
 pub use ask::{AcpDriver, AskBackend, AskFailure, AskInvocation, ClaudeCliDriver, CodexCliDriver, build_ask_prompt};
-pub use handoff::{T3McpClient, build_handoff_prompt, launch_command, validate_http_url, validate_mcp_url};
+pub use handoff::{
+    T3McpClient, build_handoff_prompt, launch_command, launch_command_with_binary, validate_http_url,
+    validate_mcp_url,
+};
 pub use probe::{HARNESSES, T3_CODE_ID};
 
 use engram_protocol::{
@@ -321,7 +324,7 @@ impl AgentBridge {
             return Err(BridgeError::NotInstalled(h.name.clone()));
         }
         Ok(HandoffResponse {
-            launch_command: launch_command(&harness, &prompt),
+            launch_command: launch_command_with_binary(&harness, h.binary_path.as_deref(), &prompt),
             harness,
             thread_id: None,
             thread_url: None,

@@ -7,6 +7,7 @@ pub mod secrets;
 pub use adapters::{
     CustomAdapterSpec, ReconcileAction, ReconcilePlan, apply_reconcile_plan, plan_reconcile,
     register_engram_mcp, register_engram_mcp_all, scan_machine, scan_machine_with_home,
+    unregister_engram_mcp, McpUnregistration,
 };
 pub use captures::{
     capture_write_lock, clean_ocr_text, count_words, delete_capture_by_id, derive_summary,

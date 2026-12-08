@@ -153,6 +153,43 @@ fn name_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
         .filter(|t| !STOPWORDS.contains(&t.as_str()))
 }
 
+/// Lowercase alphanumeric words of `text`.
+fn match_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether `phrase` occurs as consecutive whole words in `tokens`.
+fn contains_phrase(tokens: &[String], phrase: &[String]) -> bool {
+    !phrase.is_empty() && tokens.windows(phrase.len()).any(|w| w == phrase)
+}
+
+/// The existing group of a space that `text` names, by its full path or its last segment
+/// (`storytelling/hooks` matches "storytelling hooks" or "hooks"). The deepest, then longest,
+/// match wins.
+pub fn match_existing_group(groups: &[String], text: &str) -> Option<String> {
+    let tokens = match_words(text);
+    if tokens.is_empty() {
+        return None;
+    }
+    groups
+        .iter()
+        .filter(|group| {
+            // Names under 3 letters (`ai`, `ux`) match too much ordinary text.
+            let matches = |phrase: Vec<String>| {
+                phrase.iter().map(String::len).sum::<usize>() >= 3 && contains_phrase(&tokens, &phrase)
+            };
+            matches(match_words(group)) || group.rsplit('/').next().is_some_and(|leaf| matches(match_words(leaf)))
+        })
+        .max_by(|a, b| {
+            let depth = |g: &String| g.split('/').count();
+            depth(a).cmp(&depth(b)).then_with(|| a.len().cmp(&b.len())).then_with(|| b.cmp(a))
+        })
+        .cloned()
+}
+
 /// Whether `name` collides with any existing group path: exact match, shared leaf segment,
 /// or ancestor/descendant path prefix.
 pub fn group_name_collides(name: &str, taken: &[String]) -> bool {

@@ -9,7 +9,7 @@ struct ItemCard: View {
 
     @State private var item: CaptureItemResponse?
     @State private var related: [RelatedHit] = []
-    @State private var access: AccessReport?
+    @State private var reads: ActivityRow?
     @State private var editingWhy = false
     @State private var whyDraft = ""
     @State private var editingTitle = false
@@ -37,20 +37,25 @@ struct ItemCard: View {
     private struct TaskKey: Equatable { let id: String?; let revision: Int }
 
     private func load() async {
-        guard let captureID else { item = nil; return }
+        guard let captureID else { item = nil; related = []; reads = nil; return }
+        if let current = reads, current.captureID != captureID && !current.captureID.hasPrefix(captureID) {
+            reads = nil
+        }
         async let detail = try? client.fetchCaptureDetail(id: captureID)
         async let rel = try? client.fetchRelated(id: captureID, limit: 6)
-        let (d, r) = await (detail, rel)
+        async let act = try? client.fetchActivity(captureID: captureID, limit: 1)
+        let (d, r, a) = await (detail, rel, act)
         guard captureID == self.captureID else { return }
         if d != item { item = d; editingWhy = false; editingTitle = false }
         related = r ?? []
+        reads = a?.first
     }
 
     private func recordOpen() async {
         guard let captureID else { return }
         try? await Task.sleep(for: .milliseconds(400))
         guard !Task.isCancelled else { return }
-        access = try? await client.recordAccess(id: captureID)
+        _ = try? await client.recordAccess(id: captureID)
     }
 
     @ViewBuilder
@@ -223,8 +228,15 @@ struct ItemCard: View {
         for h in c.handoffs.sorted(by: { $0.startedAt > $1.startedAt }) {
             out.append(Activity(text: "Handed to \(HandoffTarget.named(h.harness)), \(When.long(h.startedAt).lowercased())", agent: true, url: h.threadURL.flatMap(URL.init(string:))))
         }
-        if let reads = access?.agentReads, reads > 0 {
-            out.append(Activity(text: "Read by an agent \(reads == 1 ? "once" : "\(reads) times")", agent: true))
+        let matchingReads = reads?.captureID == c.id ? reads : nil
+        let agentReads = matchingReads?.agentReads ?? 0
+        if agentReads > 0 {
+            let times = agentReads == 1 ? "once" : "\(agentReads) times"
+            if let agent = matchingReads?.lastAgent.flatMap(AgentCatalog.displayName(agent:)) {
+                out.append(Activity(text: agentReads == 1 ? "Read once by \(agent)" : "Read \(times), last by \(agent)", agent: true))
+            } else {
+                out.append(Activity(text: "Read by an agent \(times)", agent: true))
+            }
         }
         let autoLinks = c.links.filter { $0.source == "auto" }.count
         let agentLinks = c.links.filter { $0.source == "agent" }.count

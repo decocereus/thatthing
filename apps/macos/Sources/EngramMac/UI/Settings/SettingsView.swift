@@ -57,7 +57,10 @@ struct SettingsView: View {
             .id(app.settingsPane)
         }
         .background(Palette.ground)
-        .task { await client.refreshAll() }
+        .task {
+            await client.refreshAll()
+            await app.syncHandoffTargetFromDaemon()
+        }
     }
 
     @ViewBuilder private var pane: some View {
@@ -188,14 +191,20 @@ private struct GeneralPane: View {
             SettingRow(title: "Open at login", detail: loginError, detailColor: Palette.text3) {
                 Toggle("", isOn: $openAtLogin).toggleStyle(QuietToggleStyle())
             }
-            SettingRow(title: "Hand off to", detail: "The agent Ask and capture pick first") {
+            SettingRow(
+                title: "Hand off to",
+                detail: app.handoffError ?? "The agent Ask and capture pick first",
+                detailColor: app.handoffError != nil ? Palette.accent : Palette.text2
+            ) {
                 Menu {
+                    Button("Automatic") { app.defaultAgentID = nil }
+                    Divider()
                     ForEach(HandoffTarget.allCases, id: \.self) { target in
-                        Button(target.name) { app.handoffTarget = target }
+                        Button(target.name) { app.defaultAgentID = target.rawValue }
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Text(app.handoffTarget.name)
+                        Text(app.defaultAgentDisplayName)
                         IconView(.chev, size: 10).foregroundStyle(Palette.text3)
                     }
                     .textStyle(.body)
@@ -375,7 +384,10 @@ private struct AgentsPane: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
     @State private var harnesses: [HarnessStatus] = []
+    @State private var readsBySlug: [String: Int] = [:]
+    @State private var unattributedReads = 0
     @State private var busy: String?
+    @State private var rechecking = false
     @State private var copied = false
 
     var body: some View {
@@ -383,6 +395,14 @@ private struct AgentsPane: View {
             ForEach(rows) { row in
                 SettingRow(title: row.name, detail: row.detail) {
                     trailing(for: row)
+                }
+            }
+            if unattributedReads > 0 {
+                SettingRow(
+                    title: "Unattributed reads",
+                    detail: "Earlier reads before per-agent tracking, or from other MCP clients"
+                ) {
+                    RowValue("\(unattributedReads.formatted()) \(unattributedReads == 1 ? "read" : "reads")")
                 }
             }
             SettingRow(title: "Another tool", detail: "Copy the MCP config into any client") {
@@ -393,16 +413,23 @@ private struct AgentsPane: View {
                 }
                 .buttonStyle(.outlineSmall)
             }
-            NotWiredNote(text: "Turning an agent off and its read history need daemon support (see report)")
+            SettingRow(title: "Sign-in", detail: "Signed in to Claude Code or Codex just now? Check again.") {
+                Button(rechecking ? "Checking…" : "Recheck") { recheck() }
+                    .buttonStyle(.outlineSmall)
+                    .disabled(rechecking)
+            }
         }
         .task {
             harnesses = (try? await client.fetchHarnessStatus(recheck: false)) ?? []
         }
+        .task(id: client.revision) { await loadReads() }
     }
 
     @ViewBuilder private func trailing(for row: AgentRow) -> some View {
         if busy == row.id {
             ProgressView().controlSize(.small)
+        } else if !row.usesMcp {
+            EmptyView()
         } else if row.connected {
             Toggle("", isOn: Binding(get: { true }, set: { _ in disconnect(row) }))
                 .toggleStyle(QuietToggleStyle())
@@ -416,6 +443,8 @@ private struct AgentsPane: View {
         let name: String
         let detected: Bool
         let connected: Bool
+        /// T3 Code takes hand-offs but has no MCP entry to turn on or off.
+        var usesMcp = true
         let detail: String
     }
 
@@ -441,7 +470,7 @@ private struct AgentsPane: View {
         if let t3 = harnesses.first(where: { $0.id == "t3-code" }) {
             rows.append(AgentRow(
                 id: "t3-code", name: t3.name.isEmpty ? "T3 Code" : t3.name,
-                detected: t3.installed, connected: t3.installed,
+                detected: t3.installed, connected: t3.installed, usesMcp: false,
                 detail: t3.installed ? "Threads can be started from Ask" : "Not found on this Mac"
             ))
         }
@@ -452,10 +481,36 @@ private struct AgentsPane: View {
         guard report.detected else { return "Not found on this Mac" }
         var parts: [String] = []
         parts.append(report.isEngramConnected ? "Connected" : "Found, not connected")
+        if let reads = readsBySlug[report.slug], reads > 0 {
+            parts.append("\(reads.formatted()) \(reads == 1 ? "read" : "reads")")
+        }
         if let status, status.supportsHandoff, status.installed {
             parts.append(status.authState == "authenticated" ? "Can take hand-offs" : "Sign in to take hand-offs")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// Per-agent read totals from `capture_agent_reads`. Any remaining reads (such as legacy
+    /// reads recorded before per-agent tracking, or reads from unnamed MCP clients) stay in
+    /// `unattributedReads` instead of being dropped or reassigned.
+    private func loadReads() async {
+        guard let activity = try? await client.fetchActivity(limit: 1000) else { return }
+        var totals: [String: Int] = [:]
+        var unattributed = 0
+        for row in activity where row.agentReads > 0 {
+            var attributed = 0
+            for (agent, count) in row.agentCounts where count > 0 {
+                if let slug = AgentCatalog.slug(forAgent: agent) {
+                    totals[slug, default: 0] += count
+                    attributed += count
+                }
+            }
+            if row.agentReads > attributed {
+                unattributed += row.agentReads - attributed
+            }
+        }
+        if totals != readsBySlug { readsBySlug = totals }
+        if unattributed != unattributedReads { unattributedReads = unattributed }
     }
 
     private func connect(_ row: AgentRow) {
@@ -471,11 +526,32 @@ private struct AgentsPane: View {
         }
     }
 
-    /// No endpoint removes the MCP entry yet, so this opens the agent's config instead.
+    /// Removes only Engram's entry from the agent's MCP config. Its other servers stay.
     private func disconnect(_ row: AgentRow) {
-        let root = client.scan?.harnesses.first { $0.slug == row.id }?.rootDir ?? ""
-        if !root.isEmpty { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: root)]) }
-        app.show("Remove the engram entry from \(row.name)'s MCP config to turn it off")
+        busy = row.id
+        Task {
+            defer { busy = nil }
+            do {
+                try await client.unregisterMcp(harness: row.id)
+                app.show("\(row.name) no longer reads your brain", dot: Palette.ok)
+            } catch {
+                app.show("Couldn't disconnect \(row.name). \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Probes sign-in again, so a fresh `claude auth login` or `codex login` shows at once.
+    private func recheck() {
+        rechecking = true
+        Task {
+            defer { rechecking = false }
+            do {
+                harnesses = try await client.fetchHarnessStatus(recheck: true)
+                await client.fetchScan()
+            } catch {
+                app.show("Couldn't check sign-in. \(error.localizedDescription)")
+            }
+        }
     }
 
     static func mcpConfig(_ client: DaemonClient) -> String {
@@ -509,6 +585,7 @@ private struct SyncPane: View {
     @State private var server = ""
     @State private var passphrase = ""
     @State private var error: String?
+    @State private var tokenInKeychain = false
 
     private var sync: SyncStatusSummary { client.status?.sync ?? .localOnly }
 
@@ -519,7 +596,7 @@ private struct SyncPane: View {
             }
             if sync.enabled {
                 SettingRow(title: "Relay") { RowValue(sync.serverURL ?? "") }
-                SettingRow(title: "Encryption") { RowValue("End-to-end") }
+                SettingRow(title: "Encryption") { RowValue(tokenInKeychain ? "End-to-end · Keychain" : "End-to-end") }
                 if !sync.conflicts.isEmpty {
                     SettingRow(title: "Conflicts", detail: "Both copies are kept in the vault") {
                         RowValue("\(sync.conflicts.count)")
@@ -544,6 +621,9 @@ private struct SyncPane: View {
             if let error {
                 Text(error).textStyle(.secondary, Palette.accent).padding(.top, 10)
             }
+        }
+        .task(id: sync.enabled) {
+            tokenInKeychain = (try? await client.fetchSettings())?.sync.tokenInKeychain ?? false
         }
     }
 
@@ -632,9 +712,7 @@ private struct VaultPane: View {
             SettingRow(title: "Search index", detail: status?.embeddingModel.map { "On this Mac · \($0)" }) {
                 RowValue("\(status?.embeddedCount ?? 0) of \(status?.captureCount ?? 0)")
             }
-            SettingRow(title: "Filing", detail: "Picks an area for each save") {
-                RowValue(providerName(status?.decisionsProvider))
-            }
+            FilingSettings(client: client)
             SettingRow(title: "Areas") {
                 RowValue("\(status?.spaceCounts.count ?? 0)")
             }
@@ -646,12 +724,141 @@ private struct VaultPane: View {
         let home = NSHomeDirectory()
         return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
     }
+}
 
-    private func providerName(_ raw: String?) -> String {
-        switch raw {
-        case "local", nil: "On this Mac"
-        case "gemini": "Gemini"
-        case let other?: other.capitalized
+/// The engine that files each save. Custom asks for an endpoint and the name of the
+/// environment variable holding its key; the key itself never passes through the app.
+private struct FilingSettings: View {
+    @ObservedObject var client: DaemonClient
+    @State private var settings: SettingsResponse?
+    @State private var editingCustom = false
+    @State private var endpoint = ""
+    @State private var keyEnv = ""
+    @State private var saving = false
+    @State private var error: String?
+
+    private static let providers = ["auto", "local", "gemini-decisions", "jev", "custom"]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(title: "Filing", detail: detail) {
+                if saving {
+                    ProgressView().controlSize(.small)
+                } else {
+                    providerMenu
+                }
+            }
+            if editingCustom { customForm }
+            if let error {
+                Text(error).textStyle(.secondary, Palette.accent).padding(.bottom, 10)
+            }
+        }
+        .task { await load() }
+    }
+
+    private var configured: String { settings?.decisions.provider ?? client.status?.decisionsProvider ?? "auto" }
+
+    private var detail: String {
+        let active = settings?.activeDecisionsProvider ?? client.status?.decisionsProvider
+        if configured == "auto", let active { return "Picks an area for each save · using \(Self.name(active))" }
+        return "Picks an area for each save"
+    }
+
+    private var providerMenu: some View {
+        Menu {
+            ForEach(Self.providers, id: \.self) { provider in
+                Button(Self.name(provider)) { choose(provider) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(Self.name(editingCustom ? "custom" : configured))
+                IconView(.chev, size: 10).foregroundStyle(Palette.text3)
+            }
+            .textStyle(.body)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .ringed(radius: Radius.control)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    private var customForm: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Endpoint").textStyle(.secondary, Palette.text2)
+            TextField("https://", text: $endpoint)
+                .textFieldStyle(.plain)
+                .textStyle(.body)
+                .padding(.horizontal, 10).frame(height: 30)
+                .ringed(Palette.panel, radius: 8, ring: Palette.line2)
+            Text("Key variable").textStyle(.secondary, Palette.text2)
+            TextField("The name of the environment variable, like MY_API_KEY", text: $keyEnv)
+                .textFieldStyle(.plain)
+                .textStyle(.body)
+                .padding(.horizontal, 10).frame(height: 30)
+                .ringed(Palette.panel, radius: 8, ring: Palette.line2)
+            HStack {
+                Button("Cancel") { editingCustom = false; error = nil }.buttonStyle(.outline)
+                Button("Use this endpoint") { saveCustom() }
+                    .buttonStyle(.primary)
+                    .disabled(endpoint.trimmingCharacters(in: .whitespaces).isEmpty || saving)
+            }
+            .padding(.top, 4)
+        }
+        .padding(.bottom, 14)
+    }
+
+    static func name(_ provider: String) -> String {
+        switch provider {
+        case "auto": "Automatic"
+        case "local": "On this Mac"
+        case "gemini-decisions", "gemini": "Gemini Decisions"
+        case "jev": "Jev"
+        case "custom": "Custom"
+        default: Format.titleCase(slug: provider)
+        }
+    }
+
+    private func load() async {
+        guard let fresh = try? await client.fetchSettings() else { return }
+        settings = fresh
+        endpoint = fresh.decisions.endpoint ?? ""
+        keyEnv = fresh.decisions.apiKeyEnv ?? ""
+    }
+
+    private func choose(_ provider: String) {
+        error = nil
+        if provider == "custom" {
+            editingCustom = true
+            return
+        }
+        editingCustom = false
+        guard provider != configured else { return }
+        save(DecisionsPatch(provider: provider))
+    }
+
+    /// Sends the endpoint only when it was edited: the daemon shows it without credentials, so
+    /// echoing it back unchanged could drop them.
+    private func saveCustom() {
+        let typed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let env = keyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
+        var patch = DecisionsPatch(provider: "custom", apiKeyEnv: env)
+        if typed != (settings?.decisions.endpoint ?? "") { patch.endpoint = typed }
+        save(patch) { editingCustom = false }
+    }
+
+    private func save(_ patch: DecisionsPatch, then done: @escaping () -> Void = {}) {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                settings = try await client.patchDecisions(patch)
+                error = nil
+                done()
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 }

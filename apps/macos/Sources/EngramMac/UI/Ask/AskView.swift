@@ -112,7 +112,7 @@ struct AskBox: View {
             .lineLimit(1...6)
             .focused($focused)
             .onChange(of: model.text) { model.textChanged() }
-            .onSubmit { model.ask(target: app.handoffTarget) }
+            .onSubmit { model.ask(waitingFor: app.pendingDefaultPatch) }
             .onKeyPress(.escape) {
                 if model.text.isEmpty { return .ignored }
                 model.text = ""
@@ -129,7 +129,7 @@ struct AskBox: View {
         HStack(spacing: 8) {
             Text("Hand off to").textStyle(.secondary, Palette.text2)
             HandoffMenu(app: app, model: model)
-            Button { model.ask(target: app.handoffTarget) } label: {
+            Button { model.ask(waitingFor: app.pendingDefaultPatch) } label: {
                 IconView(.up, size: 14, lineWidth: 1.6)
                     .foregroundStyle(Palette.onAccent)
                     .frame(width: 28, height: 28)
@@ -168,16 +168,20 @@ struct HandoffMenu: View {
 
     var body: some View {
         Menu {
+            Button("Automatic") {
+                app.defaultAgentID = nil
+            }
+            Divider()
             ForEach(HandoffTarget.allCases) { target in
                 Button {
-                    app.handoffTarget = target
+                    app.defaultAgentID = target.rawValue
                 } label: {
                     Text(label(for: target))
                 }
             }
         } label: {
             HStack(spacing: 6) {
-                Text(app.handoffTarget.name).textStyle(.secondary, Palette.text)
+                Text(app.defaultAgentDisplayName).textStyle(.secondary, Palette.text)
                 IconView(.chev, size: 12).foregroundStyle(Palette.text2)
             }
             .padding(.horizontal, 10)
@@ -240,14 +244,14 @@ private struct Suggestions: View {
         if !model.recent.isEmpty {
             out.append(Suggestion(title: "Pick up my latest saves") {
                 model.text = "What did I save most recently, and what should I do with it?"
-                model.ask(target: app.handoffTarget)
+                model.ask(waitingFor: app.pendingDefaultPatch)
             })
         }
         let areas = (app.client.status?.spaceCounts ?? []).filter { $0.slug != "inbox" && $0.count > 0 }
         if let top = areas.max(by: { $0.count < $1.count }) {
             out.append(Suggestion(title: "What did I save about \(top.name.lowercased())?") {
                 model.text = "What did I save about \(top.name.lowercased())?"
-                model.ask(target: app.handoffTarget)
+                model.ask(waitingFor: app.pendingDefaultPatch)
             })
         }
         if let latest = model.recent.first?.hit.space, latest != "inbox" {

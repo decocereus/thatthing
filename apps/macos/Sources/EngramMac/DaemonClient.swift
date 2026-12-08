@@ -212,6 +212,8 @@ final class DaemonClient: ObservableObject {
     }
 
     private func handle(_ event: DaemonEvent) {
+        // Every change reloads the views once per burst. That includes `agent_read`, so the
+        // Brain lights a dot in the accent colour as soon as an agent opens it over MCP.
         guard event.kind == "connected" else {
             lastEventRevision = max(lastEventRevision ?? 0, event.revision)
             scheduleRefresh()

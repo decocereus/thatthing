@@ -599,7 +599,8 @@ async fn cli_handoff_returns_a_quoted_launch_command() {
     assert_eq!(resp.harness, "claude");
     assert!(!resp.launched);
     let cmd = resp.launch_command.unwrap();
-    assert!(cmd.starts_with("claude '# Task"));
+    let expected_bin = crate::handoff::shell_quote(bin.path().join("claude").to_str().unwrap());
+    assert!(cmd.starts_with(&format!("{expected_bin} '# Task")), "{cmd}");
     assert!(cmd.contains(r"Don'\''t break it"));
 
     let req = HandoffRequest { harness: Some("codex".into()), ..req };

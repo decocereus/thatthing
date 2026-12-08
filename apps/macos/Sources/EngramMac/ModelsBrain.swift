@@ -117,6 +117,8 @@ struct BrainNode: Decodable, Equatable, Identifiable {
     let agentReads: Int
     let linkCount: Int
     let hasChildren: Bool
+    /// Distinct groups inside an area. Zero for groups and captures.
+    let groupCount: Int
     let summary: String?
     let intent: String?
 
@@ -139,6 +141,7 @@ struct BrainNode: Decodable, Equatable, Identifiable {
         agentReads = c.int("agent_reads") ?? 0
         linkCount = c.int("link_count") ?? 0
         hasChildren = c.value("has_children", or: false)
+        groupCount = c.int("group_count") ?? 0
         summary = c.text("summary")
         intent = c.text("intent")
     }
@@ -250,10 +253,11 @@ struct AskEventWire: Decodable {
     }
 }
 
-/// The hand-off targets the design names, mapped to bridge ids.
+/// The hand-off targets the app offers directly, mapped to daemon bridge ids.
 enum HandoffTarget: String, CaseIterable, Identifiable {
     case claudeCode = "claude"
     case codex = "codex"
+    case opencode = "opencode"
     case t3Code = "t3-code"
 
     var id: String { rawValue }
@@ -262,18 +266,25 @@ enum HandoffTarget: String, CaseIterable, Identifiable {
         switch self {
         case .claudeCode: "Claude Code"
         case .codex: "Codex"
+        case .opencode: "OpenCode"
         case .t3Code: "T3 Code"
         }
     }
 
     static func named(_ bridgeID: String) -> String {
-        HandoffTarget(rawValue: bridgeID)?.name ?? Format.titleCase(slug: bridgeID)
+        if let known = HandoffTarget(rawValue: bridgeID) { return known.name }
+        switch bridgeID {
+        case "claude-agent-acp": return "Claude Code (ACP)"
+        case "codex-acp": return "Codex (ACP)"
+        case "antigravity-acp": return "Antigravity (ACP)"
+        default: return Format.titleCase(slug: bridgeID)
+        }
     }
 }
 
-/// The Library's tabs. The daemon has six capture types; the design groups them into five kinds.
+/// The Library's tabs. The daemon has six capture types; the design groups them into four kinds.
 enum LibraryKind: String, CaseIterable, Identifiable {
-    case all, articles, videos, images, notes, voice
+    case all, articles, videos, images, notes
 
     var id: String { rawValue }
 
@@ -284,7 +295,6 @@ enum LibraryKind: String, CaseIterable, Identifiable {
         case .videos: "Videos"
         case .images: "Images"
         case .notes: "Notes"
-        case .voice: "Voice"
         }
     }
 
@@ -295,11 +305,10 @@ enum LibraryKind: String, CaseIterable, Identifiable {
         case .videos: "Video"
         case .images: "Image"
         case .notes: "Note"
-        case .voice: "Voice note"
         }
     }
 
-    /// Daemon `type` values in this tab. Voice has none yet (backend gap).
+    /// Daemon `type` values in this tab.
     var types: [String] {
         switch self {
         case .all: []
@@ -307,7 +316,6 @@ enum LibraryKind: String, CaseIterable, Identifiable {
         case .videos: ["video"]
         case .images: ["screenshot"]
         case .notes: ["note"]
-        case .voice: []
         }
     }
 
@@ -318,7 +326,6 @@ enum LibraryKind: String, CaseIterable, Identifiable {
         case .videos: .video
         case .images: .image
         case .notes: .note
-        case .voice: .voice
         }
     }
 
@@ -342,5 +349,164 @@ struct SyncRegisterResponse: Decodable {
         vaultID = c.value("vault_id", or: "")
         synced = c.value("synced", or: false)
         warning = c.text("warning")
+    }
+}
+
+// MARK: - Quick Capture filing guess
+
+/// `POST /api/classify/preview`: where the capture being typed would land. Nothing is saved.
+struct ClassifyPreviewResponse: Decodable, Equatable {
+    let space: String
+    let spaceName: String
+    let confidence: Double
+    /// An existing group of `space` the text names ("storytelling/hooks").
+    let group: String?
+    let tags: [String]
+    let reason: String?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        let space = c.value("space", or: "inbox")
+        self.space = space
+        spaceName = c.text("space_name") ?? Format.titleCase(slug: space)
+        confidence = c.value("confidence", or: 0)
+        group = c.text("group")
+        tags = c.value("tags", or: [])
+        reason = c.text("reason")
+    }
+}
+
+// MARK: - Settings
+
+/// `GET /api/config/settings`. Holds no tokens or keys.
+struct SettingsResponse: Decodable, Equatable {
+    let decisions: DecisionsSettings
+    /// The engine filing saves right now: "local", "gemini-decisions", "jev" or "custom".
+    let activeDecisionsProvider: String
+    let agentBridge: AgentBridgeSettings
+    let sync: SyncSettingsSummary
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        decisions = try c.decode(DecisionsSettings.self, forKey: AnyKey("decisions"))
+        activeDecisionsProvider = c.value("active_decisions_provider", or: "local")
+        agentBridge = try c.decode(AgentBridgeSettings.self, forKey: AnyKey("agent_bridge"))
+        sync = try c.decode(SyncSettingsSummary.self, forKey: AnyKey("sync"))
+    }
+}
+
+struct DecisionsSettings: Decodable, Equatable {
+    /// "auto", "local", "gemini-decisions", "jev" or "custom".
+    let provider: String
+    /// Shown without credentials or query.
+    let endpoint: String?
+    let model: String?
+    /// The name of the environment variable holding the key, never the key.
+    let apiKeyEnv: String?
+    let confidenceThreshold: Double
+    let linkThreshold: Double
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        provider = c.text("provider") ?? "auto"
+        endpoint = c.text("endpoint")
+        model = c.text("model")
+        apiKeyEnv = c.text("api_key_env")
+        confidenceThreshold = c.value("confidence_threshold", or: 0.7)
+        linkThreshold = c.value("link_threshold", or: 0.8)
+    }
+}
+
+struct AgentBridgeSettings: Decodable, Equatable {
+    /// Bridge id Ask uses when none is named: "claude", "codex", "t3-code".
+    let defaultHarness: String?
+    let t3CodeMcpURL: String?
+    let askTimeoutSecs: Int
+    let probeTimeoutSecs: Int
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        defaultHarness = c.text("default_harness")
+        t3CodeMcpURL = c.text("t3_code_mcp_url")
+        askTimeoutSecs = c.int("ask_timeout_secs") ?? 120
+        probeTimeoutSecs = c.int("probe_timeout_secs") ?? 5
+    }
+}
+
+struct SyncSettingsSummary: Decodable, Equatable {
+    let enabled: Bool
+    let serverURL: String?
+    let vaultID: String?
+    /// The sync token lives in the macOS Keychain, not `engram.toml`.
+    let tokenInKeychain: Bool
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        enabled = c.value("enabled", or: false)
+        serverURL = c.text("server_url")
+        vaultID = c.text("vault_id")
+        tokenInKeychain = c.value("token_in_keychain", or: false)
+    }
+}
+
+/// `PATCH /api/config/decisions`. Encoded with `.convertToSnakeCase`; nil fields stay as they
+/// are and an empty string clears an optional one.
+struct DecisionsPatch: Encodable {
+    var provider: String?
+    var endpoint: String?
+    var model: String?
+    var apiKeyEnv: String?
+}
+
+// MARK: - Activity and auto-grouping
+
+/// One row of `GET /api/activity`: local opens and agent reads of a capture.
+struct ActivityRow: Decodable, Equatable, Identifiable {
+    var id: String { captureID }
+    let captureID: String
+    let accessCount: Int
+    let agentReads: Int
+    let lastAccessedAt: String?
+    let lastAgent: String?
+    /// Per-agent read counts (`agent_name -> reads`).
+    let agentCounts: [String: Int]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        captureID = c.value("capture_id", or: "")
+        accessCount = c.int("access_count") ?? 0
+        agentReads = c.int("agent_reads") ?? 0
+        lastAccessedAt = c.text("last_accessed_at")
+        lastAgent = c.text("last_agent")
+        agentCounts = c.value("agent_counts", or: [:])
+    }
+}
+
+/// `POST /api/spaces/{slug}/auto-group`.
+struct AutoGroupResponse: Decodable, Equatable {
+    struct Created: Decodable, Equatable {
+        let group: String
+        let captureIDs: [String]
+        let namedBy: String
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.fields()
+            group = c.value("group", or: "")
+            captureIDs = c.value("capture_ids", or: [])
+            namedBy = c.value("named_by", or: "local")
+        }
+    }
+
+    let space: String
+    let dryRun: Bool
+    let groupsCreated: [Created]
+    let capturesAssigned: Int
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        space = c.value("space", or: "")
+        dryRun = c.value("dry_run", or: false)
+        groupsCreated = c.value("groups_created", or: [])
+        capturesAssigned = c.int("captures_assigned") ?? 0
     }
 }

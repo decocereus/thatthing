@@ -66,8 +66,12 @@ final class AskModel: ObservableObject {
         if let list = try? await client.fetchHarnessStatus() { harnesses = list }
     }
 
+    func status(of harnessID: String) -> HarnessStatus? {
+        harnesses.first { $0.id == harnessID }
+    }
+
     func status(of target: HandoffTarget) -> HarnessStatus? {
-        harnesses.first { $0.id == target.rawValue }
+        status(of: target.rawValue)
     }
 
     // MARK: - Typing
@@ -90,7 +94,10 @@ final class AskModel: ObservableObject {
 
     // MARK: - Ask
 
-    func ask(target: HandoffTarget) {
+    /// Sends `harness: nil` so the daemon always resolves the live persisted `default_harness`
+    /// (including external edits and fallback when a configured default is missing). Awaits any
+    /// in-flight menu update first so an immediate Enter after switching picks the new default.
+    func ask(waitingFor pendingDefaultPatch: Task<Void, Never>? = nil) {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         askTask?.cancel()
@@ -104,10 +111,11 @@ final class AskModel: ObservableObject {
         handoffStatus = nil
         answering = true
         phase = .answer
-        let harness = status(of: target)?.supportsAsk == true ? target.rawValue : nil
         askTask = Task {
+            await pendingDefaultPatch?.value
+            guard !Task.isCancelled else { return }
             do {
-                for try await event in client.ask(q, harness: harness) {
+                for try await event in client.ask(q, harness: nil) {
                     switch event {
                     case .sources(let hits, _): sources = hits
                     case .delta(let chunk): answer += chunk
@@ -174,8 +182,13 @@ final class AskModel: ObservableObject {
                     if let raw = result.threadURL, let url = URL(string: raw) { NSWorkspace.shared.open(url) }
                 } else if let command = result.launchCommand {
                     Clipboard.copy(command)
-                    handoffStatus = "Copied the command to start it in \(target.name)"
-                    app.show("Command copied. Paste it in a terminal", dot: Palette.accent)
+                    if TerminalLauncher.launch(command: command) {
+                        handoffStatus = "Opened in Terminal (command also copied)"
+                        app.show("Opened \(target.name) in Terminal", dot: Palette.accent)
+                    } else {
+                        handoffStatus = "Copied the command to start it in \(target.name)"
+                        app.show("Command copied. Paste it in a terminal", dot: Palette.accent)
+                    }
                 }
             } catch {
                 handoffStatus = error.localizedDescription

@@ -10,41 +10,6 @@ use engram_protocol::{
 // POST /api/classify/preview
 // ----------------------------------------------------------------------------
 
-/// Lowercase alphanumeric words of `text`.
-fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// Whether `phrase` occurs as consecutive whole words in `tokens`.
-fn contains_phrase(tokens: &[String], phrase: &[String]) -> bool {
-    !phrase.is_empty() && tokens.windows(phrase.len()).any(|w| w == phrase)
-}
-
-/// The existing group of a space that the text names, by its full path or its last segment
-/// (`storytelling/hooks` matches "storytelling hooks" or "hooks"). The deepest, then longest,
-/// match wins.
-fn match_existing_group(groups: &[String], text: &str) -> Option<String> {
-    let tokens = words(text);
-    if tokens.is_empty() {
-        return None;
-    }
-    groups
-        .iter()
-        .filter(|group| {
-            // Names under 3 letters (`ai`, `ux`) match too much ordinary text.
-            let matches = |phrase: Vec<String>| phrase.iter().map(String::len).sum::<usize>() >= 3 && contains_phrase(&tokens, &phrase);
-            matches(words(group)) || group.rsplit('/').next().is_some_and(|leaf| matches(words(leaf)))
-        })
-        .max_by(|a, b| {
-            let depth = |g: &String| g.split('/').count();
-            depth(a).cmp(&depth(b)).then_with(|| a.len().cmp(&b.len())).then_with(|| b.cmp(a))
-        })
-        .cloned()
-}
-
 fn space_name(cfg: &EngramConfig, slug: &str) -> String {
     cfg.spaces.iter().find(|s| s.slug == slug).map(|s| s.name.clone()).unwrap_or_else(|| slug.to_string())
 }
@@ -86,7 +51,12 @@ pub(crate) async fn api_classify_preview(
         .filter(|u| !u.is_empty())
         .map(str::to_string)
         .or_else(|| extract_url_from_content(content));
-    if content.trim().is_empty() && intent.trim().is_empty() && title.is_none() && url.is_none() {
+    let ocr_text = req
+        .ocr_text
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    if content.trim().is_empty() && intent.trim().is_empty() && title.is_none() && url.is_none() && ocr_text.is_none() {
         return Ok(Json(ClassifyPreviewResponse {
             space_name: space_name(&cfg, "inbox"),
             space: "inbox".into(),
@@ -102,11 +72,13 @@ pub(crate) async fn api_classify_preview(
         intent: intent.to_string(),
         source_url: url.clone(),
         capture_type: req.capture_type.clone(),
+        ocr_text,
         ..Default::default()
     };
+    let normalized_content = engram_index::classification_content(&probe);
     let capture_type = initial_capture_type(&probe, url.as_deref());
     let cls = LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
-        content: content.to_string(),
+        content: normalized_content.clone(),
         intent: intent.to_string(),
         title: title.clone(),
         source_url: url,
@@ -114,7 +86,7 @@ pub(crate) async fn api_classify_preview(
         spaces: cfg.spaces.clone(),
     });
 
-    let text = format!("{intent} {} {content}", title.as_deref().unwrap_or(""));
+    let text = format!("{intent} {} {normalized_content}", title.as_deref().unwrap_or(""));
     let group = if cls.space == "inbox" {
         None
     } else {
@@ -122,7 +94,7 @@ pub(crate) async fn api_classify_preview(
             .distinct_groups_by_space()?
             .remove(&cls.space)
             .unwrap_or_default();
-        match_existing_group(&groups, &text)
+        engram_index::match_existing_group(&groups, &text)
     };
 
     // Match `write_capture`: tags come from `intent` hashtags (never `#include` in pasted content),
@@ -357,6 +329,7 @@ pub(crate) async fn api_patch_agent_bridge(
 mod tests {
     use super::*;
     use crate::tests::{send, send_json, test_app_with_state};
+    use engram_index::match_existing_group;
 
     #[test]
     fn group_matching_prefers_the_deepest_named_group() {
@@ -425,6 +398,72 @@ mod tests {
         assert_eq!(listed.as_array().unwrap().len(), 1);
         let (code, _, _) = send(&app, "POST", "/api/classify/preview", None).await;
         assert!(code.is_client_error());
+
+        // Saving the same payload lands in the same existing group that preview promised.
+        let (code, saved) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "video editing pacing tips: better hooks and cuts for retention",
+            "intent": "editing inspo #shorts",
+            "skip_enrich": true
+        }))).await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        assert_eq!(saved["frontmatter"]["space"], "video-editing");
+        assert_eq!(saved["frontmatter"]["group"], "storytelling/hooks");
+
+        // A screenshot whose OCR includes a `## Text in Image` heading shares the daemon's
+        // `clean_ocr_text` normalization on both preview and save, so neither falsely matches a
+        // `text-in-image` group while both match `screenshot` / `storytelling/hooks` identically.
+        for g in ["screenshot", "text-in-image"] {
+            let req = CaptureRequest { content: format!("Saved {g}"), ..Default::default() };
+            let mut item = engram_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9).unwrap();
+            item.frontmatter.group = Some(g.into());
+            engram_core::save_capture_item(&paths, &item).unwrap();
+            BrainIndex::open(&paths.index_db).unwrap().upsert_capture(&item).unwrap();
+        }
+
+        let heading_ocr = format!("## Text in Image\n{} video editing hooks", "filler ".repeat(2_400));
+        let cleaned_title = engram_core::clean_ocr_text(&heading_ocr)
+            .and_then(|s| s.lines().next().map(str::to_string));
+        let (code, ocr_guess) = send_json(&app, "POST", "/api/classify/preview", Some(serde_json::json!({
+            "content": "Screenshot",
+            "intent": "",
+            "title": cleaned_title,
+            "capture_type": "screenshot",
+            "ocr_text": heading_ocr
+        }))).await;
+        assert_eq!(code, StatusCode::OK, "{ocr_guess}");
+        assert_eq!(ocr_guess["space"], "video-editing");
+        assert_eq!(ocr_guess["group"], "storytelling/hooks", "preview shares clean_ocr_text limit & heading strip: {ocr_guess}");
+
+        let (code, ocr_saved) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Screenshot",
+            "intent": "",
+            "title": cleaned_title,
+            "capture_type": "screenshot",
+            "ocr_text": heading_ocr,
+            "skip_enrich": true
+        }))).await;
+        assert_eq!(code, StatusCode::OK, "{ocr_saved}");
+        assert_eq!(ocr_saved["frontmatter"]["space"], "video-editing");
+        assert_eq!(ocr_saved["frontmatter"]["group"], "storytelling/hooks");
+
+        // Image-only draft routed to video-editing via #video-editing matches `screenshot` on both.
+        let (code, img_guess) = send_json(&app, "POST", "/api/classify/preview", Some(serde_json::json!({
+            "content": "Screenshot",
+            "intent": "#video-editing",
+            "capture_type": "screenshot"
+        }))).await;
+        assert_eq!(code, StatusCode::OK, "{img_guess}");
+        assert_eq!(img_guess["space"], "video-editing");
+        assert_eq!(img_guess["group"], "screenshot");
+        let (code, img_saved) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Screenshot",
+            "intent": "#video-editing",
+            "capture_type": "screenshot",
+            "skip_enrich": true
+        }))).await;
+        assert_eq!(code, StatusCode::OK, "{img_saved}");
+        assert_eq!(img_saved["frontmatter"]["space"], img_guess["space"]);
+        assert_eq!(img_saved["frontmatter"]["group"], img_guess["group"]);
     }
 
     fn config_text(paths: &VaultPaths) -> String {

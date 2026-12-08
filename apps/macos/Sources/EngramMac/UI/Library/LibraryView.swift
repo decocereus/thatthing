@@ -58,7 +58,6 @@ struct LibraryView: View {
 
     private var emptyText: String {
         switch app.libraryKind {
-        case .voice: "Voice notes will show here once Engram can save them."
         case .all: "Nothing saved yet. Press ⌥Space anywhere to save a thought."
         default: "No \(app.libraryKind.title.lowercased()) yet."
         }
@@ -178,7 +177,7 @@ private struct LibraryRow: View {
 
 /// Shared descriptions for rows and the card.
 enum ItemText {
-    /// "Essay · 8 min read", "youtube.com · 12:04", "Screenshot", "Note".
+    /// "Essay · 8 min read", "youtube.com · 12:04", "UI Design", "Screenshot", "Note".
     static func subtitle(_ c: any CaptureDescribing) -> String {
         var parts: [String] = []
         switch LibraryKind(type: c.type) {
@@ -188,18 +187,29 @@ enum ItemText {
         case .articles:
             parts.append(c.displayDomain ?? CaptureKind(raw: c.type).singular)
             if let w = c.wordCount, w > 0 { parts.append(Format.readingTime(words: w)) }
-        case .images: parts.append("Screenshot")
+        case .images: parts.append(imageLabel(c) ?? "Screenshot")
         default: parts.append("Note")
         }
         return parts.joined(separator: " · ")
     }
 
-    /// The small line above the card title: "Article · 8 min read".
+    /// The small line above the card title: "Article · 8 min read", "Image · Receipt".
     static func kindLine(_ c: any CaptureDescribing) -> String {
         var parts = [LibraryKind(type: c.type).singular]
+        if LibraryKind(type: c.type) == .images, let label = imageLabel(c) { parts.append(label) }
         if let w = c.wordCount, w > 0, LibraryKind(type: c.type) == .articles { parts.append(Format.readingTime(words: w)) }
         if let d = c.durationSecs { parts.append(Format.duration(d)) }
         return parts.joined(separator: " · ")
+    }
+
+    /// What Engram decided an image shows: `ui-design` reads "UI Design", `receipt` "Receipt".
+    static func imageLabel(_ c: any CaptureDescribing) -> String? {
+        guard let raw = c.mediaCategory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let acronyms: Set<String> = ["ui", "ux", "ai", "api", "pdf", "qr"]
+        return raw
+            .split { $0 == "-" || $0 == "_" || $0 == " " }
+            .map { word in acronyms.contains(word.lowercased()) ? word.uppercased() : word.prefix(1).uppercased() + word.dropFirst().lowercased() }
+            .joined(separator: " ")
     }
 }
 

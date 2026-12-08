@@ -101,15 +101,25 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\0', "").replace('\'', r"'\''"))
 }
 
-/// A terminal command that opens `harness` with `prompt`, for harnesses Engram cannot drive.
-pub fn launch_command(harness: &str, prompt: &str) -> Option<String> {
+/// A terminal command that opens `harness` with `prompt`, using `binary_path` when known so
+/// Terminal.app does not depend on `PATH` containing `~/.local/bin` or `~/.bun/bin`.
+pub fn launch_command_with_binary(harness: &str, binary_path: Option<&str>, prompt: &str) -> Option<String> {
+    let bin = binary_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(shell_quote);
     let quoted = shell_quote(prompt);
     match harness {
-        "claude" => Some(format!("claude {quoted}")),
-        "codex" => Some(format!("codex {quoted}")),
-        "opencode" => Some(format!("opencode --prompt {quoted}")),
+        "claude" => Some(format!("{} {quoted}", bin.as_deref().unwrap_or("claude"))),
+        "codex" => Some(format!("{} {quoted}", bin.as_deref().unwrap_or("codex"))),
+        "opencode" => Some(format!("{} --prompt {quoted}", bin.as_deref().unwrap_or("opencode"))),
         _ => None,
     }
+}
+
+/// A terminal command that opens `harness` with `prompt`, for harnesses Engram cannot drive.
+pub fn launch_command(harness: &str, prompt: &str) -> Option<String> {
+    launch_command_with_binary(harness, None, prompt)
 }
 
 /// A thread T3 Code created.
@@ -442,6 +452,11 @@ pub(crate) mod tests {
         assert_eq!(String::from_utf8(out.stdout).unwrap(), prompt);
         assert!(launch_command("opencode", "p").unwrap().starts_with("opencode --prompt '"));
         assert!(launch_command("codex-acp", "p").is_none());
+        let with_bin = launch_command_with_binary("claude", Some("/Users/a b/.local/bin/claude"), "hi").unwrap();
+        assert_eq!(with_bin, "'/Users/a b/.local/bin/claude' 'hi'");
+        let opencode_bin = launch_command_with_binary("opencode", Some("/Users/u/.bun/bin/opencode"), "hi").unwrap();
+        assert_eq!(opencode_bin, "'/Users/u/.bun/bin/opencode' --prompt 'hi'");
+        assert_eq!(launch_command_with_binary("codex", Some("   "), "hi").unwrap(), "codex 'hi'");
     }
 
     #[test]

@@ -19,7 +19,7 @@ use engram_protocol::{
     LinkSource, LinkTargetKind, SpaceDef,
 };
 use rusqlite::params;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 
 /// Which part of the brain a graph shows.
@@ -466,6 +466,7 @@ impl<'a> Ctx<'a> {
             agent_reads: c.agent_reads,
             link_count: self.link_counts[i],
             has_children: false,
+            group_count: 0,
             summary: if detailed { c.summary.clone() } else { None },
             intent: if detailed { Some(c.intent.clone()).filter(|s| !s.trim().is_empty()) } else { None },
         }
@@ -604,6 +605,11 @@ fn brain_view(ctx: &Ctx<'_>, max_points: usize) -> (Vec<BrainNode>, Vec<BrainEdg
     for (slug, (label, desc, dir)) in &ctx.spaces {
         let m = members.get(slug.as_str()).map(Vec::as_slice).unwrap_or(&[]);
         let (access, agent, _, maturity) = ctx.totals(m);
+        let group_count = m
+            .iter()
+            .filter_map(|&i| ctx.capture(i).group.as_deref().map(str::trim).filter(|g| !g.is_empty()))
+            .collect::<HashSet<&str>>()
+            .len();
         let pos = space_position(*dir);
         nodes.push(BrainNode {
             id: space_node_id(slug),
@@ -622,6 +628,7 @@ fn brain_view(ctx: &Ctx<'_>, max_points: usize) -> (Vec<BrainNode>, Vec<BrainEdg
             agent_reads: agent,
             link_count: space_links.get(slug.as_str()).copied().unwrap_or(0),
             has_children: !m.is_empty(),
+            group_count,
             summary: Some(desc.clone()).filter(|d| !d.trim().is_empty()),
             intent: None,
         });
@@ -761,6 +768,7 @@ fn zoom_view(
             agent_reads: agent,
             link_count: links,
             has_children: !members.is_empty(),
+            group_count: 0,
             summary: None,
             intent: None,
         });
@@ -958,6 +966,20 @@ mod tests {
         assert_eq!(spaces, vec!["space:building", "space:empty", "space:video-editing"]);
         let empty = a.nodes.iter().find(|n| n.id == "space:empty").unwrap();
         assert_eq!((empty.item_count, empty.has_children, empty.maturity), (0, false, 0.0));
+        let group_counts: Vec<(&str, usize)> = a
+            .nodes
+            .iter()
+            .filter(|n| n.kind == BrainNodeKind::Space)
+            .map(|n| (n.id.as_str(), n.group_count))
+            .collect();
+        assert_eq!(
+            group_counts,
+            vec![("space:building", 1), ("space:empty", 0), ("space:video-editing", 4)],
+            "distinct non-empty group paths per space"
+        );
+        assert!(a.nodes.iter().filter(|n| n.kind != BrainNodeKind::Space).all(|n| n.group_count == 0));
+        let json = serde_json::to_value(empty).unwrap();
+        assert!(json.get("group_count").is_none(), "zero group_count is omitted");
         assert_eq!(a.nodes.iter().filter(|n| n.kind == BrainNodeKind::Capture).count(), 7);
         for n in &a.nodes {
             for v in [n.x, n.y, n.z] {

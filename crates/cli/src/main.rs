@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Path as AxPath, Query, Request, State},
+    extract::{DefaultBodyLimit, Path as AxPath, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{
@@ -18,7 +18,8 @@ use engram_core::{
     apply_reconcile_plan, default_vault_dir, extract_domain,
     extract_url_from_content, init_vault, list_captures, load_or_init_config,
     parse_capture_markdown, plan_reconcile, read_capture_by_id, register_engram_mcp,
-    register_engram_mcp_all, save_capture_item, save_config, scan_machine, slugify, VaultPaths,
+    register_engram_mcp_all, save_capture_item, save_config, scan_machine, slugify,
+    unregister_engram_mcp, VaultPaths,
 };
 use engram_core::adapters::McpRegistration;
 use engram_core::SecretStore;
@@ -515,8 +516,41 @@ async fn main() -> Result<()> {
             println!("Enriched {updated} capture(s).");
         }
         Commands::Mcp => {
-            let server = McpServer::new(vault_root);
+            let pending: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_millis(500))
+                .timeout(Duration::from_secs(1))
+                .build()
+                .ok();
+            let observer_vault = vault_root.clone();
+            let observer_pending = pending.clone();
+            let server = McpServer::new(vault_root).with_read_observer(Arc::new(move |capture_id, agent| {
+                let Some(http) = http.clone() else {
+                    return;
+                };
+                let Some(base) = resolve_stdio_daemon_url(&observer_vault) else {
+                    return;
+                };
+                let url = format!("{base}/api/captures/{capture_id}/agent-read");
+                let agent = agent.to_string();
+                let handle = tokio::spawn(async move {
+                    let _ = http.post(url).json(&serde_json::json!({ "agent": agent })).send().await;
+                });
+                let mut list = observer_pending.lock().unwrap_or_else(|p| p.into_inner());
+                list.retain(|h| !h.is_finished());
+                list.push(handle);
+            }));
             server.run_stdio().await?;
+            let handles = std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner()));
+            if !handles.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                    for h in handles {
+                        let _ = h.await;
+                    }
+                })
+                .await;
+            }
         }
         Commands::McpToken { rotate } => {
             let (paths, mut cfg) = load_or_init_config(&vault_root)?;
@@ -695,6 +729,10 @@ const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// The one-shot CLI can wait longer, e.g. for a local Ollama model to load.
 const CLI_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Request body cap for `POST /api/capture`: a 40 MB attachment is ~53.4 MB as base64, plus
+/// the JSON around it. Every other route keeps axum's 2 MiB default.
+const CAPTURE_BODY_LIMIT: usize = 56 * 1024 * 1024;
+
 /// Events buffered per `GET /api/events` subscriber before a slow one is told to refresh.
 const EVENT_BUFFER: usize = 128;
 
@@ -720,9 +758,18 @@ impl EventBus {
 
     /// Send an event to every subscriber. Having no subscribers is not an error.
     fn emit(&self, kind: DaemonEventKind, id: Option<String>) {
+        self.send(kind, id, None);
+    }
+
+    /// Tell subscribers an agent just read `capture_id` over MCP.
+    fn emit_agent_read(&self, capture_id: &str, agent: &str) {
+        self.send(DaemonEventKind::AgentRead, Some(capture_id.to_string()), Some(agent.to_string()));
+    }
+
+    fn send(&self, kind: DaemonEventKind, id: Option<String>, agent: Option<String>) {
         let mut revision = self.lock_revision();
         *revision += 1;
-        let _ = self.tx.send(DaemonEvent { kind, id, revision: *revision });
+        let _ = self.tx.send(DaemonEvent { kind, id, agent, revision: *revision });
     }
 
     /// Atomically subscribe and snapshot the current revision under one lock so no event
@@ -780,6 +827,10 @@ struct DaemonState {
     secrets: SecretStore,
     /// Per-space guard and cooldown for automatic sub-grouping.
     auto_group_gate: Arc<std::sync::Mutex<auto_group::AutoGroupGate>>,
+    /// Home directory whose harness configs MCP connect/disconnect edits; `None` is the real one.
+    harness_home: Option<PathBuf>,
+    /// Per-session agent names captured during HTTP MCP `initialize` (LRU-bounded).
+    mcp_sessions: Arc<std::sync::Mutex<McpSessions>>,
 }
 
 impl DaemonState {
@@ -796,8 +847,25 @@ impl DaemonState {
             config_lock: Arc::new(Mutex::new(())),
             secrets: SecretStore::from_env(),
             auto_group_gate: Arc::default(),
+            harness_home: None,
+            mcp_sessions: Arc::default(),
             vault_root,
         }
+    }
+
+    /// Edit harness configs under `home` instead of the real home directory (tests).
+    #[cfg(test)]
+    fn with_harness_home(mut self, home: PathBuf) -> Self {
+        self.harness_home = Some(home);
+        self
+    }
+
+    /// The home directory holding harness MCP configs.
+    fn harness_home(&self) -> Result<PathBuf, ApiError> {
+        self.harness_home
+            .clone()
+            .or_else(dirs::home_dir)
+            .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no home directory"))
     }
 
     /// An agent bridge from `[agent_bridge]` and the environment. `mcp` is Engram's own MCP
@@ -1075,8 +1143,10 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
         ip if ip.is_unspecified() => std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
         ip => ip,
     };
+    let daemon_url = format!("http://{}", SocketAddr::new(mcp_host, local_addr.port()));
+    let _daemon_url_guard = DaemonUrlFile::write(&paths, &daemon_url);
     let mcp = McpEndpoint {
-        url: format!("http://{}/mcp", SocketAddr::new(mcp_host, local_addr.port())),
+        url: format!("{daemon_url}/mcp"),
         bearer: std::env::var("ENGRAM_MCP_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -1154,9 +1224,14 @@ fn local_api_router() -> Router<DaemonState> {
         .route("/api/captures/{id}/links", post(api_add_link))
         .route("/api/captures/{id}/links/{target}", axum::routing::delete(api_remove_link))
         .route("/api/captures/{id}/access", post(api_record_access))
+        .route("/api/captures/{id}/agent-read", post(api_notify_agent_read))
         .route("/api/brain/graph", get(api_brain_graph))
         .route("/api/search", get(api_search))
-        .route("/api/capture", post(api_capture))
+        // Base64 attachments (up to the 40 MB cap) need more than axum's 2 MiB default.
+        .route(
+            "/api/capture",
+            post(api_capture).layer(DefaultBodyLimit::max(CAPTURE_BODY_LIMIT)),
+        )
         .route("/api/preview", post(api_preview))
         .route("/api/attachments/{filename}", get(api_attachment))
         .route("/api/sync", post(api_sync))
@@ -1167,6 +1242,8 @@ fn local_api_router() -> Router<DaemonState> {
         .route("/api/sync/register", post(api_sync_register))
         .route("/api/harnesses/reconcile", post(api_reconcile))
         .route("/api/harnesses/register-mcp", post(api_register_mcp))
+        .route("/api/harnesses/unregister-mcp", post(api_unregister_mcp))
+        .route("/api/activity", get(api_activity))
         .route("/api/mounts", post(api_add_mount))
         .layer(middleware::from_fn(require_localhost_host))
 }
@@ -1374,6 +1451,7 @@ async fn api_events(
     let connected = DaemonEvent {
         kind: DaemonEventKind::Connected,
         id: None,
+        agent: None,
         revision: current_rev,
     };
     let live = stream::unfold((rx, weak_bus), |(mut rx, bus)| async move {
@@ -1385,6 +1463,7 @@ async fn api_events(
                 DaemonEvent {
                     kind: DaemonEventKind::VaultReindexed,
                     id: None,
+                    agent: None,
                     revision: snapped_rev,
                 }
             }
@@ -1705,6 +1784,28 @@ async fn api_remove_link(
     Ok(Json(item))
 }
 
+#[derive(Deserialize)]
+struct ActivityQuery {
+    capture_id: Option<String>,
+    agent: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `GET /api/activity?capture_id=&agent=&limit=`: local open counts and agent reads, most
+/// recent first. `capture_id` accepts a unique prefix; an unknown one is a 404.
+async fn api_activity(
+    State(st): State<DaemonState>,
+    Query(q): Query<ActivityQuery>,
+) -> ApiResult<Vec<engram_protocol::ActivityRow>> {
+    let (_paths, _cfg, idx) = open_vault(&st)?;
+    let capture_id = match q.capture_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(resolve_capture(&idx, raw)?),
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(100).clamp(1, 1_000);
+    Ok(Json(idx.list_activity(capture_id.as_deref(), q.agent.as_deref(), limit)?))
+}
+
 /// `POST /api/captures/{id}/access`: count one open from the app. SQLite only, no file write.
 async fn api_record_access(
     State(st): State<DaemonState>,
@@ -1717,6 +1818,87 @@ async fn api_record_access(
     }
     let (access_count, agent_reads) = idx.activity(&id)?;
     Ok(Json(serde_json::json!({ "id": id, "access_count": access_count, "agent_reads": agent_reads })))
+}
+
+#[derive(Deserialize, Default)]
+struct AgentReadNotice {
+    agent: Option<String>,
+}
+
+/// `POST /api/captures/{id}/agent-read`: broadcast an `agent_read` SSE event for a read that a
+/// stdio `engram mcp` process already recorded in SQLite (no double-counting).
+async fn api_notify_agent_read(
+    State(st): State<DaemonState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<AgentReadNotice>,
+) -> Result<StatusCode, ApiError> {
+    let (_paths, _cfg, idx) = open_vault(&st)?;
+    let id = resolve_capture(&idx, &id)?;
+    let agent: String = body
+        .agent
+        .as_deref()
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mcp".to_string());
+    st.events.emit_agent_read(&id, &agent);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+const DAEMON_URL_FILE: &str = "daemon.url";
+
+/// Writes `<vault>/.engram/daemon.url` while the daemon is listening and removes it on drop
+/// (if another daemon has not overwritten it).
+struct DaemonUrlFile {
+    path: PathBuf,
+    value: String,
+}
+
+impl DaemonUrlFile {
+    fn write(paths: &VaultPaths, url: &str) -> Option<Self> {
+        let _ = std::fs::create_dir_all(&paths.local_state_dir);
+        let path = paths.local_state_dir.join(DAEMON_URL_FILE);
+        std::fs::write(&path, url).ok()?;
+        Some(Self {
+            path,
+            value: url.to_string(),
+        })
+    }
+}
+
+impl Drop for DaemonUrlFile {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .as_deref()
+            == Some(self.value.as_str())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Loopback daemon URL for a stdio `engram mcp` process, from `ENGRAM_DAEMON_URL` or the vault's
+/// `.engram/daemon.url`. Returns `None` when no daemon is recorded for this vault.
+fn resolve_stdio_daemon_url(vault_root: &std::path::Path) -> Option<String> {
+    let raw = std::env::var("ENGRAM_DAEMON_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let file = VaultPaths::from_root(vault_root).local_state_dir.join(DAEMON_URL_FILE);
+            std::fs::read_to_string(file).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        })?;
+    let parsed = url::Url::parse(&raw).ok()?;
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let is_loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1"));
+    if !is_loopback {
+        return None;
+    }
+    Some(raw.trim_end_matches('/').to_string())
 }
 
 async fn api_capture(
@@ -2312,8 +2494,7 @@ async fn api_register_mcp(
     Json(req): Json<RegisterMcpReq>,
 ) -> ApiResult<serde_json::Value> {
     let (paths, _cfg) = load_or_init_config(&st.vault_root)?;
-    let home = dirs::home_dir()
-        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no home directory"))?;
+    let home = st.harness_home()?;
     let bin = std::env::current_exe()
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .to_string_lossy()
@@ -2335,6 +2516,36 @@ async fn api_register_mcp(
         "registered": registered,
         "file": file,
         "results": results
+    })))
+}
+
+#[derive(Deserialize)]
+struct UnregisterMcpReq {
+    harness: String,
+}
+
+/// Disconnect Engram's MCP server from one built-in harness, leaving its other servers alone.
+/// Response: `{ "unregistered": "<harness>", "file": <path>, "removed": <bool> }`; `removed` is
+/// `false` when Engram was not connected. Unknown slugs are a 400.
+async fn api_unregister_mcp(
+    State(st): State<DaemonState>,
+    Json(req): Json<UnregisterMcpReq>,
+) -> ApiResult<serde_json::Value> {
+    let harness = HarnessId::parse(&req.harness);
+    if !HarnessId::builtins().contains(&harness) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("unknown harness {:?}", req.harness.trim()),
+        ));
+    }
+    let home = st.harness_home()?;
+    let out = unregister_engram_mcp(&home, &harness)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(serde_json::json!({
+        "unregistered": out.harness.as_str(),
+        "display_name": out.display_name,
+        "file": out.file,
+        "removed": out.removed,
     })))
 }
 
@@ -2374,13 +2585,54 @@ async fn api_add_mount(
 #[derive(Deserialize, Default)]
 struct McpQuery {
     token: Option<String>,
+    /// Names the agent behind this endpoint for read telemetry (`?agent=claude-code`).
+    agent: Option<String>,
+}
+
+const MAX_MCP_SESSIONS: usize = 256;
+
+/// Bounded LRU session map for Streamable HTTP MCP (`Mcp-Session-Id -> (agent_name, last_seen)`).
+#[derive(Default)]
+struct McpSessions {
+    entries: std::collections::HashMap<String, (String, u64)>,
+    seq: u64,
+}
+
+impl McpSessions {
+    fn insert(&mut self, id: String, agent: String) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if self.entries.len() >= MAX_MCP_SESSIONS && !self.entries.contains_key(&id) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(id, (agent, seq));
+    }
+
+    fn touch(&mut self, id: &str) -> Option<String> {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(id)?;
+        entry.1 = seq;
+        Some(entry.0.clone())
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        self.entries.remove(id).is_some()
+    }
 }
 
 fn check_mcp_http_auth(
     vault_root: &PathBuf,
     headers: &HeaderMap,
     query: &McpQuery,
-) -> Result<String, StatusCode> {
+) -> Result<(), StatusCode> {
     let (_, cfg) = load_or_init_config(vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let expected = std::env::var("ENGRAM_MCP_TOKEN")
         .ok()
@@ -2398,7 +2650,31 @@ fn check_mcp_http_auth(
         }
     }
 
-    Ok(cfg.device_id)
+    Ok(())
+}
+
+fn payload_has_initialize(payload: &serde_json::Value) -> bool {
+    let is_init = |v: &serde_json::Value| v.get("method").and_then(|m| m.as_str()) == Some("initialize");
+    match payload {
+        serde_json::Value::Array(items) => items.iter().any(is_init),
+        other => is_init(other),
+    }
+}
+
+fn extract_initialize_client_name(payload: &serde_json::Value) -> Option<String> {
+    let from_obj = |v: &serde_json::Value| -> Option<String> {
+        if v.get("method").and_then(|m| m.as_str()) != Some("initialize") {
+            return None;
+        }
+        let raw = v.pointer("/params/clientInfo/name").and_then(|n| n.as_str())?;
+        let cleaned: String = raw.trim().chars().take(64).collect();
+        let cleaned = cleaned.trim().to_string();
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+    match payload {
+        serde_json::Value::Array(items) => items.iter().find_map(from_obj),
+        other => from_obj(other),
+    }
 }
 
 async fn mcp_http_post(
@@ -2407,20 +2683,67 @@ async fn mcp_http_post(
     Query(query): Query<McpQuery>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Response, StatusCode> {
-    let session_id = check_mcp_http_auth(&st.vault_root, &headers, &query)?;
-    let server = McpServer::new(st.vault_root.clone()).with_semantic(st.semantic());
+    check_mcp_http_auth(&st.vault_root, &headers, &query)?;
+
+    let incoming_sid = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_init = payload_has_initialize(&payload);
+    let explicit_agent = mcp_http_agent(&headers, &query);
+    let init_client = extract_initialize_client_name(&payload);
+
+    let (response_sid, effective_agent) = if is_init {
+        let sid = Uuid::new_v4().to_string();
+        let agent = explicit_agent
+            .or(init_client)
+            .unwrap_or_else(|| "mcp".to_string());
+        st.mcp_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(sid.clone(), agent.clone());
+        (Some(sid), Some(agent))
+    } else if let Some(sid) = incoming_sid {
+        // Require expired or unknown sessions to reinitialize instead of falling back to `mcp`.
+        let remembered = st
+            .mcp_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .touch(&sid)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        (Some(sid), explicit_agent.or(Some(remembered)))
+    } else {
+        // Stateless single-request call without an Mcp-Session-Id.
+        (None, explicit_agent.or(init_client))
+    };
+
+    let events = st.events.clone();
+    let mut server = McpServer::new(st.vault_root.clone())
+        .with_semantic(st.semantic())
+        .with_read_observer(Arc::new(move |capture_id: &str, agent: &str| {
+            events.emit_agent_read(capture_id, agent);
+        }));
+    if let Some(agent) = effective_agent {
+        server = server.with_agent_name(&agent);
+    }
 
     match server.handle_value(payload).await {
         Some(reply) => {
             let mut resp = Json(reply).into_response();
-            if let Ok(val) = HeaderValue::from_str(&session_id) {
+            if let Some(sid) = response_sid
+                && let Ok(val) = HeaderValue::from_str(&sid)
+            {
                 resp.headers_mut().insert("Mcp-Session-Id", val);
             }
             Ok(resp)
         }
         None => {
             let mut resp = StatusCode::ACCEPTED.into_response();
-            if let Ok(val) = HeaderValue::from_str(&session_id) {
+            if let Some(sid) = response_sid
+                && let Ok(val) = HeaderValue::from_str(&sid)
+            {
                 resp.headers_mut().insert("Mcp-Session-Id", val);
             }
             Ok(resp)
@@ -2428,12 +2751,36 @@ async fn mcp_http_post(
     }
 }
 
+/// The agent named by `?agent=` or the `X-Engram-Agent` header, if any. Otherwise the server
+/// uses `clientInfo.name` remembered for this `Mcp-Session-Id` from `initialize`, then `mcp`.
+fn mcp_http_agent(headers: &HeaderMap, query: &McpQuery) -> Option<String> {
+    query
+        .agent
+        .clone()
+        .or_else(|| headers.get("x-engram-agent").and_then(|v| v.to_str().ok()).map(str::to_string))
+        .filter(|a| !a.trim().is_empty())
+}
+
 async fn mcp_http_get(
     State(st): State<DaemonState>,
     headers: HeaderMap,
     Query(query): Query<McpQuery>,
 ) -> Result<Response, StatusCode> {
-    let _session_id = check_mcp_http_auth(&st.vault_root, &headers, &query)?;
+    check_mcp_http_auth(&st.vault_root, &headers, &query)?;
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && st
+            .mcp_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .touch(sid)
+            .is_none()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let accepts_sse = headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
@@ -2451,7 +2798,20 @@ async fn mcp_http_delete(
     headers: HeaderMap,
     Query(query): Query<McpQuery>,
 ) -> Result<StatusCode, StatusCode> {
-    let _ = check_mcp_http_auth(&st.vault_root, &headers, &query)?;
+    check_mcp_http_auth(&st.vault_root, &headers, &query)?;
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !st
+            .mcp_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(sid)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2469,9 +2829,11 @@ mod tests {
     pub(crate) fn test_state(vault_root: PathBuf, key: Option<VaultKey>) -> DaemonState {
         let mut bridge = BridgeOptions::new(Default::default(), &vault_root);
         bridge.search_dirs = Some(Vec::new());
+        let harness_home = vault_root.join(".test-home");
         DaemonState::new(vault_root, key)
             .with_decisions(Arc::new(LocalDecisionsEngine::new(Default::default())))
             .with_secret_store(SecretStore::Disabled)
+            .with_harness_home(harness_home)
             .with_agent_bridge(Arc::new(AgentBridge::new(bridge)))
     }
 
@@ -2807,7 +3169,7 @@ mod tests {
         assert_eq!(first_two[0].0, "connected");
         assert_eq!(
             first_two[0].1,
-            DaemonEvent { kind: DaemonEventKind::Connected, id: None, revision: 1 }
+            DaemonEvent { kind: DaemonEventKind::Connected, id: None, agent: None, revision: 1 }
         );
         assert_eq!(first_two[1].0, "vault_reindexed");
         assert_eq!(first_two[1].1.revision, total + 1);
@@ -3656,5 +4018,270 @@ esac
         assert_eq!(resp["latest_rev"], 7);
         assert!(resp["warning"].as_str().unwrap().contains("first sync failed"));
         assert!(!raw.contains("tok-should-not-leak") && !raw.contains("pw-should-not-leak"));
+    }
+
+    #[tokio::test]
+    async fn capture_accepts_large_base64_bodies_while_other_routes_keep_the_default_cap() {
+        let (_tmp, app, _paths) = test_app();
+        // ~2.7 MiB of PNG-looking bytes is ~3.6 MiB of base64, past axum's 2 MiB default.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.resize(2_800_000, 0);
+        let b64 = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        assert!(b64.len() > 2_621_440 + 1_000_000);
+        let (st, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Big screenshot", "intent": "large attachment",
+            "attachment_base64": b64, "attachment_ext": "png", "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        assert_eq!(item["frontmatter"]["type"], "screenshot");
+
+        // The raised cap is scoped to /api/capture.
+        let (st, _) = send_json(&app, "POST", "/api/classify/preview", Some(serde_json::json!({
+            "content": "x".repeat(3 * 1024 * 1024), "intent": ""
+        }))).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn unregister_mcp_removes_engram_only_and_rejects_unknown_harnesses() {
+        let (_tmp, app, _paths, state) = test_app_with_state();
+        let home = state.harness_home.clone().unwrap();
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::write(home.join(".cursor/mcp.json"), r#"{"mcpServers":{"github":{"command":"gh-mcp"}}}"#).unwrap();
+
+        let (st, reg) = send_json(&app, "POST", "/api/harnesses/register-mcp", Some(serde_json::json!({"harness": "cursor"}))).await;
+        assert_eq!(st, StatusCode::OK, "{reg}");
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap()
+        };
+        assert!(read()["mcpServers"]["engram"].is_object());
+
+        let (st, out) = send_json(&app, "POST", "/api/harnesses/unregister-mcp", Some(serde_json::json!({"harness": "cursor"}))).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        assert_eq!((out["unregistered"].as_str(), out["removed"].as_bool()), (Some("cursor"), Some(true)));
+        assert!(read()["mcpServers"].get("engram").is_none());
+        assert_eq!(read()["mcpServers"]["github"]["command"], "gh-mcp");
+
+        let (st, again) = send_json(&app, "POST", "/api/harnesses/unregister-mcp", Some(serde_json::json!({"harness": "cursor"}))).await;
+        assert_eq!((st, again["removed"].as_bool()), (StatusCode::OK, Some(false)));
+        for bad in ["nope", "all", ""] {
+            let (st, err) = send_json(&app, "POST", "/api/harnesses/unregister-mcp", Some(serde_json::json!({"harness": bad}))).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {err}");
+            assert!(err["error"].as_str().unwrap().contains("unknown harness"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_http_brain_get_emits_agent_read_and_shows_in_activity() {
+        let (_tmp, app, _paths, _state) = test_app_with_state();
+        let (st, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Cold open hook list", "intent": "hooks", "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
+
+        let events = HttpRequest::get("/api/events").header("host", "127.0.0.1:47821").body(Body::empty()).unwrap();
+        let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
+
+        let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "brain_get", "arguments": {"id": id}}});
+        let (st, reply) = send_json(&app, "POST", "/mcp?agent=claude-code", Some(call)).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+
+        let got = read_sse_events(&mut body, 1).await.remove(0);
+        assert_eq!(got.0, "agent_read");
+        assert_eq!((got.1.id.as_deref(), got.1.agent.as_deref()), (Some(id.as_str()), Some("claude-code")));
+        assert_eq!(serde_json::to_value(&got.1).unwrap()["kind"], "agent_read");
+
+        // A failed read emits nothing; the next SSE frame is the capture_updated we trigger next.
+        let missing = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "brain_get", "arguments": {"id": "NOPE"}}});
+        send_json(&app, "POST", "/mcp", Some(missing)).await;
+        let (st, _) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(serde_json::json!({"pinned": true}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let next = read_sse_events(&mut body, 1).await.remove(0);
+        assert_eq!(next.0, "capture_updated", "failed brain_get must not emit agent_read before next event");
+        let (st, _) = send_json(&app, "POST", &format!("/api/captures/{id}/access"), None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, rows) = send_json(&app, "GET", &format!("/api/activity?capture_id={}", &id[..id.len() - 2]), None).await;
+        assert_eq!(st, StatusCode::OK, "{rows}");
+        assert_eq!(rows[0]["capture_id"], id.as_str());
+        assert_eq!((rows[0]["access_count"].as_u64(), rows[0]["agent_reads"].as_u64()), (Some(2), Some(1)));
+        assert_eq!(rows[0]["last_agent"], "claude-code");
+        assert_eq!(rows[0]["agent_counts"], serde_json::json!({"claude-code": 1}));
+        let (_, by_agent) = send_json(&app, "GET", "/api/activity?agent=claude-code&limit=5", None).await;
+        assert_eq!(by_agent.as_array().unwrap().len(), 1);
+        let (_, none) = send_json(&app, "GET", "/api/activity?agent=cursor", None).await;
+        assert_eq!(none, serde_json::json!([]));
+        let (st, _) = send_json(&app, "GET", "/api/activity?capture_id=ZZZZ", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Search hits carry the agent telemetry.
+        let (_, hits) = send_json(&app, "GET", "/api/captures", None).await;
+        let hit = hits.as_array().unwrap().iter().find(|h| h["id"] == id.as_str()).unwrap().clone();
+        assert_eq!((hit["agent_reads"].as_u64(), hit["last_agent"].as_str()), (Some(1), Some("claude-code")));
+    }
+
+    #[tokio::test]
+    async fn mcp_http_session_retains_client_info_across_requests() {
+        let (_tmp, app, _paths, _state) = test_app_with_state();
+        let (st, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+            "content": "Retention hooks note", "intent": "hooks", "skip_enrich": true
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{item}");
+        let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
+
+        let post_mcp = |sid: Option<&str>, body: serde_json::Value| {
+            let app = app.clone();
+            let sid = sid.map(str::to_string);
+            async move {
+                let mut builder = HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:47821")
+                    .header("content-type", "application/json");
+                if let Some(sid) = sid {
+                    builder = builder.header("Mcp-Session-Id", sid);
+                }
+                let req = builder.body(Body::from(body.to_string())).unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let returned_sid = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (status, returned_sid, json)
+            }
+        };
+
+        let init = |client: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": client, "version": "1.0" }
+                }
+            })
+        };
+        let get_call = || {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "brain_get", "arguments": { "id": id } }
+            })
+        };
+
+        let (st, codex_sid, _) = post_mcp(None, init("codex")).await;
+        assert_eq!(st, StatusCode::OK);
+        let codex_sid = codex_sid.expect("codex Mcp-Session-Id");
+
+        let (st, claude_sid, _) = post_mcp(None, init("claude-code")).await;
+        assert_eq!(st, StatusCode::OK);
+        let claude_sid = claude_sid.expect("claude Mcp-Session-Id");
+        assert_ne!(codex_sid, claude_sid, "each client initialize gets its own session ID");
+
+        let (st, _, reply) = post_mcp(Some(&codex_sid), get_call()).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+
+        let (st, _, reply) = post_mcp(Some(&claude_sid), get_call()).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+
+        let (st, rows) = send_json(&app, "GET", &format!("/api/activity?capture_id={id}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{rows}");
+        assert_eq!(rows[0]["agent_reads"].as_u64(), Some(2));
+        assert_eq!(rows[0]["last_agent"], "claude-code");
+        assert_eq!(
+            rows[0]["agent_counts"],
+            serde_json::json!({ "claude-code": 1, "codex": 1 })
+        );
+
+        // Creating more than MAX_MCP_SESSIONS new sessions evicts only the oldest idle session
+        // (codex), keeping the recently used claude-code session active and rejecting evicted IDs
+        // with 404 so clients reinitialize instead of being misattributed to `mcp`.
+        let (st, idle_sid, _) = post_mcp(None, init("cursor")).await;
+        assert_eq!(st, StatusCode::OK);
+        let idle_sid = idle_sid.expect("cursor Mcp-Session-Id");
+
+        for i in 0..MAX_MCP_SESSIONS {
+            if i % 64 == 0 {
+                // Keep codex active while filling the table.
+                let (st, _, _) = post_mcp(Some(&codex_sid), serde_json::json!({
+                    "jsonrpc": "2.0", "id": 10 + i, "method": "tools/list", "params": {}
+                })).await;
+                assert_eq!(st, StatusCode::OK);
+            }
+            let (st, _, _) = post_mcp(None, init(&format!("client-{i}"))).await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        // Active codex session is preserved and still attributes reads to codex.
+        let (st, _, reply) = post_mcp(Some(&codex_sid), get_call()).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+
+        // Evicted idle cursor session gets 404 on POST, GET, and DELETE.
+        let (st, _, _) = post_mcp(Some(&idle_sid), get_call()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let req = HttpRequest::builder()
+            .method("GET")
+            .uri("/mcp")
+            .header("host", "127.0.0.1:47821")
+            .header("accept", "text/event-stream")
+            .header("Mcp-Session-Id", &idle_sid)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+        let req = HttpRequest::builder()
+            .method("DELETE")
+            .uri("/mcp")
+            .header("host", "127.0.0.1:47821")
+            .header("Mcp-Session-Id", &idle_sid)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        // Active codex session succeeds on GET (refreshing LRU) and closes cleanly on DELETE.
+        let req = HttpRequest::builder()
+            .method("GET")
+            .uri("/mcp")
+            .header("host", "127.0.0.1:47821")
+            .header("accept", "text/event-stream")
+            .header("Mcp-Session-Id", &codex_sid)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        let req = HttpRequest::builder()
+            .method("DELETE")
+            .uri("/mcp")
+            .header("host", "127.0.0.1:47821")
+            .header("Mcp-Session-Id", &codex_sid)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::NO_CONTENT);
+        let (st, _, _) = post_mcp(Some(&codex_sid), get_call()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, rows) = send_json(&app, "GET", &format!("/api/activity?capture_id={id}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{rows}");
+        assert_eq!(rows[0]["agent_reads"].as_u64(), Some(3));
+        assert_eq!(
+            rows[0]["agent_counts"],
+            serde_json::json!({ "claude-code": 1, "codex": 2 })
+        );
     }
 }

@@ -12,7 +12,49 @@ extension DaemonClient {
         ])
     }
 
+    /// Clusters an area's ungrouped saves into groups. `harness` names them; nil lets the daemon pick.
+    func autoGroup(space slug: String, dryRun: Bool = false, harness: String? = nil) async throws -> AutoGroupResponse {
+        struct Body: Encodable {
+            let dryRun: Bool
+            let harness: String?
+        }
+        let response: AutoGroupResponse = try decode(await send(
+            "POST", "api/spaces/\(slug)/auto-group", body: Body(dryRun: dryRun, harness: harness), timeout: 120
+        ))
+        if !dryRun { await didMutate() }
+        return response
+    }
+
     // MARK: - Captures
+
+    /// Where a capture being typed would land. Read-only; meant to run as the user types.
+    func classifyPreview(
+        content: String, intent: String, title: String?, sourceURL: String?, captureType: String?,
+        ocrText: String? = nil
+    ) async throws -> ClassifyPreviewResponse {
+        struct Body: Encodable {
+            let content: String
+            let intent: String
+            let title: String?
+            let sourceUrl: String?
+            let captureType: String?
+            let ocrText: String?
+        }
+        return try decode(await send(
+            "POST", "api/classify/preview",
+            body: Body(content: content, intent: intent, title: title, sourceUrl: sourceURL,
+                       captureType: captureType, ocrText: ocrText),
+            timeout: 4
+        ))
+    }
+
+    /// Local opens and agent reads, most recent first.
+    func fetchActivity(captureID: String? = nil, agent: String? = nil, limit: Int = 100) async throws -> [ActivityRow] {
+        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        if let captureID { query.append(URLQueryItem(name: "capture_id", value: captureID)) }
+        if let agent { query.append(URLQueryItem(name: "agent", value: agent)) }
+        return try await get("api/activity", query: query)
+    }
 
     func fetchRelated(id: String, limit: Int = 8) async throws -> [RelatedHit] {
         try await get("api/captures/\(id)/related", query: [URLQueryItem(name: "limit", value: String(limit))])
@@ -41,6 +83,32 @@ extension DaemonClient {
         recheck
             ? try decode(await send("POST", "api/harnesses/recheck"))
             : try await get("api/harnesses/status")
+    }
+
+    /// Removes only Engram's MCP entry from one agent's config. The agent's other servers stay.
+    func unregisterMcp(harness: String) async throws {
+        _ = try await send("POST", "api/harnesses/unregister-mcp", body: ["harness": harness])
+        await fetchScan()
+    }
+
+    // MARK: - Settings
+
+    func fetchSettings() async throws -> SettingsResponse {
+        try await get("api/config/settings", timeout: 10)
+    }
+
+    /// Saves the filing engine and switches the daemon to it. A bad value comes back as a 400.
+    @discardableResult
+    func patchDecisions(_ patch: DecisionsPatch) async throws -> SettingsResponse {
+        let response: SettingsResponse = try decode(await send("PATCH", "api/config/decisions", body: patch))
+        await fetchStatus()
+        return response
+    }
+
+    /// `defaultHarness` is a bridge id ("claude", "codex", "t3-code"); an empty string clears it.
+    @discardableResult
+    func patchAgentBridge(defaultHarness: String) async throws -> SettingsResponse {
+        try decode(await send("PATCH", "api/config/agent-bridge", body: ["default_harness": defaultHarness]))
     }
 
     /// Turns on end-to-end encrypted sync with a relay. The passphrase derives the vault key on this Mac.

@@ -155,7 +155,9 @@ final class CaptureController {
                     if let raw = result.threadURL, let url = URL(string: raw) { NSWorkspace.shared.open(url) }
                 } else if let command = result.launchCommand {
                     Clipboard.copy(command)
-                    model.handoffResult = "Command copied for \(target.name)"
+                    model.handoffResult = TerminalLauncher.launch(command: command)
+                        ? "Opened in Terminal (command also copied)"
+                        : "Command copied for \(target.name)"
                 }
                 try? await Task.sleep(for: .seconds(1))
                 hide()
@@ -256,13 +258,15 @@ final class CaptureController {
             return true
         case kVK_Return, kVK_ANSI_KeypadEnter:
             guard flags.isEmpty || flags == .command else { return false }
-            if case .ask = model.view { choose(.claudeCode); return true }
+            if case .ask = model.view { choose(app.handoffTarget ?? .claudeCode); return true }
             save(ask: flags == .command)
             return true
-        case kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3:
+        case kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4:
             guard case .ask = model.view, flags.isEmpty else { return false }
-            let index = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3].firstIndex(of: Int(event.keyCode)) ?? 0
-            choose(HandoffTarget.allCases[index])
+            let keys = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4]
+            if let index = keys.firstIndex(of: Int(event.keyCode)), index < HandoffTarget.allCases.count {
+                choose(HandoffTarget.allCases[index])
+            }
             return true
         case kVK_Delete where flags.isEmpty && model.text.isEmpty:
             model.removeLastAttachment()
