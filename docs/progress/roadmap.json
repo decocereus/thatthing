@@ -1,0 +1,346 @@
+{
+  "title": "Engram roadmap",
+  "vision": "An async creative brain. Drop thoughts, media, references and instructions in the moment. Any agent, in any harness, on any device, picks them up later when you choose to start.",
+  "_rules": "Status is computed in this order: a commit subject matching `commit` means done; a `file_match` rule whose pattern matches sets its `then` status; uncommitted changes under `paths` mean in_progress; `exists` paths all present mean `exists_status` (default done); otherwise `status` (default planned). Set status to dropped to keep an item visible but out of the percentage.",
+  "phases": [
+    {
+      "id": "foundation",
+      "name": "Foundation v0.1",
+      "items": [
+        {
+          "name": "Rust core and plain Markdown vault",
+          "commit": "initial Engram v0\\.1"
+        },
+        {
+          "name": "MCP server, stdio and Streamable HTTP",
+          "commit": "initial Engram v0\\.1"
+        },
+        {
+          "name": "E2EE sync engine and server",
+          "commit": "initial Engram v0\\.1"
+        },
+        {
+          "name": "Thin SwiftUI Mac app over the daemon",
+          "commit": "initial Engram v0\\.1"
+        }
+      ]
+    },
+    {
+      "id": "capture",
+      "name": "Capture and second brain v1",
+      "items": [
+        {
+          "name": "Deep enrichment for YouTube, X and web articles",
+          "detail": "Timestamped transcripts, X articles, readability to Markdown",
+          "commit": "Second Brain v1"
+        },
+        {
+          "name": "Hybrid local search",
+          "detail": "FTS5 with trigram and IDF rerank, pin and recency boosts, URL dedup",
+          "commit": "Second Brain v1"
+        },
+        {
+          "name": "Full CRUD, spaces and attachments API",
+          "commit": "Second Brain v1"
+        },
+        {
+          "name": "One-click MCP for 7 harnesses",
+          "detail": "Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, Antigravity",
+          "commit": "Second Brain v1"
+        },
+        {
+          "name": "Capture HUD and recall HUD",
+          "detail": "Option-Command-E capture, Option-Command-K recall",
+          "commit": "Second Brain v1"
+        },
+        {
+          "name": "Zero-extension page extraction",
+          "detail": "AppleScript tab JS, then Accessibility AXWebArea fallback",
+          "commit": "Second Brain v1"
+        },
+        {
+          "name": "Window shell fix, verified on the live app",
+          "commit": "Second Brain v1"
+        },
+        {
+          "name": "Browser extension",
+          "detail": "Replaced by native extraction in the Mac app",
+          "status": "dropped"
+        },
+        {
+          "name": "Recorded computer workflows",
+          "detail": "Parked to focus on capture",
+          "status": "dropped"
+        }
+      ]
+    },
+    {
+      "id": "upgrades",
+      "name": "Engineering upgrades",
+      "items": [
+        {
+          "name": "U1. Instant save with background enrichment",
+          "detail": "2 to 7 ms save, 64-shard locking, startup recovery",
+          "commit": "instant \\(<50ms\\) capture save"
+        },
+        {
+          "name": "U2. Live SSE event stream",
+          "detail": "GET /api/events replaces 8 s polling",
+          "commit": "live SSE event stream"
+        },
+        {
+          "name": "U3. Native Vision OCR for screenshots",
+          "commit": "Vision OCR"
+        },
+        {
+          "name": "U4. Local semantic embeddings and RRF retrieval",
+          "detail": "NLContextualEmbedding, BLAKE3 invalidation, BM25 + fuzzy + semantic fusion",
+          "commit": "(?i)semantic|embedding|\\bRRF\\b",
+          "paths": [
+            "crates/index",
+            "crates/protocol/src/lib.rs",
+            "crates/core/src/config.rs"
+          ]
+        },
+        {
+          "name": "Rebuild Engram.app and run verify-engram end to end",
+          "detail": "Done on 2026-12-08 after Phase C: app rebuilt with 0 warnings, live E2E passed on Phase A, B and C endpoints",
+          "commit": "(?i)verify-engram (e2e|end.to.end|suite)",
+          "status": "done"
+        }
+      ]
+    },
+    {
+      "id": "verification",
+      "name": "Verification",
+      "items": [
+        {
+          "name": "verify-engram skill",
+          "detail": "Isolated daemon, temp vault, live app screenshots",
+          "commit": "verify-engram and verify-engram-sync-formal"
+        },
+        {
+          "name": "TLA+ model of E2EE sync",
+          "detail": "7 TLC configs, about 22 s per run",
+          "commit": "verify-engram and verify-engram-sync-formal"
+        }
+      ]
+    },
+    {
+      "id": "sync",
+      "name": "Sync correctness",
+      "note": "Open findings from the TLA+ model. Each flips to done when its config reports PASS in the skill's table.",
+      "items": [
+        {
+          "name": "F1. Push skips another device's revision",
+          "file_match": {
+            "file": ".agents/skills/verify-engram-sync-formal/SKILL.md",
+            "pattern": "f1_cursor_skip`.*\\|\\s*PASS",
+            "then": "done"
+          },
+          "commit": "\\bF1\\b"
+        },
+        {
+          "name": "F2. Conflict copies overwrite each other",
+          "file_match": {
+            "file": ".agents/skills/verify-engram-sync-formal/SKILL.md",
+            "pattern": "f2_conflict_copy_overwrite`.*\\|\\s*PASS",
+            "then": "done"
+          },
+          "commit": "\\bF2\\b"
+        },
+        {
+          "name": "F3. Save during download is overwritten",
+          "file_match": {
+            "file": ".agents/skills/verify-engram-sync-formal/SKILL.md",
+            "pattern": "f3_save_during_download`.*\\|\\s*PASS",
+            "then": "done"
+          },
+          "commit": "\\bF3\\b"
+        },
+        {
+          "name": "F4. Postgres new-row create race",
+          "file_match": {
+            "file": ".agents/skills/verify-engram-sync-formal/SKILL.md",
+            "pattern": "f4_postgres_new_row_race`.*\\|\\s*PASS",
+            "then": "done"
+          },
+          "commit": "\\bF4\\b"
+        },
+        {
+          "name": "F5. Push sends a stale hash with fresh bytes",
+          "file_match": {
+            "file": ".agents/skills/verify-engram-sync-formal/SKILL.md",
+            "pattern": "f5_push_hash_race`.*\\|\\s*PASS",
+            "then": "done"
+          },
+          "commit": "\\bF5\\b"
+        }
+      ]
+    },
+    {
+      "id": "brand",
+      "name": "Brand and design",
+      "note": "Runs in its own design thread.",
+      "items": [
+        {
+          "name": "Brand brief",
+          "detail": "Written on 2026-12-07, since superseded by the picked designs in docs/design",
+          "status": "done",
+          "commit": "(?i)brand brief"
+        },
+        {
+          "name": "Identity exploration",
+          "detail": "Newsprint approved, then dropped on 2026-12-08 for a clean, minimal, enterprise look",
+          "status": "done",
+          "commit": "(?i)brand (identity|explorations?)"
+        },
+        {
+          "name": "App structure wireframes",
+          "detail": "Ask, Brain and Library tabs, approved by the founder",
+          "status": "done",
+          "commit": "(?i)(app structure|wireframes?)"
+        },
+        {
+          "name": "Screen mocks and user flow",
+          "detail": "Picked on 2026-12-08: Graphite Quiet, Quiet's layout in Graphite's colours, light and dark. Bricolage Grotesque headlines over Geist text",
+          "status": "done",
+          "commit": "(?i)(screen mocks|user flow)"
+        },
+        {
+          "name": "Playful capture experience",
+          "detail": "Capture panel with the mark animation, link and image cards, filing guess, fly-in save and save-and-hand-off. Built in c45e719",
+          "commit": "(?i)(capture (hud |screen )?(animations?|transitions?|redesign|prototype)|rebuild the mac app)"
+        },
+        {
+          "name": "Logo and app icon",
+          "commit": "(?i)(app icon|logo)",
+          "detail": "Icon picked: Orbit 24b. Refine at Dock, list and menu bar sizes",
+          "status": "in_progress"
+        },
+        {
+          "name": "Mac app redesign in the new brand",
+          "commit": "(?i)((mac app )?redesign|rebuild the mac app)",
+          "detail": "Rebuilt in Swift in c45e719 and merged into main. All three tabs, capture, Settings and Onboarding run against the daemon"
+        },
+        {
+          "name": "Marketing website",
+          "detail": "Design B picked on 2026-12-08: centred, guide lines, chip statements, no cards. Built in Astro at apps/web (about 3 KB of JS). Copy refined with Cadence on 2026-12-08, four headline alternatives still to pick",
+          "commit": "(?i)(website|landing page|marketing (site|page))",
+          "status": "in_progress",
+          "paths": [
+            "apps/web"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "app",
+      "name": "Mac app v2",
+      "note": "Structure the founder approved on 2026-12-08. No manual organizing.",
+      "items": [
+        {
+          "name": "Ask home screen",
+          "detail": "Search and ask, then start a thread in an agent tool such as T3 Code. Built in c45e719, wired to the backend and verified end to end in 61b4ff2",
+          "commit": "(?i)(?:\\bask (screen|view|tab|home)|integrate graphite quiet macos app with rust backend)"
+        },
+        {
+          "name": "Brain view",
+          "detail": "Partial 3D brain that grows as you save and use things. Click or zoom into an area, Esc goes back. Built in c45e719, wired to the backend and verified end to end in 61b4ff2",
+          "commit": "(?i)(?:brain (view|graph|tab)|integrate graphite quiet macos app with rust backend)"
+        },
+        {
+          "name": "Brain graph backend",
+          "detail": "Phase A of the backend foundation: graph schema, typed links, activity telemetry, 3D layout API, brain_link and brain_graph MCP tools",
+          "commit": "(?i)(brain (knowledge )?graph|capture_links|/api/brain|graph schema)",
+          "paths": [
+            "crates/index/src/brain.rs"
+          ]
+        },
+        {
+          "name": "Library by type",
+          "detail": "Articles, videos and images, with images sorted further. Built in c45e719, wired to the backend and verified end to end in 61b4ff2",
+          "commit": "(?i)(?:library (view|tab)|integrate graphite quiet macos app with rust backend)"
+        },
+        {
+          "name": "Auto-organize with a decisions model",
+          "detail": "Phase B. Gemini Decisions API, Jev or BYO endpoint with offline fallback. Files areas, groups, links and image types. The user's own agent writes any text. All 13 review findings fixed",
+          "paths": [
+            "crates/index/src/classifier.rs",
+            "crates/index/src/decisions.rs"
+          ],
+          "commit": "(?i)(auto-?organi[sz]|decisions? (api|model|engine))"
+        },
+        {
+          "name": "Visible, editable links between saves",
+          "detail": "Each save says why it was saved and what it connects to. Built in c45e719, wired to the backend and verified end to end in 61b4ff2",
+          "commit": "(?i)(?:(capture|item|cross-area) links|integrate graphite quiet macos app with rust backend)"
+        },
+        {
+          "name": "Backend polish for the new design",
+          "detail": "Live area guess while typing, settings API, automatic sub-groups named by the user's agent, sync token in the Keychain. Built, 11 review findings being fixed",
+          "status": "in_progress",
+          "commit": "(?i)(classify.preview|settings api|auto-?group|keychain)"
+        },
+        {
+          "name": "Settings window",
+          "detail": "Agent connections, sync, remappable shortcuts, theme picker (light, dark, system), stable or nightly updates, about. Built in c45e719, wired to the backend and verified end to end in 61b4ff2",
+          "commit": "(?i)(?:settings (window|screen|pane)|integrate graphite quiet macos app with rust backend)"
+        },
+        {
+          "name": "Onboarding",
+          "detail": "Drag-and-drop permissions into System Settings one at a time, MCP connections and sync set up for you. Sync registration backend landed in Phase C. Built in c45e719, wired to the backend and verified end to end in 61b4ff2",
+          "commit": "(?i)(?:(?<!sync )onboarding (flow|screen|window|ui)|integrate graphite quiet macos app with rust backend)"
+        },
+        {
+          "name": "Agent bridge for the user's own subscriptions",
+          "detail": "Phase C. Detects and checks logins for Claude Code, Codex, OpenCode and others, streams answers for Ask, hands off to T3 Code, registers sync in the app. No token reselling. 15 review findings fixed",
+          "paths": [
+            "crates/agent-bridge"
+          ],
+          "commit": "(?i)(agent.bridge|BYOS|harness (bridge|driver|runner))"
+        },
+        {
+          "name": "Voice capture",
+          "detail": "Dropped on 2026-12-08, not needed",
+          "status": "dropped"
+        }
+      ]
+    },
+    {
+      "id": "launch",
+      "name": "Launch",
+      "items": [
+        {
+          "name": "iOS capture app",
+          "detail": "On hold since 2026-12-08 while the phone UX is worked out",
+          "paths": [
+            "apps/ios"
+          ],
+          "exists": [
+            "apps/ios"
+          ],
+          "exists_status": "planned",
+          "commit": "(?i)\\biOS app"
+        },
+        {
+          "name": "Cross-device sync on by default",
+          "detail": "F1 to F5 are fixed, so this is unblocked",
+          "commit": "(?i)sync (on by default|ga|launch)"
+        },
+        {
+          "name": "Dogfood the installed app",
+          "detail": "Installed to /Applications on 2026-12-08. A few days of daily use before v0.1, issues already spotted",
+          "commit": "(?i)dogfood(ing)? (fixes|feedback|pass)",
+          "status": "in_progress"
+        },
+        {
+          "name": "v0.1 release on GitHub",
+          "detail": "Agreed on 2026-12-08 to cut after dogfooding. Needs a bundled .icns icon, Settings placeholders cleaned up, Sparkle updates and signing",
+          "commit": "(?i)(sparkle|release v?0\\.1|v0\\.1 release|github release)",
+          "status": "planned"
+        }
+      ]
+    }
+  ]
+}
