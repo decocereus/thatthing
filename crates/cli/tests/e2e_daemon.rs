@@ -28,7 +28,8 @@ async fn start_daemon(vault: &Path, http: &reqwest::Client) -> (DaemonGuard, Str
 }
 
 /// [`start_daemon`] with extra environment variables. Real Decisions API keys from the test
-/// runner's environment are never passed on, so no test calls a real API.
+/// runner's environment are never passed on, so no test calls a real API, and the secret store
+/// is off unless `env` sets `ENGRAM_KEYCHAIN_BACKEND`, so no test writes to the real Keychain.
 async fn start_daemon_with_env(vault: &Path, http: &reqwest::Client, env: &[(&str, &str)]) -> (DaemonGuard, String) {
     let bind = format!("127.0.0.1:{}", free_port());
     let base = format!("http://{bind}");
@@ -40,6 +41,7 @@ async fn start_daemon_with_env(vault: &Path, http: &reqwest::Client, env: &[(&st
         .arg(&bind)
         .env_remove("GEMINI_API_KEY")
         .env_remove("TYPESAFE_API_KEY")
+        .env("ENGRAM_KEYCHAIN_BACKEND", "none")
         .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1525,10 +1527,18 @@ esac
     );
     let t3_url = spawn_t3_stub().await;
     let search_path = bin.path().to_str().expect("utf-8 path").to_string();
+    // A file stands in for the macOS Keychain.
+    let secrets = TempDir::new().expect("secrets dir");
+    let keychain_file = secrets.path().join("keychain.json");
+    let keychain_backend = format!("file:{}", keychain_file.display());
     let (_guard, base) = start_daemon_with_env(
         vault.path(),
         &http,
-        &[("ENGRAM_HARNESS_SEARCH_PATH", search_path.as_str()), ("ENGRAM_T3_MCP_URL", t3_url.as_str())],
+        &[
+            ("ENGRAM_HARNESS_SEARCH_PATH", search_path.as_str()),
+            ("ENGRAM_T3_MCP_URL", t3_url.as_str()),
+            ("ENGRAM_KEYCHAIN_BACKEND", keychain_backend.as_str()),
+        ],
     )
     .await;
 
@@ -1595,4 +1605,17 @@ esac
     let (_, status) = get_json(&http, format!("{base}/api/status")).await;
     assert_eq!(status["sync"]["enabled"], true);
     assert_eq!(status["sync"]["pending_changes"], 0, "{status}");
+
+    // 5. The sync token went to the (stand-in) Keychain, not engram.toml.
+    let toml = std::fs::read_to_string(vault.path().join("engram.toml")).expect("engram.toml");
+    assert!(!toml.contains("auth_token"), "{toml}");
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&keychain_file).expect("keychain file")).expect("json");
+    let token = stored.as_object().unwrap().values().next().and_then(Value::as_str).expect("stored token").to_string();
+    assert!(token.starts_with("eng_"), "{stored}");
+    let (status, settings) = get_json(&http, format!("{base}/api/config/settings")).await;
+    assert_eq!(status, 200);
+    assert_eq!(settings["sync"]["token_in_keychain"], true, "{settings}");
+    assert!(!settings.to_string().contains(&token));
+    let resp = http.post(format!("{base}/api/sync")).json(&json!({})).send().await.expect("sync");
+    assert_eq!(resp.status(), 200, "a manual sync authenticates with the stored token");
 }

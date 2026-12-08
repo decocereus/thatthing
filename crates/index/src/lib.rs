@@ -3,6 +3,7 @@ pub mod classifier;
 pub mod decisions;
 pub mod embed;
 pub mod enrich;
+pub mod grouping;
 mod hybrid;
 pub mod pipeline;
 pub mod sqlite;
@@ -19,6 +20,10 @@ pub use decisions::{
     CustomDecisionsEngine, DecisionCandidateNeighbor, DecisionEngine, DecisionImage, DecisionInput,
     DecisionOutcome, DecisionThresholds, DecisionsWire, FallbackDecisionEngine, GeminiDecisionsEngine,
     JevDecisionsEngine, LocalDecisionsEngine, IMAGE_CATEGORIES,
+};
+pub use grouping::{
+    build_group_naming_prompt, clamp_min_cluster_size, cluster_ungrouped, default_similarity_floor,
+    group_name_collides, sanitize_generated_group_name, suggest_local_group_name, UngroupedVector,
 };
 pub use enrich::{enrich_url, enrich_url_with, preview_url, EnrichOptions, EnrichedContent};
 pub use pipeline::{

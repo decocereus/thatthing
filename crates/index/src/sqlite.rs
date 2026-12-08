@@ -1038,6 +1038,49 @@ impl BrainIndex {
         Ok(out)
     }
 
+    /// Active captures in `space` with no group and a current embedding under `model`, by id.
+    pub fn ungrouped_embedded_captures(&self, space: &str, model: &str) -> Result<Vec<crate::grouping::UngroupedVector>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.title, c.intent, c.tags_json, e.dim, e.embedding FROM captures c
+             JOIN capture_embeddings e ON e.capture_id = c.id
+             WHERE c.space = ?1 AND c.status != 'archived' AND (c.group_path IS NULL OR c.group_path = '')
+               AND e.model = ?2 AND e.content_hash = c.embed_hash
+             ORDER BY c.id",
+        )?;
+        let rows = stmt.query_map(params![space, model], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Vec<u8>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, title, intent, tags_json, dim, blob) = row?;
+            let Some(vector) = blob_to_vector(&blob, dim.max(0) as usize) else {
+                continue;
+            };
+            let tags = serde_json::from_str(&tags_json).unwrap_or_default();
+            out.push(crate::grouping::UngroupedVector { id, title, intent, tags, vector });
+        }
+        Ok(out)
+    }
+
+    /// How many captures [`BrainIndex::ungrouped_embedded_captures`] would return.
+    pub fn ungrouped_embedded_count(&self, space: &str, model: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM captures c JOIN capture_embeddings e ON e.capture_id = c.id
+             WHERE c.space = ?1 AND c.status != 'archived' AND (c.group_path IS NULL OR c.group_path = '')
+               AND e.model = ?2 AND e.content_hash = c.embed_hash",
+            params![space, model],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
     /// Up to `limit` active captures nearest to `capture_id` under `model` with cosine
     /// `>= floor`, best first. Empty when the capture has no current vector.
     pub fn nearest_neighbors(

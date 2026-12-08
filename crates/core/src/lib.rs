@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod captures;
 pub mod config;
+pub mod keychain;
 pub mod secrets;
 
 pub use adapters::{
@@ -19,5 +20,8 @@ pub use captures::{
 pub use config::{
     default_spaces, default_vault_dir, init_vault, load_config, load_or_init_config, save_config,
     VaultPaths,
+};
+pub use keychain::{
+    delete_sync_token, load_sync_token, resolve_sync_token, store_sync_token, SecretStore, KEYCHAIN_BACKEND_ENV,
 };
 pub use secrets::{is_secret_key_name, scrub_mcp_server};

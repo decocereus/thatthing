@@ -21,6 +21,7 @@ use engram_core::{
     register_engram_mcp_all, save_capture_item, save_config, scan_machine, slugify, VaultPaths,
 };
 use engram_core::adapters::McpRegistration;
+use engram_core::SecretStore;
 use engram_crypto::VaultKey;
 use engram_index::{
     analyze_capture_by_id, apply_auto_links, apply_enrichment_to_item, build_classifier,
@@ -46,6 +47,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex, Semaphore};
 use tower_http::cors::CorsLayer;
+
+mod auto_group;
+mod settings;
 
 #[derive(Parser)]
 #[command(
@@ -765,10 +769,17 @@ struct DaemonState {
     /// Semantic embedder, set once it has loaded in the background. Empty means lexical-only.
     semantic: Arc<OnceLock<Arc<SemanticEngine>>>,
     /// Routes saved captures (space, group, image category, tags, links) in the background.
-    decisions: Arc<dyn DecisionEngine>,
+    /// Replaced in place when Settings change `[decisions]`; read it with [`DaemonState::decisions`].
+    decisions: Arc<std::sync::RwLock<Arc<dyn DecisionEngine>>>,
     decision_slots: Arc<Semaphore>,
     /// Local harnesses (Claude Code, Codex, ACP agents, T3 Code) for Ask and handoffs.
     agent_bridge: Arc<AgentBridge>,
+    /// Serializes read-modify-write cycles of `engram.toml` made through the API.
+    config_lock: Arc<Mutex<()>>,
+    /// Where the sync token lives (the macOS Keychain unless `ENGRAM_KEYCHAIN_BACKEND` says otherwise).
+    secrets: SecretStore,
+    /// Per-space guard and cooldown for automatic sub-grouping.
+    auto_group_gate: Arc<std::sync::Mutex<auto_group::AutoGroupGate>>,
 }
 
 impl DaemonState {
@@ -779,9 +790,12 @@ impl DaemonState {
             enrich_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_ENRICHMENTS)),
             events: EventBus::new(),
             semantic: Arc::new(OnceLock::new()),
-            decisions: Self::configured_decisions(&vault_root),
+            decisions: Arc::new(std::sync::RwLock::new(Self::configured_decisions(&vault_root))),
             decision_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_DECISIONS)),
             agent_bridge: Arc::new(Self::configured_bridge(&vault_root, None)),
+            config_lock: Arc::new(Mutex::new(())),
+            secrets: SecretStore::from_env(),
+            auto_group_gate: Arc::default(),
             vault_root,
         }
     }
@@ -813,9 +827,31 @@ impl DaemonState {
 
     /// Replace the Decisions engine (tests point it at a mock server).
     #[cfg(test)]
-    fn with_decisions(mut self, engine: Arc<dyn DecisionEngine>) -> Self {
-        self.decisions = engine;
+    fn with_decisions(self, engine: Arc<dyn DecisionEngine>) -> Self {
+        self.set_decisions(engine);
         self
+    }
+
+    /// Keep the sync token in `secrets` (tests use a disabled or file store).
+    #[cfg(test)]
+    fn with_secret_store(mut self, secrets: SecretStore) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    /// The Decisions engine in use now.
+    fn decisions(&self) -> Arc<dyn DecisionEngine> {
+        self.decisions.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Switch the Decisions engine for every later decision (after a Settings change).
+    fn set_decisions(&self, engine: Arc<dyn DecisionEngine>) {
+        *self.decisions.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = engine;
+    }
+
+    /// A sync engine that keeps its token in this daemon's secret store.
+    fn sync_engine(&self, paths: VaultPaths) -> SyncEngine {
+        SyncEngine::new(paths).with_secret_store(self.secrets.clone())
     }
 
     fn semantic(&self) -> Option<Arc<SemanticEngine>> {
@@ -966,12 +1002,21 @@ impl DaemonState {
                 return;
             };
             match state.run_decisions(&id).await {
-                Ok(Some((item, true))) => {
-                    tracing::debug!("decisions ({}) updated {id}", state.decisions.provider_name());
-                    state.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
-                    state.queue_embedding(item.frontmatter.id);
+                Ok(Some((item, changed))) => {
+                    if changed {
+                        tracing::debug!("decisions ({}) updated {id}", state.decisions().provider_name());
+                        state.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+                        if let Some(engine) = state.semantic() {
+                            let paths = VaultPaths::from_root(&state.vault_root);
+                            if let Err(e) = engine.embed_capture(&paths.index_db, &item.frontmatter.id).await {
+                                tracing::debug!("could not re-embed {} after decisions: {e:#}", item.frontmatter.id);
+                            }
+                        }
+                    }
+                    // A crowded area may now be worth splitting into sub-groups.
+                    state.spawn_auto_group_if_ready(item.frontmatter.space);
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(e) => tracing::warn!("decisions for {id} failed: {e:#}"),
             }
         });
@@ -989,12 +1034,29 @@ impl DaemonState {
             }
         }
         let neighbors = semantic.as_ref().map(|e| (e.model_id(), e.auto_link_floor()));
-        analyze_capture_by_id(&paths, &cfg, self.decisions.as_ref(), neighbors, id).await
+        let engine = self.decisions();
+        analyze_capture_by_id(&paths, &cfg, engine.as_ref(), neighbors, id).await
     }
 }
 
 async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>) -> Result<()> {
-    let (paths, cfg) = load_or_init_config(&vault_root)?;
+    let (paths, mut cfg) = load_or_init_config(&vault_root)?;
+    // Move a plaintext sync token left by an older version into the Keychain (off the async thread).
+    let (migrated_paths, mut migrated_cfg) = (paths.clone(), cfg.clone());
+    match tokio::task::spawn_blocking(move || {
+        let moved = SecretStore::from_env().migrate_legacy_sync_token(&migrated_paths, &mut migrated_cfg)?;
+        Ok::<_, anyhow::Error>((moved, migrated_cfg))
+    })
+    .await
+    {
+        Ok(Ok((true, updated))) => {
+            cfg = updated;
+            tracing::info!("moved the sync token from engram.toml into the Keychain");
+        }
+        Ok(Ok((false, _))) => {}
+        Ok(Err(e)) => tracing::warn!("sync token stays in engram.toml: {e:#}"),
+        Err(e) => tracing::warn!("sync token migration task failed: {e}"),
+    }
     let idx = BrainIndex::open(&paths.index_db)?;
     let _ = idx.reindex_from_vault(&paths);
 
@@ -1050,7 +1112,7 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
                 if let Ok(_sync_guard) = bg_state.sync_lock.try_lock() {
                     if let Ok((paths, cfg)) = load_or_init_config(&bg_state.vault_root) {
                         if cfg.sync.enabled {
-                            let engine = SyncEngine::new(paths);
+                            let engine = bg_state.sync_engine(paths);
                             match engine.sync_once(&cfg, &key).await {
                                 Ok(rep) => bg_state.emit_synced(&rep),
                                 Err(e) => tracing::warn!("background sync error: {e}"),
@@ -1076,6 +1138,11 @@ fn local_api_router() -> Router<DaemonState> {
         .route("/api/scan", get(api_scan))
         .route("/api/spaces", get(api_spaces).post(api_add_space))
         .route("/api/spaces/{slug}", axum::routing::delete(api_delete_space))
+        .route("/api/spaces/{slug}/auto-group", post(auto_group::api_auto_group))
+        .route("/api/classify/preview", post(settings::api_classify_preview))
+        .route("/api/config/settings", get(settings::api_get_settings))
+        .route("/api/config/decisions", axum::routing::patch(settings::api_patch_decisions))
+        .route("/api/config/agent-bridge", axum::routing::patch(settings::api_patch_agent_bridge))
         .route("/api/captures", get(api_captures))
         .route(
             "/api/captures/{id}",
@@ -1341,7 +1408,7 @@ async fn api_status(State(st): State<DaemonState>) -> ApiResult<DaemonStatus> {
         status.embedded_count = Some(idx.embedding_count(engine.model_id())?);
         status.embedding_model = Some(engine.model_id().to_string());
     }
-    status.decisions_provider = Some(st.decisions.provider_name().to_string());
+    status.decisions_provider = Some(st.decisions().provider_name().to_string());
     Ok(Json(status))
 }
 
@@ -1765,6 +1832,7 @@ async fn api_add_space(
     if slug.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "space name needs letters or digits"));
     }
+    let _config = st.config_lock.lock().await;
     let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
     if cfg.spaces.iter().any(|s| s.slug == slug) {
         return Err(ApiError::new(StatusCode::CONFLICT, format!("space `{slug}` already exists")));
@@ -1787,6 +1855,7 @@ async fn api_delete_space(
     if slug == "inbox" {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "the inbox space cannot be deleted"));
     }
+    let _config = st.config_lock.lock().await;
     let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
     let before = cfg.spaces.len();
     cfg.spaces.retain(|s| s.slug != slug);
@@ -1897,7 +1966,7 @@ async fn api_sync(
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "enter your vault passphrase to sync"))?
     };
     let _sync_guard = st.sync_lock.lock().await;
-    let engine = SyncEngine::new(paths);
+    let engine = st.sync_engine(paths);
     let rep = engine
         .sync_once(&cfg, &key)
         .await
@@ -2135,34 +2204,50 @@ async fn api_sync_register(
     let vault_id = req.vault_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
     let _sync_guard = st.sync_lock.lock().await;
-    let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
-    let prev_cfg = cfg.clone();
-    let target_changed = prev_cfg.sync.enabled
-        && (prev_cfg.sync.server_url.as_deref() != Some(server_url.as_str())
-            || (vault_id.is_some() && prev_cfg.sync.vault_id != vault_id));
-    if target_changed {
-        cfg.sync.key_salt_b64 = None;
-    }
-    let engine = SyncEngine::new(paths.clone());
+    let (paths, initial_cfg) = load_or_init_config(&st.vault_root)?;
+    let target_changed = initial_cfg.sync.enabled
+        && (initial_cfg.sync.server_url.as_deref() != Some(server_url.as_str())
+            || (vault_id.is_some() && initial_cfg.sync.vault_id != vault_id));
+    let engine = st.sync_engine(paths.clone());
+
+    // 1. Network registration runs outside `config_lock` so slow servers never block Settings/Spaces.
     let reg = engine
-        .register_device(&mut cfg, &server_url, vault_id)
+        .request_registration(&initial_cfg, &server_url, vault_id, target_changed)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+
+    // 2. Derive and validate the VaultKey BEFORE mutating Keychain or `engram.toml` (zero rollback needed).
     let passphrase = req.passphrase;
     let salt = reg.key_salt_b64.clone();
-    let derived = tokio::task::spawn_blocking(move || VaultKey::derive_from_passphrase(&passphrase, &salt))
+    let key = tokio::task::spawn_blocking(move || VaultKey::derive_from_passphrase(&passphrase, &salt))
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let key = match derived {
-        Ok(k) => k,
-        Err(_) => {
-            if let Err(rollback_err) = save_config(&paths, &prev_cfg) {
-                tracing::warn!("could not roll back engram.toml after key derivation failure: {rollback_err:#}");
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "could not derive the vault key from this passphrase"))?;
+
+    // 3. Store token in Keychain outside `config_lock`, then acquire `config_lock` only for the fast
+    //    local read-modify-write of `cfg.sync` (preserving any concurrent Settings/Spaces edits).
+    let (in_store, prev_token) = engine
+        .store_registration_token(&reg.vault_id, &initial_cfg.device_id, &reg.auth_token)
+        .await;
+    let cfg = {
+        let _config = st.config_lock.lock().await;
+        let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
+        cfg.sync.enabled = true;
+        cfg.sync.server_url = Some(server_url.clone());
+        cfg.sync.vault_id = Some(reg.vault_id.clone());
+        cfg.sync.key_salt_b64 = Some(reg.key_salt_b64.clone());
+        cfg.sync.auth_token = (!in_store).then(|| reg.auth_token.clone());
+        match save_config(&paths, &cfg) {
+            Ok(()) => cfg,
+            Err(e) => {
+                drop(_config);
+                if in_store {
+                    engine
+                        .rollback_registration_token(&reg.vault_id, &cfg.device_id, prev_token)
+                        .await;
+                }
+                return Err(ApiError::from(e));
             }
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "could not derive the vault key from this passphrase",
-            ));
         }
     };
     if target_changed {
@@ -2268,6 +2353,7 @@ async fn api_add_mount(
     State(st): State<DaemonState>,
     Json(req): Json<AddMountReq>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let _config = st.config_lock.lock().await;
     let (paths, mut cfg) = load_or_init_config(&st.vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if !cfg.sources.iter().any(|s| s.path == req.path) {
         cfg.sources.push(SourceMountConfig {
@@ -2378,20 +2464,32 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    /// Daemon state with offline Decisions, whatever API keys the environment holds.
-    fn test_state(vault_root: PathBuf, key: Option<VaultKey>) -> DaemonState {
-        DaemonState::new(vault_root, key).with_decisions(Arc::new(LocalDecisionsEngine::new(Default::default())))
+    /// Daemon state with offline Decisions whatever API keys the environment holds, no secret
+    /// store (the real Keychain is never touched), and an agent bridge that finds no harness.
+    pub(crate) fn test_state(vault_root: PathBuf, key: Option<VaultKey>) -> DaemonState {
+        let mut bridge = BridgeOptions::new(Default::default(), &vault_root);
+        bridge.search_dirs = Some(Vec::new());
+        DaemonState::new(vault_root, key)
+            .with_decisions(Arc::new(LocalDecisionsEngine::new(Default::default())))
+            .with_secret_store(SecretStore::Disabled)
+            .with_agent_bridge(Arc::new(AgentBridge::new(bridge)))
     }
 
     fn test_app() -> (TempDir, Router, VaultPaths) {
+        let (tmp, app, paths, _state) = test_app_with_state();
+        (tmp, app, paths)
+    }
+
+    /// [`test_app`] plus the daemon state behind it.
+    pub(crate) fn test_app_with_state() -> (TempDir, Router, VaultPaths, DaemonState) {
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path(), vec![]).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
         let state = test_state(paths.root.clone(), None);
-        (tmp, build_app(state), paths)
+        (tmp, build_app(state.clone()), paths, state)
     }
 
-    async fn send(app: &Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, Vec<u8>, Option<String>) {
+    pub(crate) async fn send(app: &Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, Vec<u8>, Option<String>) {
         let mut req = HttpRequest::builder()
             .method(method)
             .uri(uri)
@@ -2414,7 +2512,7 @@ mod tests {
         (status, bytes.to_vec(), ct)
     }
 
-    async fn send_json(app: &Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+    pub(crate) async fn send_json(app: &Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
         let (status, bytes, _) = send(app, method, uri, body).await;
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
     }
@@ -2851,7 +2949,7 @@ mod tests {
     }
 
     /// Wait until `check` returns `Some`, polling the live daemon (5s budget).
-    async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
+    pub(crate) async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Option<T>>,
@@ -2915,6 +3013,13 @@ mod tests {
         assert_eq!(st, 200, "{a}");
         let a = a["frontmatter"]["id"].as_str().unwrap().to_string();
         eventually("first capture embedded", || embedded(1)).await;
+        // A is embedded inside its Decisions pass; let that pass finish so it cannot see B as a
+        // neighbor and link to it.
+        eventually("first decisions pass", || {
+            let idle = state.decision_slots.available_permits() == MAX_BACKGROUND_DECISIONS;
+            async move { idle.then_some(()) }
+        })
+        .await;
 
         let (mut events, _) = state.events.subscribe_with_revision();
         let (_, b) = post("/api/capture".into(), serde_json::json!({
@@ -3506,7 +3611,7 @@ esac
         let other = TempDir::new().unwrap();
         let mut cfg_b = init_vault(other.path(), vec![]).unwrap();
         let paths_b = VaultPaths::from_root(other.path());
-        let engine_b = SyncEngine::new(paths_b.clone());
+        let engine_b = SyncEngine::new(paths_b.clone()).with_secret_store(SecretStore::Disabled);
         let reg_b = engine_b.register_device(&mut cfg_b, &base, cfg.sync.vault_id.clone()).await.unwrap();
         let key_b = VaultKey::derive_from_passphrase(passphrase, &reg_b.key_salt_b64).unwrap();
         engine_b.sync_once(&cfg_b, &key_b).await.unwrap();

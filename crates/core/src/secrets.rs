@@ -30,6 +30,8 @@ pub fn looks_like_secret_value(val: &str) -> bool {
     lower.starts_with("bearer ")
         || lower.starts_with("basic ")
         || v.starts_with("sk-")
+        || v.starts_with("AIza")
+        || v.starts_with("eng_")
         || v.starts_with("ghp_")
         || v.starts_with("gho_")
         || v.starts_with("xoxb-")

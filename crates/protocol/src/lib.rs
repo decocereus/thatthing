@@ -1179,6 +1179,132 @@ pub struct SyncRegisterResponse {
     pub warning: Option<String>,
 }
 
+/// `POST /api/classify/preview` body: the Quick Capture text typed so far.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClassifyPreviewRequest {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub intent: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub capture_type: Option<CaptureType>,
+}
+
+/// Instant, offline guess at where a capture will land, for the live area badge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClassifyPreviewResponse {
+    /// Space slug, `inbox` when nothing matched well enough.
+    pub space: String,
+    pub space_name: String,
+    pub confidence: f32,
+    /// An existing sub-group of `space` named in the text.
+    pub group: Option<String>,
+    /// `#hashtags` from the text plus the local classifier's tags.
+    pub tags: Vec<String>,
+    /// Why this space (or group) was picked, for a tooltip.
+    pub reason: Option<String>,
+}
+
+/// Sync settings shown in Settings. Never carries the token, salt or passphrase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSettingsSummary {
+    pub enabled: bool,
+    pub server_url: Option<String>,
+    pub vault_id: Option<String>,
+    /// Whether this device's sync token is in the macOS Keychain (not `engram.toml`).
+    pub token_in_keychain: bool,
+}
+
+/// `GET /api/config/settings`. Holds no secrets: `decisions.api_key_env` names an environment
+/// variable, and tokens (`sync.auth_token`, `mcp_http_token`) are never included.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsResponse {
+    pub decisions: DecisionsConfig,
+    /// The engine the daemon is using now (`local`, `gemini-decisions`, `jev`, `custom`).
+    pub active_decisions_provider: String,
+    pub agent_bridge: AgentBridgeConfig,
+    pub sync: SyncSettingsSummary,
+}
+
+/// Distinguishes a missing field (`None`) from an explicit `null` (`Some(None)`).
+fn explicit_null<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// `PATCH /api/config/decisions`. Missing fields stay as they are; `null` or `""` clears an
+/// optional one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionsSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<Option<String>>,
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub model: Option<Option<String>>,
+    /// Name of the environment variable holding the key, never the key itself.
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_threshold: Option<f32>,
+}
+
+/// `PATCH /api/config/agent-bridge`. Missing fields stay as they are; `null` or `""` clears an
+/// optional one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentBridgeSettingsPatch {
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub default_harness: Option<Option<String>>,
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub t3_code_mcp_url: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_timeout_secs: Option<u64>,
+}
+
+/// `POST /api/spaces/{slug}/auto-group` body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoGroupRequest {
+    /// Report the groups without assigning any capture.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Harness to name groups with. Default: a signed-in harness if there is one, else local names.
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// Smallest cluster that becomes a group (default 3, clamped to 2..=20).
+    #[serde(default)]
+    pub min_cluster_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoGroupCreated {
+    pub group: String,
+    pub capture_ids: Vec<String>,
+    /// Harness id that named the group, or `local`.
+    pub named_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoGroupResponse {
+    pub space: String,
+    pub dry_run: bool,
+    pub groups_created: Vec<AutoGroupCreated>,
+    /// Captures that got a group (0 on a dry run).
+    pub captures_assigned: usize,
+}
+
 #[cfg(test)]
 mod agent_bridge_tests {
     use super::*;
@@ -1206,5 +1332,17 @@ mod agent_bridge_tests {
         let p = serde_json::to_value(HarnessProtocol::ClaudeCli).unwrap();
         assert_eq!(p, "claude_cli");
         assert_eq!(serde_json::to_value(HarnessAuthState::Unauthenticated).unwrap(), "unauthenticated");
+    }
+
+    #[test]
+    fn settings_patches_tell_missing_from_null_and_reject_unknown_fields() {
+        let p: DecisionsSettingsPatch = serde_json::from_str(r#"{"endpoint":null,"model":"m"}"#).unwrap();
+        assert_eq!(p.endpoint, Some(None));
+        assert_eq!(p.model, Some(Some("m".into())));
+        assert_eq!(p.api_key_env, None);
+        assert!(serde_json::from_str::<DecisionsSettingsPatch>(r#"{"api_key":"sk-live"}"#).is_err());
+        let b: AgentBridgeSettingsPatch = serde_json::from_str(r#"{"t3_code_mcp_url":null}"#).unwrap();
+        assert_eq!(b.t3_code_mcp_url, Some(None));
+        assert_eq!(b.default_harness, None);
     }
 }
