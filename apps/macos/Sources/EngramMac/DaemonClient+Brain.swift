@@ -117,6 +117,25 @@ extension DaemonClient {
         try decode(await send("PATCH", "api/config/agent-bridge", body: ["t3_code_mcp_url": t3CodeMcpURL]))
     }
 
+    func fetchProfile() async throws -> ProfileResponse {
+        try await get("api/profile")
+    }
+
+    @discardableResult
+    func saveProfile(content: String, expectedUpdatedAt: String? = nil, checkExpected: Bool = false) async throws -> ProfileResponse {
+        struct Body: Encodable {
+            let content: String
+            let checkExpected: Bool
+            let expectedUpdatedAt: String?
+        }
+        let response: ProfileResponse = try decode(await send(
+            "PUT", "api/profile",
+            body: Body(content: content, checkExpected: checkExpected, expectedUpdatedAt: expectedUpdatedAt)
+        ))
+        await didMutate()
+        return response
+    }
+
     /// Turns on end-to-end encrypted sync with a relay. The passphrase derives the vault key on this Mac.
     func registerSync(serverURL: String, passphrase: String, vaultID: String?) async throws -> SyncRegisterResponse {
         struct Body: Encodable {

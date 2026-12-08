@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub struct VaultPaths {
     pub root: PathBuf,
     pub config_file: PathBuf,
+    pub profile_file: PathBuf,
     pub rules_file: PathBuf,
     pub skills_dir: PathBuf,
     pub mcps_file: PathBuf,
@@ -29,6 +30,7 @@ impl VaultPaths {
         let local_state_dir = root.join(".engram");
         Self {
             config_file: root.join("engram.toml"),
+            profile_file: root.join("profile.md"),
             rules_file: root.join("rules").join("AGENTS.md"),
             skills_dir: root.join("skills"),
             mcps_file: root.join("mcps.toml"),
@@ -245,7 +247,7 @@ pub fn save_config(paths: &VaultPaths, cfg: &EngramConfig) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!(".engram.toml.tmp.{}.{}", std::process::id(), seq));
+    let tmp = parent.join(format!(".engram.toml.engram-tmp-{}-{}", std::process::id(), seq));
     #[cfg(unix)]
     {
         use std::io::Write;

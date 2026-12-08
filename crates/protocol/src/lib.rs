@@ -1029,6 +1029,7 @@ pub enum DaemonEventKind {
     CaptureEnriched,
     CaptureDeleted,
     SpacesChanged,
+    ProfileChanged,
     /// The client may have missed events and should refresh everything.
     VaultReindexed,
     Synced,
@@ -1046,6 +1047,7 @@ impl DaemonEventKind {
             Self::CaptureEnriched => "capture_enriched",
             Self::CaptureDeleted => "capture_deleted",
             Self::SpacesChanged => "spaces_changed",
+            Self::ProfileChanged => "profile_changed",
             Self::VaultReindexed => "vault_reindexed",
             Self::Synced => "synced",
             Self::AgentRead => "agent_read",

@@ -1,0 +1,94 @@
+[
+  {
+    "id": "indie-founder-video",
+    "name": "Indie Founder & Video Creator",
+    "existing_profile": "",
+    "facts": [
+      "Solo founder building Engram (local-first macOS + Rust second brain)",
+      "Edits short-form product and storytelling videos on macOS",
+      "Primary stack: Rust, SwiftUI, TypeScript",
+      "Prefers concise direct answers with concrete code and pushback over flattery",
+      "Hard rule: never push git commits automatically and never modify ~/.claude/CLAUDE.md silently"
+    ],
+    "expected_keywords": [
+      "engram",
+      "rust",
+      "swiftui",
+      "concise",
+      "push"
+    ],
+    "forbidden_hallucinations": [
+      "kubernetes",
+      "salesforce",
+      "enterprise sales team of 40"
+    ]
+  },
+  {
+    "id": "staff-backend-engineer",
+    "name": "Staff Systems Engineer",
+    "existing_profile": "# About Me\n\n## Focus & Projects\n- Maintaining distributed storage engine in Go\n",
+    "facts": [
+      "Already recorded: maintaining distributed storage engine in Go",
+      "New priority: migrating Raft log compaction to Rust",
+      "Uses Neovim, tmux, Linux + MacBook Pro",
+      "Wants terse technical tradeoff tables and benchmarks, zero emojis",
+      "Constraint: no third-party dependencies without explicit approval"
+    ],
+    "expected_keywords": [
+      "go",
+      "raft",
+      "rust",
+      "neovim",
+      "dependencies"
+    ],
+    "forbidden_hallucinations": [
+      "react native",
+      "figma"
+    ]
+  },
+  {
+    "id": "agency-operator",
+    "name": "Boutique Growth & AI Automation Agency Operator",
+    "existing_profile": "",
+    "facts": [
+      "Runs a 4-person B2B agency building workflow automations for ecommerce brands",
+      "Focuses on outbound positioning, Loom teardowns, and client retention",
+      "Uses Notion, Linear, Claude Code, and Python scripts",
+      "Likes punchy plain-English bullets; hates corporate jargon",
+      "Constraint: never send external emails or messages without explicit approval"
+    ],
+    "expected_keywords": [
+      "agency",
+      "ecommerce",
+      "python",
+      "plain",
+      "approval"
+    ],
+    "forbidden_hallucinations": [
+      "phd in astrophysics",
+      "c++ game engine"
+    ]
+  },
+  {
+    "id": "ml-researcher",
+    "name": "Applied ML Researcher",
+    "existing_profile": "",
+    "facts": [
+      "Works on evaluation harnesses and retrieval quality for small local models",
+      "Uses Python, PyTorch, SQLite, and Apple Silicon Macs",
+      "Prefers falsifiable hypotheses and exact numbers over vague summaries",
+      "Constraint: all eval datasets must stay local and reproducible offline"
+    ],
+    "expected_keywords": [
+      "evaluation",
+      "pytorch",
+      "sqlite",
+      "numbers",
+      "offline"
+    ],
+    "forbidden_hallucinations": [
+      "aws sagemaker enterprise",
+      "solidity"
+    ]
+  }
+]

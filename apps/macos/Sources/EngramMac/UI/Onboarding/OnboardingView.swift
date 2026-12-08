@@ -533,6 +533,9 @@ private struct ProofStep: View {
     @ObservedObject var client: DaemonClient
     let finish: () -> Void
     @State private var latest: SearchHit?
+    @State private var interviewPrompt: String?
+    @State private var copiedPrompt = false
+    @State private var showPromptPreview = false
     @State private var shown = false
 
     var body: some View {
@@ -554,6 +557,42 @@ private struct ProofStep: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .opacity(shown ? 1 : 0)
                 .offset(y: shown ? 0 : 6)
+
+                if let prompt = interviewPrompt, !prompt.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Optional: Teach Engram about me").textStyle(.bodyMedium)
+                                Text("Paste into any agent to build ~/Engram/profile.md. Never edits global harness files.")
+                                    .textStyle(.secondary, Palette.text3)
+                            }
+                            Spacer()
+                            Button(showPromptPreview ? "Hide" : "Preview") {
+                                showPromptPreview.toggle()
+                            }
+                            .buttonStyle(.outlineSmall)
+                            Button(copiedPrompt ? "Copied" : "Copy prompt") {
+                                let pb = NSPasteboard.general
+                                pb.clearContents()
+                                pb.setString(prompt, forType: .string)
+                                copiedPrompt = true
+                            }
+                            .buttonStyle(.outlineSmall)
+                        }
+                        if showPromptPreview {
+                            ScrollView {
+                                Text(prompt)
+                                    .textStyle(.secondary, Palette.text2)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 90)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .ringed(Palette.panel, radius: 10, ring: Palette.line2)
+                }
             }
         } action: {
             Button("Open Engram") {
@@ -565,6 +604,7 @@ private struct ProofStep: View {
         }
         .task {
             latest = try? await client.fetchCaptures(CaptureQuery(limit: 1)).first
+            interviewPrompt = (try? await client.fetchProfile())?.interviewPrompt
             try? await Task.sleep(for: .milliseconds(Motion.reduceMotion ? 0 : 500))
             withAnimation(Motion.settle) { shown = true }
         }

@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod captures;
 pub mod config;
 pub mod keychain;
+pub mod profile;
 pub mod secrets;
 
 pub use adapters::{
@@ -24,5 +25,11 @@ pub use config::{
 };
 pub use keychain::{
     delete_sync_token, load_sync_token, resolve_sync_token, store_sync_token, SecretStore, KEYCHAIN_BACKEND_ENV,
+};
+pub use profile::{
+    append_profile_section, load_profile, lock_profile, save_profile, save_profile_checked,
+    ProfileFileLock, ProfileSnapshot, ProfileWriteOutcome, DEFAULT_PROFILE_TEMPLATE,
+    HARNESS_PROFILE_SNIPPET, MAX_PROFILE_BYTES, PROFILE_INTERVIEW_PROMPT_V1,
+    PROFILE_INTERVIEW_VERSION,
 };
 pub use secrets::{is_secret_key_name, scrub_mcp_server};

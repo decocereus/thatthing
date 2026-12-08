@@ -4,9 +4,10 @@ pub mod video;
 
 use anyhow::Result;
 use engram_core::{
-    list_captures, load_or_init_config, lock_config, merge_links, merge_ocr_text,
-    normalize_group_path, normalize_media_category, read_capture_by_id, refresh_derived_metadata,
-    sanitize_link, save_config, scan_machine, slugify, VaultPaths,
+    append_profile_section, list_captures, load_or_init_config, load_profile, lock_config,
+    merge_links, merge_ocr_text, normalize_group_path, normalize_media_category,
+    read_capture_by_id, refresh_derived_metadata, sanitize_link, save_config, save_profile,
+    scan_machine, slugify, VaultPaths, PROFILE_INTERVIEW_PROMPT_V1,
 };
 use engram_index::{
     capture_with_enrichment, find_duplicate, link_capture, resolve_link_target, unlink_capture,
@@ -66,6 +67,8 @@ pub struct McpServer {
     read_observer: Option<ReadObserver>,
     /// Told after a successful `brain_space_create` or `brain_space_delete`.
     space_observer: Option<SpaceObserver>,
+    /// Told after a successful `brain_profile_update`.
+    profile_observer: Option<ProfileObserver>,
     /// Binary discovery / network behavior for on-demand video tools.
     video_tools: video::VideoToolConfig,
 }
@@ -74,6 +77,8 @@ pub struct McpServer {
 pub type ReadObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Callback fired after a space list mutation (`brain_space_create`, `brain_space_delete`).
 pub type SpaceObserver = Arc<dyn Fn() + Send + Sync>;
+/// Callback fired after a personal profile mutation (`brain_profile_update`).
+pub type ProfileObserver = Arc<dyn Fn() + Send + Sync>;
 
 /// Agent name recorded when the client never says who it is.
 const DEFAULT_AGENT: &str = "mcp";
@@ -90,7 +95,7 @@ const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Best-effort embedding of a just-saved capture before replying.
 const CAPTURE_EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 
-const SERVER_INSTRUCTIONS: &str = "Engram is the user's personal Second Brain: the videos, posts, articles, screenshots and notes they saved from anywhere, each with their own intent for why it matters. Search it (brain_search / brain_recent) whenever the user mentions something they saved, asks for their inspiration, references or notes, or when their own captured knowledge would ground your answer. Save new things with brain_capture when the user asks you to remember a link or idea. Captures live in spaces and nested groups and link to each other: use brain_graph to see how the brain is organized, brain_related to follow connections from one capture, and brain_link to connect ideas you find belong together. For saved videos, use brain_video_transcript (pure-Rust YouTube captions first, zero deps) or brain_video_frames on demand; if either returns status='dependency_missing', ask the user for permission before installing anything and stop gracefully if they decline.";
+const SERVER_INSTRUCTIONS: &str = "Engram is the user's personal Second Brain: the videos, posts, articles, screenshots and notes they saved from anywhere, each with their own intent for why it matters, plus their synced personal context profile (~/Engram/profile.md). Call brain_profile_get when knowing the user's background, active projects, preferred tools, or communication style would improve your answer, and only call brain_profile_update after showing proposed changes and getting user confirmation. Search captures (brain_search / brain_recent) whenever the user mentions something they saved, asks for their inspiration, references or notes, or when their own captured knowledge would ground your answer. Save new things with brain_capture when the user asks you to remember a link or idea. Captures live in spaces and nested groups and link to each other: use brain_graph to see how the brain is organized, brain_related to follow connections from one capture, and brain_link to connect ideas you find belong together. For saved videos, use brain_video_transcript (pure-Rust YouTube captions first, zero deps) or brain_video_frames on demand; if either returns status='dependency_missing', ask the user for permission before installing anything and stop gracefully if they decline.";
 
 /// Most related captures `brain_related` returns.
 const MAX_RELATED: u64 = 25;
@@ -104,8 +109,15 @@ impl McpServer {
             agent_name: std::sync::Mutex::new(None),
             read_observer: None,
             space_observer: None,
+            profile_observer: None,
             video_tools: video::VideoToolConfig::default(),
         }
+    }
+
+    /// Call `observer()` after each successful `brain_profile_update`.
+    pub fn with_profile_observer(mut self, observer: ProfileObserver) -> Self {
+        self.profile_observer = Some(observer);
+        self
     }
 
     /// Override video tool binary discovery / network behavior (primarily for deterministic tests).
@@ -723,6 +735,63 @@ impl McpServer {
                     "reassigned_to_inbox": moved_ids.len(),
                     "moved_ids": moved_ids,
                     "spaces": spaces
+                }))?)
+            }
+            "brain_profile_get" => {
+                let include_prompt = args
+                    .get("include_interview_prompt")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let load_paths = paths.clone();
+                let snap = tokio::task::spawn_blocking(move || load_profile(&load_paths)).await??;
+                let mut out = json!({
+                    "exists": snap.exists,
+                    "path": snap.path,
+                    "updated_at": snap.updated_at,
+                    "content": snap.content,
+                    "char_count": snap.char_count,
+                    "word_count": snap.word_count,
+                    "interview_prompt_version": snap.interview_prompt_version,
+                });
+                if !snap.exists || include_prompt {
+                    out["interview_prompt"] = json!(PROFILE_INTERVIEW_PROMPT_V1);
+                }
+                Ok(serde_json::to_string_pretty(&out)?)
+            }
+            "brain_profile_update" => {
+                let mode = arg_str(&args, "mode").unwrap_or_else(|| "replace".to_string());
+                let save_paths = paths.clone();
+                let snap = match mode.as_str() {
+                    "replace" => {
+                        let content = args
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow::anyhow!("missing required parameter: content"))?
+                            .to_string();
+                        tokio::task::spawn_blocking(move || save_profile(&save_paths, &content)).await??
+                    }
+                    "append_section" => {
+                        let section = arg_str(&args, "section")
+                            .ok_or_else(|| anyhow::anyhow!("missing required parameter: section"))?;
+                        let entry = arg_str(&args, "entry")
+                            .ok_or_else(|| anyhow::anyhow!("missing required parameter: entry"))?;
+                        tokio::task::spawn_blocking(move || {
+                            append_profile_section(&save_paths, &section, &entry)
+                        })
+                        .await??
+                    }
+                    other => anyhow::bail!("mode must be `replace` or `append_section`, got `{other}`"),
+                };
+                if let Some(observer) = &self.profile_observer {
+                    observer();
+                }
+                Ok(serde_json::to_string_pretty(&json!({
+                    "updated": true,
+                    "exists": snap.exists,
+                    "path": snap.path,
+                    "updated_at": snap.updated_at,
+                    "char_count": snap.char_count,
+                    "word_count": snap.word_count
                 }))?)
             }
             "brain_video_transcript" => {
@@ -1428,6 +1497,29 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "brain_profile_get",
+            "description": "Read the user's synced personal context profile (~/Engram/profile.md) across all AI harnesses. Call this when knowing the user's role, active projects, preferred tools, taste, or communication style would improve your answer. If no profile exists yet (or include_interview_prompt=true), also returns the versioned 'Teach Engram about me' interview prompt.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_interview_prompt": { "type": "boolean", "default": false, "description": "Include the canonical 'Teach Engram about me' interview prompt even if a profile already exists." }
+                }
+            }
+        },
+        {
+            "name": "brain_profile_update",
+            "description": "Save or incrementally update the user's synced personal context profile (~/Engram/profile.md). Always show proposed edits and ask the user for confirmation before calling this tool. Never write to ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["replace", "append_section"], "default": "replace", "description": "'replace' writes the full Markdown content (blank clears profile.md); 'append_section' appends one bullet under '## <section>'." },
+                    "content": { "type": "string", "description": "Full Markdown profile when mode='replace' (max 64 KiB)." },
+                    "section": { "type": "string", "description": "Section heading name (e.g. 'Focus & Projects', 'Tools & Taste', 'Communication') when mode='append_section'." },
+                    "entry": { "type": "string", "description": "Concise bullet entry to append when mode='append_section'." }
+                }
+            }
+        },
+        {
             "name": "brain_video_transcript",
             "description": "Fetch a video's timestamped transcript on demand without storing it in the capture. Tries pure-Rust YouTube captions first (zero dependencies), then falls back to yt-dlp if installed. If status='dependency_missing' is returned, ask the user for permission before installing anything and stop gracefully if they decline.",
             "inputSchema": {
@@ -1774,6 +1866,7 @@ mod tests {
             "brain_capture", "brain_update", "brain_delete", "setup_status",
             "brain_related", "brain_link", "brain_unlink", "brain_graph",
             "brain_space_create", "brain_space_delete",
+            "brain_profile_get", "brain_profile_update",
             "brain_video_transcript", "brain_video_frames",
         ] {
             assert!(names.contains(&n.to_string()), "missing {n}");
@@ -1865,5 +1958,51 @@ mod tests {
         assert_eq!(fr["status"], "dependency_missing");
         assert_eq!(fr["missing"], json!(["yt-dlp", "ffmpeg"]));
         assert_eq!(fr["install_command"], "brew install yt-dlp ffmpeg");
+    }
+
+    #[tokio::test]
+    async fn mcp_profile_get_and_update_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = notifications.clone();
+        let server = McpServer::new(tmp.path().to_path_buf())
+            .offline(true)
+            .with_profile_observer(Arc::new(move || {
+                count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+
+        // Empty vault returns exists=false and includes the interview prompt.
+        let (err, out) = call(&server, 1, "brain_profile_get", json!({})).await;
+        assert!(!err, "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["exists"], false);
+        assert_eq!(v["interview_prompt_version"], "v1");
+        assert!(v["interview_prompt"].as_str().unwrap().contains("brain_profile_get"));
+
+        // Replace mode writes ~/Engram/profile.md and fires profile_observer.
+        let (err, out) = call(&server, 2, "brain_profile_update", json!({
+            "mode": "replace",
+            "content": "# About Me\n\n## Focus & Projects\n- Building Engram\n\n## Communication\n- Direct and concise"
+        })).await;
+        assert!(!err, "{out}");
+        assert_eq!(notifications.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Append mode adds a bullet under an existing section without clobbering others.
+        let (err, out) = call(&server, 3, "brain_profile_update", json!({
+            "mode": "append_section",
+            "section": "Focus & Projects",
+            "entry": "Shipping Wave 3"
+        })).await;
+        assert!(!err, "{out}");
+        assert_eq!(notifications.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let (err, got_out) = call(&server, 4, "brain_profile_get", json!({})).await;
+        assert!(!err, "{got_out}");
+        let got: Value = serde_json::from_str(&got_out).unwrap();
+        assert_eq!(got["exists"], true);
+        assert!(got["interview_prompt"].is_null());
+        let md = got["content"].as_str().unwrap();
+        assert!(md.contains("- Building Engram\n- Shipping Wave 3"));
+        assert!(md.contains("- Direct and concise"));
     }
 }

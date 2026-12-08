@@ -225,6 +225,7 @@ const READ_ONLY_ENGRAM_TOOLS: &[&str] = &[
     "brain_list_spaces",
     "brain_related",
     "brain_graph",
+    "brain_profile_get",
     "setup_status",
 ];
 
@@ -417,6 +418,10 @@ mod tests {
         assert_eq!(edit["outcome"]["optionId"], "r1");
         let brain = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_search"},"options":opts})).unwrap();
         assert_eq!(brain["outcome"]["optionId"], "a1");
+        let profile_get = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_profile_get"},"options":opts})).unwrap();
+        assert_eq!(profile_get["outcome"]["optionId"], "a1");
+        let profile_upd = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_profile_update"},"options":opts})).unwrap();
+        assert_eq!(profile_upd["outcome"]["optionId"], "r1", "brain_profile_update must be rejected in Ask");
         let brain_delete = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_delete"},"options":opts})).unwrap();
         assert_eq!(brain_delete["outcome"]["optionId"], "r1", "mutating Engram MCP tools must be rejected");
         let exec_engram = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"execute","title":"Run curl @engram.toml"},"options":opts})).unwrap();

@@ -255,6 +255,35 @@ struct AskEventWire: Decodable {
     }
 }
 
+struct ProfileResponse: Decodable, Equatable {
+    let exists: Bool
+    let path: String
+    let updatedAt: String?
+    let content: String
+    let charCount: Int
+    let wordCount: Int
+    let interviewPromptVersion: String
+    let interviewPrompt: String
+    let harnessSnippet: String
+    let template: String
+    let loadError: String?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.fields()
+        exists = c.value("exists", or: false)
+        path = c.value("path", or: "")
+        updatedAt = c.text("updated_at")
+        content = c.value("content", or: "")
+        charCount = c.value("char_count", or: 0)
+        wordCount = c.value("word_count", or: 0)
+        interviewPromptVersion = c.value("interview_prompt_version", or: "v1")
+        interviewPrompt = c.value("interview_prompt", or: "")
+        harnessSnippet = c.value("harness_snippet", or: "")
+        template = c.value("template", or: "")
+        loadError = c.text("load_error")
+    }
+}
+
 /// The hand-off targets the app offers directly, mapped to daemon bridge ids.
 enum HandoffTarget: String, CaseIterable, Identifiable {
     case claudeCode = "claude"

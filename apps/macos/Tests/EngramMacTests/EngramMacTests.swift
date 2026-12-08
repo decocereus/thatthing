@@ -107,4 +107,26 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: daemonBackup), Data(repeating: 0x41, count: 24))
         XCTAssertEqual(try Data(contentsOf: daemonLog), Data(repeating: 0x42, count: 24))
     }
+
+    func testProfileResponseDecoding() throws {
+        let json = """
+        {
+          "exists": true,
+          "path": "/Users/test/Engram/profile.md",
+          "updated_at": "2026-12-08T12:00:00Z",
+          "content": "# About Me\\n\\n## Focus & Projects\\n- Engram\\n",
+          "char_count": 43,
+          "word_count": 7,
+          "interview_prompt_version": "v1",
+          "interview_prompt": "Call brain_profile_get first.",
+          "harness_snippet": "Use brain_profile_get.",
+          "template": "# About Me\\n"
+        }
+        """.data(using: .utf8)!
+        let profile = try JSONDecoder().decode(ProfileResponse.self, from: json)
+        XCTAssertTrue(profile.exists)
+        XCTAssertEqual(profile.wordCount, 7)
+        XCTAssertEqual(profile.interviewPromptVersion, "v1")
+        XCTAssertTrue(profile.harnessSnippet.contains("brain_profile_get"))
+    }
 }

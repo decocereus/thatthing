@@ -16,10 +16,12 @@ use uuid::Uuid;
 use clap::{Parser, Subcommand};
 use engram_core::{
     apply_reconcile_plan, default_vault_dir, extract_domain,
-    extract_url_from_content, init_vault, list_captures, load_or_init_config, lock_config,
-    parse_capture_markdown, plan_reconcile, read_capture_by_id, register_engram_mcp,
-    register_engram_mcp_all, save_capture_item, save_config, scan_machine, slugify,
-    unregister_engram_mcp, ConfigFileLock, VaultPaths,
+    extract_url_from_content, init_vault, list_captures, load_or_init_config, load_profile,
+    lock_config, parse_capture_markdown, plan_reconcile, read_capture_by_id, register_engram_mcp,
+    register_engram_mcp_all, save_capture_item, save_config, save_profile_checked, scan_machine,
+    slugify, unregister_engram_mcp, ConfigFileLock, ProfileWriteOutcome, VaultPaths,
+    DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, PROFILE_INTERVIEW_PROMPT_V1,
+    PROFILE_INTERVIEW_VERSION,
 };
 use engram_core::adapters::McpRegistration;
 use engram_core::SecretStore;
@@ -528,7 +530,10 @@ async fn main() -> Result<()> {
             let read_http = http.clone();
             let space_vault = vault_root.clone();
             let space_pending = pending.clone();
-            let space_http = http;
+            let space_http = http.clone();
+            let profile_vault = vault_root.clone();
+            let profile_pending = pending.clone();
+            let profile_http = http;
             let server = McpServer::new(vault_root)
                 .with_read_observer(Arc::new(move |capture_id, agent| {
                     let Some(http) = read_http.clone() else {
@@ -558,6 +563,21 @@ async fn main() -> Result<()> {
                         let _ = http.post(url).send().await;
                     });
                     let mut list = space_pending.lock().unwrap_or_else(|p| p.into_inner());
+                    list.retain(|h| !h.is_finished());
+                    list.push(handle);
+                }))
+                .with_profile_observer(Arc::new(move || {
+                    let Some(http) = profile_http.clone() else {
+                        return;
+                    };
+                    let Some(base) = resolve_stdio_daemon_url(&profile_vault) else {
+                        return;
+                    };
+                    let url = format!("{base}/api/profile/notify");
+                    let handle = tokio::spawn(async move {
+                        let _ = http.post(url).send().await;
+                    });
+                    let mut list = profile_pending.lock().unwrap_or_else(|p| p.into_inner());
                     list.retain(|h| !h.is_finished());
                     list.push(handle);
                 }));
@@ -1230,6 +1250,8 @@ fn local_api_router() -> Router<DaemonState> {
         .route("/api/spaces", get(api_spaces).post(api_add_space))
         .route("/api/spaces/notify", post(api_notify_spaces_changed))
         .route("/api/spaces/{slug}", axum::routing::delete(api_delete_space))
+        .route("/api/profile", get(api_get_profile).put(api_put_profile))
+        .route("/api/profile/notify", post(api_notify_profile_changed))
         .route("/api/spaces/{slug}/auto-group", post(auto_group::api_auto_group))
         .route("/api/classify/preview", post(settings::api_classify_preview))
         .route("/api/config/settings", get(settings::api_get_settings))
@@ -2058,6 +2080,101 @@ async fn api_notify_spaces_changed(
     StatusCode::NO_CONTENT
 }
 
+#[derive(Deserialize)]
+struct PutProfileReq {
+    content: String,
+    /// When `check_expected` is true, `PUT /api/profile` returns 409 Conflict if `profile.md`'s
+    /// current `updated_at` no longer matches `expected_updated_at`.
+    #[serde(default)]
+    check_expected: bool,
+    #[serde(default)]
+    expected_updated_at: Option<String>,
+}
+
+fn profile_payload(snap: engram_core::ProfileSnapshot, load_error: Option<String>) -> serde_json::Value {
+    serde_json::json!({
+        "exists": snap.exists,
+        "path": snap.path,
+        "updated_at": snap.updated_at,
+        "content": snap.content,
+        "char_count": snap.char_count,
+        "word_count": snap.word_count,
+        "interview_prompt_version": snap.interview_prompt_version,
+        "interview_prompt": PROFILE_INTERVIEW_PROMPT_V1,
+        "harness_snippet": HARNESS_PROFILE_SNIPPET,
+        "template": DEFAULT_PROFILE_TEMPLATE,
+        "load_error": load_error,
+    })
+}
+
+async fn api_get_profile(State(st): State<DaemonState>) -> ApiResult<serde_json::Value> {
+    let paths = VaultPaths::from_root(&st.vault_root);
+    let path_str = paths.profile_file.to_string_lossy().into_owned();
+    let res = tokio::task::spawn_blocking(move || load_profile(&paths))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match res {
+        Ok(snap) => Ok(Json(profile_payload(snap, None))),
+        Err(e) => {
+            let empty = engram_core::ProfileSnapshot {
+                exists: false,
+                path: path_str,
+                updated_at: None,
+                content: String::new(),
+                char_count: 0,
+                word_count: 0,
+                interview_prompt_version: PROFILE_INTERVIEW_VERSION.to_string(),
+            };
+            Ok(Json(profile_payload(empty, Some(format!("{e:#}")))))
+        }
+    }
+}
+
+async fn api_put_profile(
+    State(st): State<DaemonState>,
+    Json(req): Json<PutProfileReq>,
+) -> ApiResult<serde_json::Value> {
+    let paths = VaultPaths::from_root(&st.vault_root);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let expected = req
+            .check_expected
+            .then_some(req.expected_updated_at.as_deref());
+        save_profile_checked(&paths, &req.content, expected)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    match outcome {
+        ProfileWriteOutcome::Saved(snap) => {
+            st.emit(DaemonEventKind::ProfileChanged, None);
+            Ok(Json(profile_payload(snap, None)))
+        }
+        ProfileWriteOutcome::Conflict { .. } => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "profile.md changed elsewhere since you opened it. Reload the latest version or overwrite explicitly.",
+        )),
+    }
+}
+
+/// `POST /api/profile/notify`: broadcast `profile_changed` for a profile edit made by a local
+/// stdio `engram mcp` process. Checks the TCP peer address, not just `Host`.
+async fn api_notify_profile_changed(
+    State(st): State<DaemonState>,
+    extensions: axum::http::Extensions,
+) -> StatusCode {
+    let Some(axum::extract::ConnectInfo(peer)) =
+        extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    else {
+        return StatusCode::FORBIDDEN;
+    };
+    if !is_loopback_ip(peer.ip()) {
+        return StatusCode::FORBIDDEN;
+    }
+    st.emit(DaemonEventKind::ProfileChanged, None);
+    StatusCode::NO_CONTENT
+}
+
 async fn api_add_space(
     State(st): State<DaemonState>,
     Json(req): Json<AddSpaceReq>,
@@ -2776,6 +2893,7 @@ async fn mcp_http_post(
 
     let events = st.events.clone();
     let space_events = st.events.clone();
+    let profile_events = st.events.clone();
     let mut server = McpServer::new(st.vault_root.clone())
         .with_semantic(st.semantic())
         .with_read_observer(Arc::new(move |capture_id: &str, agent: &str| {
@@ -2783,6 +2901,9 @@ async fn mcp_http_post(
         }))
         .with_space_observer(Arc::new(move || {
             space_events.emit(DaemonEventKind::SpacesChanged, None);
+        }))
+        .with_profile_observer(Arc::new(move || {
+            profile_events.emit(DaemonEventKind::ProfileChanged, None);
         }));
     if let Some(agent) = effective_agent {
         server = server.with_agent_name(&agent);
@@ -4428,5 +4549,72 @@ esac
             .insert(axum::extract::ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
         assert_eq!(app.clone().oneshot(local_req).await.unwrap().status(), StatusCode::NO_CONTENT);
         assert_eq!(read_sse_events(&mut body, 1).await[0].0, "spaces_changed");
+    }
+
+    #[tokio::test]
+    async fn profile_http_and_mcp_emit_profile_changed_and_notify_requires_loopback() {
+        let (_tmp, app, _paths, _state) = test_app_with_state();
+
+        let (st, initial) = send_json(&app, "GET", "/api/profile", None).await;
+        assert_eq!(st, StatusCode::OK, "{initial}");
+        assert_eq!(initial["exists"], false);
+        assert_eq!(initial["interview_prompt_version"], "v1");
+        assert!(initial["harness_snippet"].as_str().unwrap().contains("brain_profile_get"));
+
+        let events = HttpRequest::get("/api/events")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
+
+        let (st, saved) = send_json(&app, "PUT", "/api/profile", Some(serde_json::json!({
+            "content": "# About Me\n\n## Focus & Projects\n- Building Engram"
+        }))).await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+        assert_eq!(saved["exists"], true);
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "profile_changed");
+
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "brain_profile_update",
+                "arguments": {
+                    "mode": "append_section",
+                    "section": "Communication",
+                    "entry": "Keep replies concise"
+                }
+            }
+        });
+        let (st, reply) = send_json(&app, "POST", "/mcp", Some(call)).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "profile_changed");
+
+        // Remote peer rejected on /api/profile/notify even with localhost Host header.
+        let mut remote_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/profile/notify")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        remote_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo("203.0.113.9:54321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(app.clone().oneshot(remote_req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let mut local_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/profile/notify")
+            .header("host", "127.0.0.1:47821")
+            .body(Body::empty())
+            .unwrap();
+        local_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(app.clone().oneshot(local_req).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(read_sse_events(&mut body, 1).await[0].0, "profile_changed");
     }
 }
