@@ -9,10 +9,14 @@ engram-protocol.workspace = true
 engram-core.workspace = true
 engram-index.workspace = true
 anyhow.workspace = true
+dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

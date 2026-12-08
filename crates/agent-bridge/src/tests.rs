@@ -320,7 +320,7 @@ async fn claude_driver_streams_and_reports_auth_errors() {
     assert!(args.contains("--permission-mode dontAsk"), "{args}");
     assert!(args.contains("--tools "), "{args}");
     assert!(args.contains("--strict-mcp-config"), "{args}");
-    assert!(args.contains("--disallowedTools mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,mcp__engram__brain_unlink,mcp__engram__brain_space_create,mcp__engram__brain_space_delete,Bash,Edit,Write,NotebookEdit"), "{args}");
+    assert!(args.contains("--disallowedTools mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,mcp__engram__brain_unlink,mcp__engram__brain_space_create,mcp__engram__brain_space_delete,mcp__engram__brain_video_transcript,mcp__engram__brain_video_frames,Bash,Edit,Write,NotebookEdit"), "{args}");
     assert!(!args.contains("--mcp-config"), "without an MCP endpoint no --mcp-config is passed: {args}");
     assert!(!state.path().join("pwned").exists());
 

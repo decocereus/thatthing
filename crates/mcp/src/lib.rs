@@ -1,3 +1,7 @@
+#![recursion_limit = "256"]
+
+pub mod video;
+
 use anyhow::Result;
 use engram_core::{
     list_captures, load_or_init_config, lock_config, merge_links, merge_ocr_text,
@@ -62,6 +66,8 @@ pub struct McpServer {
     read_observer: Option<ReadObserver>,
     /// Told after a successful `brain_space_create` or `brain_space_delete`.
     space_observer: Option<SpaceObserver>,
+    /// Binary discovery / network behavior for on-demand video tools.
+    video_tools: video::VideoToolConfig,
 }
 
 /// Callback for agent reads: `(capture_id, agent_name)`.
@@ -84,7 +90,7 @@ const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Best-effort embedding of a just-saved capture before replying.
 const CAPTURE_EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 
-const SERVER_INSTRUCTIONS: &str = "Engram is the user's personal Second Brain: the videos, posts, articles, screenshots and notes they saved from anywhere, each with their own intent for why it matters. Search it (brain_search / brain_recent) whenever the user mentions something they saved, asks for their inspiration, references or notes, or when their own captured knowledge would ground your answer. Save new things with brain_capture when the user asks you to remember a link or idea. Captures live in spaces and nested groups and link to each other: use brain_graph to see how the brain is organized, brain_related to follow connections from one capture, and brain_link to connect ideas you find belong together.";
+const SERVER_INSTRUCTIONS: &str = "Engram is the user's personal Second Brain: the videos, posts, articles, screenshots and notes they saved from anywhere, each with their own intent for why it matters. Search it (brain_search / brain_recent) whenever the user mentions something they saved, asks for their inspiration, references or notes, or when their own captured knowledge would ground your answer. Save new things with brain_capture when the user asks you to remember a link or idea. Captures live in spaces and nested groups and link to each other: use brain_graph to see how the brain is organized, brain_related to follow connections from one capture, and brain_link to connect ideas you find belong together. For saved videos, use brain_video_transcript (pure-Rust YouTube captions first, zero deps) or brain_video_frames on demand; if either returns status='dependency_missing', ask the user for permission before installing anything and stop gracefully if they decline.";
 
 /// Most related captures `brain_related` returns.
 const MAX_RELATED: u64 = 25;
@@ -98,7 +104,14 @@ impl McpServer {
             agent_name: std::sync::Mutex::new(None),
             read_observer: None,
             space_observer: None,
+            video_tools: video::VideoToolConfig::default(),
         }
+    }
+
+    /// Override video tool binary discovery / network behavior (primarily for deterministic tests).
+    pub fn with_video_tools(mut self, cfg: video::VideoToolConfig) -> Self {
+        self.video_tools = cfg;
+        self
     }
 
     /// Record reads under this agent name instead of the client's `clientInfo.name`.
@@ -712,6 +725,51 @@ impl McpServer {
                     "spaces": spaces
                 }))?)
             }
+            "brain_video_transcript" => {
+                let (capture_id, url) = self.resolve_video_target(&paths, &index, &args)?;
+                let lang = arg_str(&args, "language").or_else(|| arg_str(&args, "lang"));
+                let max_chars = args.get("max_chars").and_then(|v| v.as_u64());
+                let out = video::fetch_video_transcript(
+                    &url,
+                    capture_id.as_deref(),
+                    lang.as_deref(),
+                    max_chars,
+                    self.offline,
+                    &self.video_tools,
+                )
+                .await?;
+                Ok(serde_json::to_string_pretty(&out)?)
+            }
+            "brain_video_frames" => {
+                let (capture_id, url) = self.resolve_video_target(&paths, &index, &args)?;
+                let timestamps: Option<Vec<f64>> = match args.get("timestamps") {
+                    Some(Value::Array(arr)) => {
+                        let mut parsed = Vec::with_capacity(arr.len());
+                        for v in arr {
+                            let n = v
+                                .as_f64()
+                                .ok_or_else(|| anyhow::anyhow!("timestamps must be numbers in seconds"))?;
+                            parsed.push(n);
+                        }
+                        Some(parsed)
+                    }
+                    Some(Value::Null) | None => None,
+                    Some(_) => anyhow::bail!("timestamps must be an array of numbers in seconds"),
+                };
+                let count = args.get("count").and_then(|v| v.as_u64());
+                let max_width = args.get("max_width").and_then(|v| v.as_u64());
+                let out = video::extract_video_frames(
+                    &paths,
+                    &url,
+                    capture_id.as_deref(),
+                    timestamps.as_deref(),
+                    count,
+                    max_width,
+                    &self.video_tools,
+                )
+                .await?;
+                Ok(serde_json::to_string_pretty(&out)?)
+            }
             "brain_graph" => {
                 let root = BrainRoot::parse(&arg_str(&args, "root").unwrap_or_default())?;
                 let include_captures = args
@@ -829,6 +887,33 @@ impl McpServer {
             }
             other => anyhow::bail!("unknown tool: {other}"),
         }
+    }
+
+    fn resolve_video_target(
+        &self,
+        paths: &VaultPaths,
+        index: &BrainIndex,
+        args: &Value,
+    ) -> Result<(Option<String>, String)> {
+        if let Some(raw_id) = arg_str(args, "id").or_else(|| arg_str(args, "capture_id")) {
+            let full_id = index
+                .resolve_id(&raw_id)?
+                .ok_or_else(|| anyhow::anyhow!("capture not found: {raw_id}"))?;
+            let item = read_capture_by_id(paths, &full_id)?
+                .ok_or_else(|| anyhow::anyhow!("capture not found: {full_id}"))?;
+            let url = item
+                .frontmatter
+                .source_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("capture `{full_id}` has no source_url"))?;
+            return Ok((Some(full_id), url));
+        }
+        let url = arg_str(args, "url")
+            .ok_or_else(|| anyhow::anyhow!("provide either capture `id` or video `url`"))?;
+        Ok((None, url))
     }
 
     fn handle_unlink(&self, paths: &VaultPaths, index: &BrainIndex, args: &Value) -> Result<String> {
@@ -1343,6 +1428,38 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "brain_video_transcript",
+            "description": "Fetch a video's timestamped transcript on demand without storing it in the capture. Tries pure-Rust YouTube captions first (zero dependencies), then falls back to yt-dlp if installed. If status='dependency_missing' is returned, ask the user for permission before installing anything and stop gracefully if they decline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Capture ID (or unique prefix) whose source_url is a video." },
+                    "url": { "type": "string", "description": "Direct public video URL (optional if `id` is given)." },
+                    "language": { "type": "string", "description": "Preferred BCP-47 language code (e.g. 'en', 'en-US', 'es')." },
+                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 24000 }
+                }
+            }
+        },
+        {
+            "name": "brain_video_frames",
+            "description": "Extract temporary JPEG keyframes from a saved video on demand (nothing stored in the capture or synced). Requires yt-dlp and ffmpeg; if status='dependency_missing' is returned, ask the user for permission before installing anything and stop gracefully if they decline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Capture ID (or unique prefix) whose source_url is a video." },
+                    "url": { "type": "string", "description": "Direct public video URL (optional if `id` is given)." },
+                    "timestamps": {
+                        "type": "array",
+                        "items": { "type": "number", "minimum": 0 },
+                        "maxItems": 12,
+                        "description": "Specific timestamps in seconds to capture (optional; defaults to evenly spaced frames)."
+                    },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 12, "default": 6, "description": "Number of evenly spaced frames when timestamps are omitted." },
+                    "max_width": { "type": "integer", "minimum": 320, "maximum": 1920, "default": 960 }
+                }
+            }
+        },
+        {
             "name": "brain_graph",
             "description": "See how the user's Second Brain is organized: its areas (spaces), nested groups, and the links between them, with item counts and how established each part is. Start at root='brain', then zoom with a node id such as 'space:video-editing' or 'group:video-editing/storytelling'.",
             "inputSchema": {
@@ -1657,6 +1774,7 @@ mod tests {
             "brain_capture", "brain_update", "brain_delete", "setup_status",
             "brain_related", "brain_link", "brain_unlink", "brain_graph",
             "brain_space_create", "brain_space_delete",
+            "brain_video_transcript", "brain_video_frames",
         ] {
             assert!(names.contains(&n.to_string()), "missing {n}");
         }
@@ -1712,5 +1830,40 @@ mod tests {
 
         let (err, missing) = call(&server, 10, "brain_space_delete", json!({"slug": "design-systems"})).await;
         assert!(err && missing.contains("not found"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn mcp_video_tools_resolve_capture_url_and_report_missing_deps() {
+        let tmp = TempDir::new().unwrap();
+        let empty_bin = TempDir::new().unwrap();
+        let server = McpServer::new(tmp.path().to_path_buf())
+            .offline(true)
+            .with_video_tools(video::VideoToolConfig {
+                bin_dirs: Some(vec![empty_bin.path().to_path_buf()]),
+                skip_dns_check: true,
+                skip_youtube_network: true,
+            });
+
+        let (_, cap_out) = call(&server, 1, "brain_capture", json!({
+            "content": "https://www.instagram.com/reel/C8example/",
+            "url": "https://www.instagram.com/reel/C8example/",
+            "intent": "pacing reference",
+            "space": "video-editing"
+        })).await;
+        let cap_id = serde_json::from_str::<Value>(&cap_out).unwrap()["id"].as_str().unwrap().to_string();
+
+        let (err, tr_out) = call(&server, 2, "brain_video_transcript", json!({"id": &cap_id[..10]})).await;
+        assert!(!err, "{tr_out}");
+        let tr: Value = serde_json::from_str(&tr_out).unwrap();
+        assert_eq!(tr["status"], "dependency_missing");
+        assert_eq!(tr["capture_id"], cap_id);
+        assert_eq!(tr["missing"], json!(["yt-dlp"]));
+
+        let (err, fr_out) = call(&server, 3, "brain_video_frames", json!({"id": cap_id, "count": 4})).await;
+        assert!(!err, "{fr_out}");
+        let fr: Value = serde_json::from_str(&fr_out).unwrap();
+        assert_eq!(fr["status"], "dependency_missing");
+        assert_eq!(fr["missing"], json!(["yt-dlp", "ffmpeg"]));
+        assert_eq!(fr["install_command"], "brew install yt-dlp ffmpeg");
     }
 }

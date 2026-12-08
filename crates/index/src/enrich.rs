@@ -117,6 +117,12 @@ fn is_youtube_host(host: &str) -> bool {
 // YouTube
 // ============================================================================
 
+/// Extract the video ID only when the URL actually belongs to a YouTube host.
+pub fn is_youtube_url(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    is_youtube_host(&host).then(|| youtube_video_id(url)).flatten()
+}
+
 /// Extract the 11-char video ID from watch / youtu.be / shorts / embed / live URLs.
 pub fn youtube_video_id(url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
@@ -303,8 +309,9 @@ pub struct CaptionTrack {
     pub is_asr: bool,
 }
 
-/// Pick the best English caption track: manual `en`/`en-*` first, then English ASR, then the first track.
-pub fn pick_caption_track(player: &Value) -> Option<CaptionTrack> {
+/// Pick the best caption track for `preferred_lang` (manual before ASR), falling back to
+/// manual `en`/`en-*`, then English ASR, then the first track.
+pub fn pick_caption_track_for_lang(player: &Value, preferred_lang: Option<&str>) -> Option<CaptionTrack> {
     let tracks = player
         .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")?
         .as_array()?;
@@ -322,16 +329,126 @@ pub fn pick_caption_track(player: &Value) -> Option<CaptionTrack> {
             })
         })
         .collect();
-    let is_en = |t: &CaptionTrack| {
+    let matches_lang = |t: &CaptionTrack, wanted: &str| {
         let lc = t.language_code.to_ascii_lowercase();
-        lc == "en" || lc.starts_with("en-")
+        let w = wanted.to_ascii_lowercase();
+        lc == w || lc.starts_with(&format!("{w}-"))
     };
+    if let Some(wanted) = preferred_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = parsed
+            .iter()
+            .find(|t| matches_lang(t, wanted) && !t.is_asr)
+            .or_else(|| parsed.iter().find(|t| matches_lang(t, wanted)))
+        {
+            return Some(found.clone());
+        }
+    }
     parsed
         .iter()
-        .find(|t| is_en(t) && !t.is_asr)
-        .or_else(|| parsed.iter().find(|t| is_en(t)))
+        .find(|t| matches_lang(t, "en") && !t.is_asr)
+        .or_else(|| parsed.iter().find(|t| matches_lang(t, "en")))
         .or_else(|| parsed.first())
         .cloned()
+}
+
+/// Pick the best English caption track: manual `en`/`en-*` first, then English ASR, then the first track.
+pub fn pick_caption_track(player: &Value) -> Option<CaptionTrack> {
+    pick_caption_track_for_lang(player, None)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct YouTubeCaptions {
+    pub video_id: String,
+    pub language: String,
+    pub is_auto_generated: bool,
+    pub transcript: String,
+    pub segments: Vec<CaptionSegment>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum YouTubeCaptionOutcome {
+    Captions(YouTubeCaptions),
+    NoCaptions { video_id: String },
+    Unavailable,
+}
+
+/// Pure-Rust on-demand YouTube caption fetch (zero external dependencies).
+/// Distinguishes captions found, video confirmed playable with no captions, and fetch failure.
+pub async fn fetch_youtube_captions_on_demand(
+    raw_url: &str,
+    preferred_lang: Option<&str>,
+    max_chars: usize,
+) -> YouTubeCaptionOutcome {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return YouTubeCaptionOutcome::Unavailable;
+    };
+    let Some(video_id) = is_youtube_url(&parsed) else {
+        return YouTubeCaptionOutcome::Unavailable;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(BROWSER_UA)
+        .build()
+    else {
+        return YouTubeCaptionOutcome::Unavailable;
+    };
+    let (watch_player, api_key) = fetch_youtube_watch_page(&client, Some(&video_id))
+        .await
+        .unwrap_or_default();
+
+    let mut chosen: Option<(CaptionTrack, Vec<CaptionSegment>)> = None;
+    if let Some(track) = watch_player
+        .as_ref()
+        .and_then(|p| pick_caption_track_for_lang(p, preferred_lang))
+    {
+        if !track.base_url.contains("exp=xpe") {
+            if let Some(segs) = fetch_caption_segments(&client, &track).await {
+                chosen = Some((track, segs));
+            }
+        }
+    } else if watch_player
+        .as_ref()
+        .and_then(|p| p.pointer("/playabilityStatus/status"))
+        .and_then(|v| v.as_str())
+        == Some("OK")
+    {
+        return YouTubeCaptionOutcome::NoCaptions { video_id };
+    }
+
+    if chosen.is_none() {
+        let Some(player) = fetch_innertube_player(&client, &video_id, api_key.as_deref()).await else {
+            return YouTubeCaptionOutcome::Unavailable;
+        };
+        let Some(track) = pick_caption_track_for_lang(&player, preferred_lang) else {
+            if player
+                .pointer("/playabilityStatus/status")
+                .and_then(|v| v.as_str())
+                == Some("OK")
+            {
+                return YouTubeCaptionOutcome::NoCaptions { video_id };
+            }
+            return YouTubeCaptionOutcome::Unavailable;
+        };
+        let Some(segs) = fetch_caption_segments(&client, &track).await else {
+            return YouTubeCaptionOutcome::Unavailable;
+        };
+        chosen = Some((track, segs));
+    }
+
+    let Some((track, segments)) = chosen else {
+        return YouTubeCaptionOutcome::Unavailable;
+    };
+    let transcript = format_transcript(&segments, max_chars);
+    let truncated = transcript.ends_with("… (transcript truncated)");
+    YouTubeCaptionOutcome::Captions(YouTubeCaptions {
+        video_id,
+        language: track.language_code,
+        is_auto_generated: track.is_asr,
+        transcript,
+        segments,
+        truncated,
+    })
 }
 
 async fn fetch_youtube_transcript(
@@ -370,7 +487,7 @@ pub fn caption_urls(base_url: &str) -> Vec<String> {
     vec![format!("{base}&fmt=json3"), base]
 }
 
-async fn fetch_caption_track(client: &reqwest::Client, track: &CaptionTrack) -> Option<String> {
+async fn fetch_caption_segments(client: &reqwest::Client, track: &CaptionTrack) -> Option<Vec<CaptionSegment>> {
     for url in caption_urls(&track.base_url) {
         let Ok(resp) = client
             .get(&url)
@@ -388,13 +505,18 @@ async fn fetch_caption_track(client: &reqwest::Client, track: &CaptionTrack) -> 
         };
         let segments = parse_captions(&raw);
         if !segments.is_empty() {
-            return Some(format_transcript(&segments, MAX_TRANSCRIPT_CHARS));
+            return Some(segments);
         }
     }
     None
 }
 
-#[derive(Debug, Clone, PartialEq)]
+async fn fetch_caption_track(client: &reqwest::Client, track: &CaptionTrack) -> Option<String> {
+    let segments = fetch_caption_segments(client, track).await?;
+    Some(format_transcript(&segments, MAX_TRANSCRIPT_CHARS))
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CaptionSegment {
     pub start_ms: u64,
     pub text: String,

@@ -26,7 +26,11 @@ pub use grouping::{
     group_name_collides, match_existing_group, sanitize_generated_group_name, suggest_local_group_name,
     UngroupedVector,
 };
-pub use enrich::{enrich_url, enrich_url_with, preview_url, EnrichOptions, EnrichedContent};
+pub use enrich::{
+    enrich_url, enrich_url_with, fetch_youtube_captions_on_demand, format_transcript,
+    is_youtube_url, preview_url, youtube_video_id, CaptionSegment, EnrichOptions, EnrichedContent,
+    YouTubeCaptionOutcome, YouTubeCaptions,
+};
 pub use pipeline::{
     analyze_capture_by_id, apply_auto_links, apply_enrichment_to_item, apply_enrichment_to_request, capture_with_enrichment,
     capture_without_enrichment, classification_content, delete_capture_locked, enrich_capture_by_id, enrichment_target,
