@@ -1,0 +1,348 @@
+import AppKit
+import SwiftUI
+
+/// The item card (.det): why you saved it, connected to, agent activity. All filled by Engram, all editable.
+struct ItemCard: View {
+    @ObservedObject var app: AppModel
+    @ObservedObject var client: DaemonClient
+    let captureID: String?
+
+    @State private var item: CaptureItemResponse?
+    @State private var related: [RelatedHit] = []
+    @State private var access: AccessReport?
+    @State private var editingWhy = false
+    @State private var whyDraft = ""
+    @State private var editingTitle = false
+    @State private var titleDraft = ""
+    @State private var addingLink = false
+    @FocusState private var whyFocused: Bool
+
+    var body: some View {
+        Group {
+            if let item, item.frontmatter.id == captureID || captureID.map({ item.frontmatter.id.hasPrefix($0) }) == true {
+                ScrollView { card(item.frontmatter).padding(16) }
+                    .scrollIndicators(.never)
+            } else if captureID == nil {
+                Text("Pick something on the left.")
+                    .textStyle(.body, Palette.text3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Color.clear
+            }
+        }
+        .task(id: TaskKey(id: captureID, revision: client.revision)) { await load() }
+        .task(id: captureID) { await recordOpen() }
+    }
+
+    private struct TaskKey: Equatable { let id: String?; let revision: Int }
+
+    private func load() async {
+        guard let captureID else { item = nil; return }
+        async let detail = try? client.fetchCaptureDetail(id: captureID)
+        async let rel = try? client.fetchRelated(id: captureID, limit: 6)
+        let (d, r) = await (detail, rel)
+        guard captureID == self.captureID else { return }
+        if d != item { item = d; editingWhy = false; editingTitle = false }
+        related = r ?? []
+    }
+
+    private func recordOpen() async {
+        guard let captureID else { return }
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled else { return }
+        access = try? await client.recordAccess(id: captureID)
+    }
+
+    @ViewBuilder
+    private func card(_ c: CaptureFrontmatter) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let url = client.imageURL(for: c), LibraryKind(type: c.type) != .notes {
+                CachedImage(url: url) { Palette.raised }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 150)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.line, lineWidth: 1))
+                    .padding(.bottom, 12)
+            }
+
+            Text(ItemText.kindLine(c)).textStyle(.secondary, Palette.text3)
+
+            title(c)
+                .padding(.top, 6)
+                .padding(.bottom, 9)
+
+            HStack(spacing: 6) {
+                AreaPicker(app: app, capture: c)
+                Chip(text: When.long(c.capturedAt))
+                Spacer(minLength: 0)
+                if let url = c.webURL {
+                    Button { NSWorkspace.shared.open(url) } label: {
+                        IconView(.arrowUpRight, size: 13).foregroundStyle(Palette.text2).frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(PlainPressStyle())
+                    .help("Open \(c.displayDomain ?? "source")")
+                }
+            }
+
+            whyBlock(c)
+            connectedBlock(c)
+            activityBlock(c)
+        }
+    }
+
+    // MARK: Title
+
+    @ViewBuilder private func title(_ c: CaptureFrontmatter) -> some View {
+        if editingTitle {
+            TextField("Title", text: $titleDraft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .textStyle(.heading)
+                .onSubmit { saveTitle(c) }
+                .onKeyPress(.escape) { editingTitle = false; return .handled }
+        } else {
+            Text(c.displayTitle)
+                .textStyle(.heading)
+                .fixedSize(horizontal: false, vertical: true)
+                .onTapGesture(count: 2) { titleDraft = c.title; editingTitle = true }
+                .help("Double-click to rename")
+        }
+    }
+
+    private func saveTitle(_ c: CaptureFrontmatter) {
+        let t = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        editingTitle = false
+        guard !t.isEmpty, t != c.title else { return }
+        Task { _ = try? await client.updateCapture(id: c.id, patch: CapturePatch(title: t)) }
+    }
+
+    // MARK: Why you saved it
+
+    private func whyBlock(_ c: CaptureFrontmatter) -> some View {
+        Block(title: "Why you saved it", action: editingWhy ? nil : (Icon.edit, "Edit", {
+            whyDraft = c.intent
+            editingWhy = true
+            DispatchQueue.main.async { whyFocused = true }
+        })) {
+            if editingWhy {
+                VStack(alignment: .trailing, spacing: 8) {
+                    TextField("Why this matters, in your words", text: $whyDraft, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .textStyle(.body)
+                        .lineLimit(2...8)
+                        .focused($whyFocused)
+                        .padding(8)
+                        .ringed(Palette.panel, radius: Radius.control, ring: Palette.line2)
+                        .onKeyPress(.escape) { editingWhy = false; return .handled }
+                    HStack(spacing: 6) {
+                        Button("Cancel") { editingWhy = false }.buttonStyle(.outlineSmall)
+                        Button("Save") { saveWhy(c) }.buttonStyle(.primarySmall).keyboardShortcut(.return, modifiers: .command)
+                    }
+                }
+            } else if c.hasIntent {
+                Text(c.intent).textStyle(.body).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            } else if let summary = c.summary, !Self.repeatsTitle(summary, c.title) {
+                Text(summary).textStyle(.body, Palette.text2).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Add a line on why this mattered. Agents read it first.").textStyle(.body, Palette.text3)
+            }
+        }
+    }
+
+    /// A note's summary is its own text, which says nothing about why it was saved.
+    static func repeatsTitle(_ summary: String, _ title: String) -> Bool {
+        let a = summary.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        let b = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return !b.isEmpty && (a.hasPrefix(b) || b.hasPrefix(a))
+    }
+
+    private func saveWhy(_ c: CaptureFrontmatter) {
+        editingWhy = false
+        let text = whyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text != c.intent else { return }
+        Task { _ = try? await client.updateCapture(id: c.id, patch: CapturePatch(intent: text)) }
+    }
+
+    // MARK: Connected to
+
+    private func connectedBlock(_ c: CaptureFrontmatter) -> some View {
+        Block(title: "Connected to", action: (Icon.plus, "Connect to another save", { addingLink = true })) {
+            VStack(spacing: 5) {
+                let shown = related.filter { $0.explicitLink != nil || ($0.similarity ?? 0) > 0.55 }.prefix(5)
+                if shown.isEmpty {
+                    Text("No connections yet. Engram links saves as you add more.")
+                        .textStyle(.secondary, Palette.text3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(Array(shown)) { rel in
+                    ConnectionRow(app: app, related: rel) {
+                        Task { try? await client.removeLink(from: c.id, to: rel.hit.id) }
+                    }
+                }
+            }
+        }
+        .popover(isPresented: $addingLink, arrowEdge: .leading) {
+            LinkPicker(client: client, excluding: c.id) { target in
+                addingLink = false
+                Task { try? await client.addLink(from: c.id, to: target) }
+            }
+        }
+    }
+
+    // MARK: Agent activity
+
+    private func activityBlock(_ c: CaptureFrontmatter) -> some View {
+        Block(title: "Agent activity", action: nil) {
+            VStack(alignment: .leading, spacing: 0) {
+                let events = activity(c)
+                if events.isEmpty {
+                    Text("No agent has used this yet.").textStyle(.secondary, Palette.text3)
+                }
+                ForEach(events, id: \.text) { event in
+                    HStack(spacing: 9) {
+                        Dot(color: event.agent ? Palette.accent : Palette.text3)
+                        if let url = event.url {
+                            Button { NSWorkspace.shared.open(url) } label: {
+                                Text(event.text).textStyle(.secondary, event.agent ? Palette.accent : Palette.text2)
+                            }
+                            .buttonStyle(PlainPressStyle())
+                        } else {
+                            Text(event.text).textStyle(.secondary, event.agent ? Palette.accent : Palette.text2)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+        }
+    }
+
+    private struct Activity { let text: String; let agent: Bool; var url: URL? = nil }
+
+    /// Built from hand-offs, agent reads and how Engram filed it. Times exist only for hand-offs.
+    private func activity(_ c: CaptureFrontmatter) -> [Activity] {
+        var out: [Activity] = []
+        for h in c.handoffs.sorted(by: { $0.startedAt > $1.startedAt }) {
+            out.append(Activity(text: "Handed to \(HandoffTarget.named(h.harness)), \(When.long(h.startedAt).lowercased())", agent: true, url: h.threadURL.flatMap(URL.init(string:))))
+        }
+        if let reads = access?.agentReads, reads > 0 {
+            out.append(Activity(text: "Read by an agent \(reads == 1 ? "once" : "\(reads) times")", agent: true))
+        }
+        let autoLinks = c.links.filter { $0.source == "auto" }.count
+        let agentLinks = c.links.filter { $0.source == "agent" }.count
+        if agentLinks > 0 { out.append(Activity(text: "An agent linked \(agentLinks) \(agentLinks == 1 ? "save" : "saves")", agent: true)) }
+        if autoLinks > 0 { out.append(Activity(text: "Engram linked \(autoLinks) \(autoLinks == 1 ? "save" : "saves")", agent: false)) }
+        if c.space != "inbox" { out.append(Activity(text: "Filed under \(app.spaceName(c.space))", agent: false)) }
+        if c.enrichmentStatus == "pending" { out.append(Activity(text: "Reading the page", agent: false)) }
+        return out
+    }
+}
+
+/// A labelled block (.blk) with an optional trailing action icon.
+private struct Block<Content: View>: View {
+    let title: String
+    let action: (Icon, String, () -> Void)?
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                SectionLabel(title)
+                Spacer()
+                if let action {
+                    Button(action: action.2) {
+                        IconView(action.0, size: 14).foregroundStyle(Palette.text2).frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(PlainPressStyle())
+                    .help(action.1)
+                }
+            }
+            content()
+        }
+        .padding(.top, 18)
+    }
+}
+
+/// A connected save (.cn): kind icon, title, on a ground-coloured ring.
+private struct ConnectionRow: View {
+    @ObservedObject var app: AppModel
+    let related: RelatedHit
+    let remove: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            KindIcon(kind: LibraryKind(type: related.hit.type), size: 14)
+            Text(related.hit.displayTitle).textStyle(.secondary).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            if hovering, related.explicitLink != nil {
+                Button(action: remove) { IconView(.close, size: 12).foregroundStyle(Palette.text3) }
+                    .buttonStyle(PlainPressStyle())
+                    .help("Remove this connection")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .ringed(Palette.ground, radius: Radius.control)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .onTapGesture { app.selectedCaptureID = related.hit.id }
+    }
+}
+
+/// Moves a save to another area. The chip itself is the control.
+private struct AreaPicker: View {
+    @ObservedObject var app: AppModel
+    let capture: CaptureFrontmatter
+
+    var body: some View {
+        Menu {
+            ForEach(app.client.status?.spaceCounts ?? []) { space in
+                Button(space.name) {
+                    Task { _ = try? await app.client.updateCapture(id: capture.id, patch: CapturePatch(space: space.slug)) }
+                }
+            }
+        } label: {
+            Chip(text: app.spaceName(capture.space))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Move to another area")
+    }
+}
+
+/// Search to connect this save to another one.
+private struct LinkPicker: View {
+    let client: DaemonClient
+    let excluding: String
+    let pick: (String) -> Void
+    @State private var query = ""
+    @State private var hits: [SearchHit] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Find a save", text: $query)
+                .textFieldStyle(.plain)
+                .textStyle(.body)
+                .padding(8)
+                .ringed(Palette.panel, radius: Radius.control, ring: Palette.line2)
+            ForEach(hits.filter { $0.id != excluding }.prefix(6)) { hit in
+                Button { pick(hit.id) } label: {
+                    HStack(spacing: 8) {
+                        KindIcon(kind: LibraryKind(type: hit.type), size: 14)
+                        Text(hit.displayTitle).textStyle(.secondary).lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainPressStyle())
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+        .task(id: query) {
+            try? await Task.sleep(for: .milliseconds(120))
+            hits = (try? await client.fetchCaptures(CaptureQuery(text: query, limit: 8))) ?? []
+        }
+    }
+}

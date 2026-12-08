@@ -1,0 +1,722 @@
+import AppKit
+import ServiceManagement
+import SwiftUI
+
+enum SettingsPane: String, CaseIterable, Identifiable {
+    case general, capture, agents, sync, vault, updates, about
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .capture: "Capture"
+        case .agents: "Agents"
+        case .sync: "Sync and devices"
+        case .vault: "Vault"
+        case .updates: "Updates"
+        case .about: "About"
+        }
+    }
+
+    var subtitle: String? {
+        switch self {
+        case .general: nil
+        case .capture: "One shortcut, from anywhere on your Mac."
+        case .agents: "Tools that can read and add to your brain."
+        case .sync: "Every file is encrypted on this Mac before it leaves."
+        case .vault: "Plain Markdown files. Yours to open, move, or back up."
+        case .updates: nil
+        case .about: nil
+        }
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var app: AppModel
+    @ObservedObject var client: DaemonClient
+    let delegate: AppDelegate
+
+    var body: some View {
+        HStack(spacing: 0) {
+            SettingsSidebar(selection: $app.settingsPane)
+                .frame(width: 196)
+                .frame(maxHeight: .infinity)
+                .background(Palette.sidebar)
+                .hairline(.trailing)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    PaneHeader(pane: app.settingsPane)
+                    pane
+                }
+                .padding(.horizontal, 32)
+                .padding(.top, 34)
+                .padding(.bottom, 28)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.never)
+            .id(app.settingsPane)
+        }
+        .background(Palette.ground)
+        .task { await client.refreshAll() }
+    }
+
+    @ViewBuilder private var pane: some View {
+        switch app.settingsPane {
+        case .general: GeneralPane(app: app)
+        case .capture: CapturePane(app: app)
+        case .agents: AgentsPane(app: app, client: client)
+        case .sync: SyncPane(app: app, client: client)
+        case .vault: VaultPane(client: client)
+        case .updates: UpdatesPane(app: app, client: client)
+        case .about: AboutPane(client: client)
+        }
+    }
+}
+
+// MARK: - Frame
+
+private struct SettingsSidebar: View {
+    @Binding var selection: SettingsPane
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(SettingsPane.allCases) { pane in
+                let on = pane == selection
+                Button { selection = pane } label: {
+                    Text(pane.title)
+                        .textStyle(.bodyMedium, on ? Palette.text : Palette.text2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(on ? Palette.raised.opacity(0.55) : .clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainPressStyle())
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 52)
+    }
+}
+
+private struct PaneHeader: View {
+    let pane: SettingsPane
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(pane.title).textStyle(.title)
+            if let subtitle = pane.subtitle {
+                Text(subtitle).textStyle(.body, Palette.text2)
+            }
+        }
+        .padding(.bottom, 18)
+    }
+}
+
+/// A settings row: label and optional detail on the left, a control on the right, hairline on top.
+struct SettingRow<Trailing: View>: View {
+    let title: String
+    var detail: String? = nil
+    var detailColor: Color = Palette.text2
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).textStyle(.bodyLarge)
+                if let detail {
+                    Text(detail).textStyle(.secondary, detailColor).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 12)
+            trailing()
+        }
+        .padding(.vertical, 12)
+        .frame(minHeight: 50)
+        .hairline(.top)
+    }
+}
+
+extension SettingRow where Trailing == EmptyView {
+    init(title: String, detail: String? = nil) {
+        self.init(title: title, detail: detail) { EmptyView() }
+    }
+}
+
+/// Plain value on the right of a row.
+private struct RowValue: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View { Text(text).textStyle(.body, Palette.text2).lineLimit(1).truncationMode(.middle) }
+}
+
+/// Marks a control that the backend doesn't support yet.
+private struct NotWiredNote: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 6) {
+            Dot(color: Palette.text3, size: 5)
+            Text(text).textStyle(.small, Palette.text3)
+        }
+        .padding(.top, 10)
+    }
+}
+
+// MARK: - General
+
+private struct GeneralPane: View {
+    @ObservedObject var app: AppModel
+    @State private var openAtLogin = LoginItem.isOn
+    @State private var loginError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Appearance").textStyle(.bodyLarge)
+                HStack(spacing: 10) {
+                    ForEach(ThemePreference.allCases) { theme in
+                        ThemeSwatch(theme: theme, selected: app.theme == theme) { app.theme = theme }
+                    }
+                }
+            }
+            .padding(.bottom, 18)
+
+            SettingRow(title: "Capture shortcut", detail: "Change it in Capture") {
+                Button { app.settingsPane = .capture } label: { Kbd(app.captureShortcut.display) }
+                    .buttonStyle(PlainPressStyle())
+            }
+            SettingRow(title: "Open at login", detail: loginError, detailColor: Palette.text3) {
+                Toggle("", isOn: $openAtLogin).toggleStyle(QuietToggleStyle())
+            }
+            SettingRow(title: "Hand off to", detail: "The agent Ask and capture pick first") {
+                Menu {
+                    ForEach(HandoffTarget.allCases, id: \.self) { target in
+                        Button(target.name) { app.handoffTarget = target }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(app.handoffTarget.name)
+                        IconView(.chev, size: 10).foregroundStyle(Palette.text3)
+                    }
+                    .textStyle(.body)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .ringed(radius: Radius.control)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
+        }
+        .onChange(of: openAtLogin) { _, on in
+            loginError = LoginItem.set(on)
+            if loginError != nil { openAtLogin = LoginItem.isOn }
+        }
+    }
+}
+
+private struct ThemeSwatch: View {
+    let theme: ThemePreference
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 7) {
+                ZStack {
+                    switch theme {
+                    case .light: Color(hex: 0xF5F5F7)
+                    case .dark: Color(hex: 0x1E1E1E)
+                    case .system:
+                        HStack(spacing: 0) { Color(hex: 0xF5F5F7); Color(hex: 0x1E1E1E) }
+                    }
+                    miniWindow
+                }
+                .frame(width: 112, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(selected ? Palette.accent : Palette.line2, lineWidth: selected ? 2 : 1)
+                }
+                Text(theme == .system ? "System" : theme.title)
+                    .textStyle(.secondary, selected ? Palette.text : Palette.text2)
+            }
+        }
+        .buttonStyle(PlainPressStyle())
+        .accessibilityLabel(Text("\(theme.title) appearance"))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// A tiny pill bar so the swatch reads as the app, not a colour chip.
+    private var miniWindow: some View {
+        VStack(spacing: 5) {
+            Capsule().fill(Color.gray.opacity(0.35)).frame(width: 34, height: 6)
+            RoundedRectangle(cornerRadius: 3).fill(Color.gray.opacity(0.22)).frame(width: 58, height: 12)
+        }
+    }
+}
+
+private extension Color {
+    init(hex: UInt32) {
+        self.init(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
+    }
+}
+
+/// Open at login through SMAppService. Only a bundled, signed Engram.app can register; the dev build can't.
+enum LoginItem {
+    static var isOn: Bool { SMAppService.mainApp.status == .enabled }
+
+    /// Returns an error message, or nil on success.
+    static func set(_ on: Bool) -> String? {
+        if DevSpace.isOn { return "Not changed in test runs" }
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return "Works in the installed app, not the dev build" }
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Capture
+
+private struct CapturePane: View {
+    @ObservedObject var app: AppModel
+    @AppStorage(CaptureSettings.attachContextKey) private var attachContext = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(
+                title: "Capture shortcut",
+                detail: app.captureShortcutConflict
+                    ? "Another app has \(HotkeyShortcut.savedCapture.display), so \(app.captureShortcut.display) is in use"
+                    : "Click to record another",
+                detailColor: app.captureShortcutConflict ? Palette.accent : Palette.text2
+            ) {
+                ShortcutRecorder(app: app)
+            }
+            SettingRow(title: "Ask from anywhere", detail: "Opens Engram on Ask") {
+                Kbd(HotkeyShortcut.recall.display)
+            }
+            SettingRow(title: "Attach what you're looking at", detail: "The page or selection in the app you were in. Remove it before saving if you don't want it.") {
+                Toggle("", isOn: $attachContext).toggleStyle(QuietToggleStyle())
+            }
+            SettingRow(title: "Save and ask", detail: "Saves, then offers to hand the thought to an agent") {
+                Kbd("⌘ ↵")
+            }
+            SettingRow(title: "Screenshot into capture", detail: "Pick a region while the capture panel is open") {
+                Kbd("⌘ ⇧ S")
+            }
+        }
+    }
+}
+
+enum CaptureSettings {
+    static let attachContextKey = "captureAttachContext"
+    static var attachContext: Bool {
+        UserDefaults.standard.object(forKey: attachContextKey) as? Bool ?? true
+    }
+}
+
+/// Click, then press the new combination. Esc cancels.
+struct ShortcutRecorder: View {
+    @ObservedObject var app: AppModel
+    @State private var recording = false
+    @State private var monitor: Any?
+    @State private var hint: String?
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            Button { recording ? stop() : start() } label: {
+                Text(recording ? "Type a shortcut" : app.captureShortcut.display)
+                    .font(Typeface.geist(12.5, weight: 500))
+                    .foregroundStyle(recording ? Palette.accent : Palette.text)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 84, minHeight: 28)
+                    .ringed(Palette.raised.opacity(0.5), radius: 8, ring: recording ? Palette.accent : Palette.line2)
+            }
+            .buttonStyle(PlainPressStyle())
+            if let hint {
+                Text(hint).textStyle(.small, Palette.text3)
+            }
+        }
+        .onDisappear { stop() }
+    }
+
+    private func start() {
+        recording = true
+        hint = "Use ⌘, ⌥ or ⌃ with a key"
+        app.pauseShortcuts(true)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { stop(); return nil }
+            guard let shortcut = HotkeyShortcut(event: event) else {
+                hint = "Add ⌘, ⌥ or ⌃"
+                return nil
+            }
+            app.changeCaptureShortcut(shortcut)
+            stop(resume: false)
+            return nil
+        }
+    }
+
+    private func stop(resume: Bool = true) {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        if recording && resume { app.pauseShortcuts(false) }
+        recording = false
+        hint = nil
+    }
+}
+
+// MARK: - Agents
+
+private struct AgentsPane: View {
+    @ObservedObject var app: AppModel
+    @ObservedObject var client: DaemonClient
+    @State private var harnesses: [HarnessStatus] = []
+    @State private var busy: String?
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(rows) { row in
+                SettingRow(title: row.name, detail: row.detail) {
+                    trailing(for: row)
+                }
+            }
+            SettingRow(title: "Another tool", detail: "Copy the MCP config into any client") {
+                Button(copied ? "Copied" : "Copy config") {
+                    Clipboard.copy(AgentsPane.mcpConfig(client))
+                    copied = true
+                    Task { try? await Task.sleep(for: .seconds(1.6)); copied = false }
+                }
+                .buttonStyle(.outlineSmall)
+            }
+            NotWiredNote(text: "Turning an agent off and its read history need daemon support (see report)")
+        }
+        .task {
+            harnesses = (try? await client.fetchHarnessStatus(recheck: false)) ?? []
+        }
+    }
+
+    @ViewBuilder private func trailing(for row: AgentRow) -> some View {
+        if busy == row.id {
+            ProgressView().controlSize(.small)
+        } else if row.connected {
+            Toggle("", isOn: Binding(get: { true }, set: { _ in disconnect(row) }))
+                .toggleStyle(QuietToggleStyle())
+        } else if row.detected {
+            Button("Connect") { connect(row) }.buttonStyle(.outlineSmall)
+        }
+    }
+
+    private struct AgentRow: Identifiable {
+        let id: String
+        let name: String
+        let detected: Bool
+        let connected: Bool
+        let detail: String
+    }
+
+    /// Agents found by the scan, in catalog order, plus T3 Code from the harness check.
+    private var rows: [AgentRow] {
+        let scanned = client.scan?.harnesses ?? []
+        let order = AgentCatalog.supported.map(\.slug)
+        var rows = scanned
+            .sorted { a, b in
+                if a.detected != b.detected { return a.detected }
+                return (order.firstIndex(of: a.slug) ?? 99) < (order.firstIndex(of: b.slug) ?? 99)
+            }
+            .map { report -> AgentRow in
+                let status = harnesses.first { $0.id == HarnessID.status(forScan: report.slug) }
+                return AgentRow(
+                    id: report.slug,
+                    name: report.displayName,
+                    detected: report.detected,
+                    connected: report.isEngramConnected,
+                    detail: detail(report: report, status: status)
+                )
+            }
+        if let t3 = harnesses.first(where: { $0.id == "t3-code" }) {
+            rows.append(AgentRow(
+                id: "t3-code", name: t3.name.isEmpty ? "T3 Code" : t3.name,
+                detected: t3.installed, connected: t3.installed,
+                detail: t3.installed ? "Threads can be started from Ask" : "Not found on this Mac"
+            ))
+        }
+        return rows
+    }
+
+    private func detail(report: HarnessReport, status: HarnessStatus?) -> String {
+        guard report.detected else { return "Not found on this Mac" }
+        var parts: [String] = []
+        parts.append(report.isEngramConnected ? "Connected" : "Found, not connected")
+        if let status, status.supportsHandoff, status.installed {
+            parts.append(status.authState == "authenticated" ? "Can take hand-offs" : "Sign in to take hand-offs")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func connect(_ row: AgentRow) {
+        busy = row.id
+        Task {
+            defer { busy = nil }
+            do {
+                try await client.registerMcp(harness: row.id)
+                app.show("\(row.name) can now read your brain", dot: Palette.ok)
+            } catch {
+                app.show("Couldn't connect \(row.name). \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// No endpoint removes the MCP entry yet, so this opens the agent's config instead.
+    private func disconnect(_ row: AgentRow) {
+        let root = client.scan?.harnesses.first { $0.slug == row.id }?.rootDir ?? ""
+        if !root.isEmpty { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: root)]) }
+        app.show("Remove the engram entry from \(row.name)'s MCP config to turn it off")
+    }
+
+    static func mcpConfig(_ client: DaemonClient) -> String {
+        """
+        {
+          "mcpServers": {
+            "engram": {
+              "command": "\(DaemonClient.locateEngramBinary()?.path ?? "engram")",
+              "args": ["mcp"]
+            }
+          }
+        }
+        """
+    }
+}
+
+/// The scan and the harness check name agents differently.
+enum HarnessID {
+    static func status(forScan slug: String) -> String {
+        slug == "claude-code" ? "claude" : slug
+    }
+}
+
+// MARK: - Sync
+
+private struct SyncPane: View {
+    @ObservedObject var app: AppModel
+    @ObservedObject var client: DaemonClient
+    @State private var syncing = false
+    @State private var settingUp = false
+    @State private var server = ""
+    @State private var passphrase = ""
+    @State private var error: String?
+
+    private var sync: SyncStatusSummary { client.status?.sync ?? .localOnly }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(title: "This Mac", detail: client.status?.deviceName) {
+                RowValue(thisMacState)
+            }
+            if sync.enabled {
+                SettingRow(title: "Relay") { RowValue(sync.serverURL ?? "") }
+                SettingRow(title: "Encryption") { RowValue("End-to-end") }
+                if !sync.conflicts.isEmpty {
+                    SettingRow(title: "Conflicts", detail: "Both copies are kept in the vault") {
+                        RowValue("\(sync.conflicts.count)")
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button(syncing ? "Syncing…" : "Sync now") { syncNow() }
+                        .buttonStyle(.outline).disabled(syncing)
+                    Button("Add a device") {}.buttonStyle(.outline).disabled(true)
+                    Button("Recovery key") {}.buttonStyle(.outline).disabled(true)
+                }
+                .padding(.top, 14)
+                .hairline(.top)
+                NotWiredNote(text: "Device list, phone pairing and recovery key aren't in the daemon yet")
+            } else if settingUp {
+                setupForm
+            } else {
+                SettingRow(title: "Sync", detail: "Off. Everything stays on this Mac.") {
+                    Button("Set up") { settingUp = true }.buttonStyle(.outlineSmall)
+                }
+            }
+            if let error {
+                Text(error).textStyle(.secondary, Palette.accent).padding(.top, 10)
+            }
+        }
+    }
+
+    private var thisMacState: String {
+        guard sync.enabled else { return "On this Mac only" }
+        if sync.pendingChanges > 0 { return "\(sync.pendingChanges) changes waiting" }
+        if let at = sync.lastSyncAt, let date = ISO8601DateFormatter().date(from: at) {
+            return "Synced \(When.short(date))"
+        }
+        return "Up to date"
+    }
+
+    private var setupForm: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Relay address").textStyle(.secondary, Palette.text2)
+            TextField("https://", text: $server)
+                .textFieldStyle(.plain)
+                .textStyle(.body)
+                .padding(.horizontal, 10).frame(height: 30)
+                .ringed(Palette.panel, radius: 8, ring: Palette.line2)
+            Text("Passphrase").textStyle(.secondary, Palette.text2)
+            SecureField("Used to make the key on this Mac. It's never sent.", text: $passphrase)
+                .textFieldStyle(.plain)
+                .textStyle(.body)
+                .padding(.horizontal, 10).frame(height: 30)
+                .ringed(Palette.panel, radius: 8, ring: Palette.line2)
+            HStack {
+                Button("Cancel") { settingUp = false }.buttonStyle(.outline)
+                Button("Turn on sync") { register() }
+                    .buttonStyle(.primary)
+                    .disabled(server.isEmpty || passphrase.count < 8)
+            }
+            .padding(.top, 4)
+        }
+        .padding(.top, 14)
+        .hairline(.top)
+    }
+
+    private func register() {
+        error = nil
+        Task {
+            do {
+                let result = try await client.registerSync(serverURL: server, passphrase: passphrase, vaultID: sync.vaultID)
+                passphrase = ""
+                settingUp = false
+                app.show(result.warning ?? "Sync is on", dot: Palette.ok)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func syncNow() {
+        syncing = true
+        error = nil
+        Task {
+            defer { syncing = false }
+            do {
+                let report = try await client.triggerSync(passphrase: nil)
+                app.show("Synced. \(report.pulled) in, \(report.pushed) out", dot: Palette.ok)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Vault
+
+private struct VaultPane: View {
+    @ObservedObject var client: DaemonClient
+
+    var body: some View {
+        let status = client.status
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(title: displayPath(status?.vaultDir ?? ""), detail: "\(status?.captureCount ?? 0) saves") {
+                HStack(spacing: 8) {
+                    Button("Show in Finder") {
+                        guard let dir = status?.vaultDir, !dir.isEmpty else { return }
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir)])
+                    }
+                    .buttonStyle(.outlineSmall)
+                    Button("Change") {}.buttonStyle(.outlineSmall).disabled(true)
+                }
+            }
+            SettingRow(title: "Search index", detail: status?.embeddingModel.map { "On this Mac · \($0)" }) {
+                RowValue("\(status?.embeddedCount ?? 0) of \(status?.captureCount ?? 0)")
+            }
+            SettingRow(title: "Filing", detail: "Picks an area for each save") {
+                RowValue(providerName(status?.decisionsProvider))
+            }
+            SettingRow(title: "Areas") {
+                RowValue("\(status?.spaceCounts.count ?? 0)")
+            }
+            NotWiredNote(text: "Moving the vault needs a daemon endpoint (see report)")
+        }
+    }
+
+    private func displayPath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+    }
+
+    private func providerName(_ raw: String?) -> String {
+        switch raw {
+        case "local", nil: "On this Mac"
+        case "gemini": "Gemini"
+        case let other?: other.capitalized
+        }
+    }
+}
+
+// MARK: - Updates
+
+private struct UpdatesPane: View {
+    @ObservedObject var app: AppModel
+    @ObservedObject var client: DaemonClient
+    @AppStorage("updateChannel") private var channel = "stable"
+    @AppStorage("updateAutomatically") private var automatic = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(title: "Version") { RowValue(AppVersion.display) }
+            SettingRow(title: "Channel", detail: channel == "nightly" ? "Every night's build. Can break." : "Tested releases") {
+                PillSegments(items: ["stable", "nightly"], selection: $channel, title: { $0.capitalized }, itemPadding: 12)
+            }
+            SettingRow(title: "Update automatically") {
+                Toggle("", isOn: $automatic).toggleStyle(QuietToggleStyle())
+            }
+            HStack {
+                Button("Check now") { app.show("No update feed in this build yet") }.buttonStyle(.outline)
+                Spacer()
+            }
+            .padding(.top, 14)
+            .hairline(.top)
+            NotWiredNote(text: "Channel and checks are saved, but there's no update feed yet")
+        }
+    }
+}
+
+enum AppVersion {
+    static var display: String {
+        let info = Bundle.main.infoDictionary
+        guard let short = info?["CFBundleShortVersionString"] as? String else { return "Development build" }
+        let build = info?["CFBundleVersion"] as? String
+        return build.map { "\(short) (\($0))" } ?? short
+    }
+}
+
+// MARK: - About
+
+private struct AboutPane: View {
+    @ObservedObject var client: DaemonClient
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                OrbitMark(size: 44, tile: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Engram").textStyle(.heading)
+                    Text("Drop it now. Pick it up tomorrow, in any agent.").textStyle(.body, Palette.text2)
+                }
+            }
+            .padding(.bottom, 18)
+            SettingRow(title: "App") { RowValue(AppVersion.display) }
+            SettingRow(title: "Engine") { RowValue(client.status.map { "engram \($0.version)" } ?? "Not running") }
+            SettingRow(title: "Typefaces", detail: "Geist and Bricolage Grotesque, SIL Open Font License") {
+                Button("Licenses") { openLicenses() }.buttonStyle(.outlineSmall)
+            }
+        }
+    }
+
+    private func openLicenses() {
+        if let url = Typeface.fontsDirectory { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+}

@@ -1,15 +1,76 @@
+import AppKit
 import Carbon
 import Foundation
 
 /// A system-wide key combination, in Carbon key codes and modifier masks.
-struct HotkeyShortcut {
+struct HotkeyShortcut: Equatable {
     let keyCode: UInt32
     let modifiers: UInt32
 
-    /// ⌥⌘E
-    static let capture = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_E), modifiers: UInt32(cmdKey | optionKey))
-    /// ⌥⌘K
+    /// ⌥Space, the design's default for capture.
+    static let capture = HotkeyShortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
+    /// ⌥⌘E, the first app's capture shortcut. Used when ⌥Space is taken.
+    static let captureFallback = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_E), modifiers: UInt32(cmdKey | optionKey))
+    /// ⌥⌘K opens Ask from anywhere.
     static let recall = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey | optionKey))
+
+    private static let defaultsKey = "captureShortcut"
+
+    /// The capture shortcut the user picked, or ⌥Space.
+    static var savedCapture: HotkeyShortcut {
+        get {
+            guard let raw = UserDefaults.standard.array(forKey: defaultsKey) as? [Int], raw.count == 2 else { return .capture }
+            return HotkeyShortcut(keyCode: UInt32(raw[0]), modifiers: UInt32(raw[1]))
+        }
+        set { UserDefaults.standard.set([Int(newValue.keyCode), Int(newValue.modifiers)], forKey: defaultsKey) }
+    }
+
+    /// From a key event, for recording a new shortcut. Needs at least one of ⌘ ⌥ ⌃.
+    init?(event: NSEvent) {
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard !flags.intersection([.command, .option, .control]).isEmpty else { return nil }
+        var mods = 0
+        if flags.contains(.command) { mods |= cmdKey }
+        if flags.contains(.option) { mods |= optionKey }
+        if flags.contains(.control) { mods |= controlKey }
+        if flags.contains(.shift) { mods |= shiftKey }
+        self.init(keyCode: UInt32(event.keyCode), modifiers: UInt32(mods))
+    }
+
+    init(keyCode: UInt32, modifiers: UInt32) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+    }
+
+    /// "⌥ Space", "⌥ ⌘ E".
+    var display: String {
+        var parts: [String] = []
+        if modifiers & UInt32(controlKey) != 0 { parts.append("⌃") }
+        if modifiers & UInt32(optionKey) != 0 { parts.append("⌥") }
+        if modifiers & UInt32(shiftKey) != 0 { parts.append("⇧") }
+        if modifiers & UInt32(cmdKey) != 0 { parts.append("⌘") }
+        parts.append(Self.keyName(Int(keyCode)))
+        return parts.joined(separator: " ")
+    }
+
+    private static func keyName(_ code: Int) -> String {
+        switch code {
+        case kVK_Space: return "Space"
+        case kVK_Return: return "↵"
+        case kVK_Tab: return "Tab"
+        case kVK_Escape: return "esc"
+        default:
+            let source = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
+            guard let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return "?" }
+            let layout = unsafeBitCast(data, to: CFData.self)
+            let ptr = unsafeBitCast(CFDataGetBytePtr(layout), to: UnsafePointer<UCKeyboardLayout>.self)
+            var dead: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            var length = 0
+            UCKeyTranslate(ptr, UInt16(code), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &length, &chars)
+            return String(utf16CodeUnits: chars, count: length).uppercased()
+        }
+    }
 }
 
 /// Registers any number of global hotkeys behind one Carbon event handler.
@@ -18,11 +79,28 @@ final class GlobalHotkeyCenter {
     private static let signature = OSType(0x454E_4752) // 'ENGR'
 
     private var handlers: [UInt32: () -> Void] = [:]
+    private var ids: [String: UInt32] = [:]
     private var hotKeyRefs: [UInt32: EventHotKeyRef] = [:]
     private var eventHandler: EventHandlerRef?
     private var nextID: UInt32 = 1
 
     /// Returns false when the system refuses the combination, usually because another app owns it.
+    /// Registers under a name, replacing whatever that name had before.
+    @discardableResult
+    func register(_ name: String, _ shortcut: HotkeyShortcut, handler: @escaping () -> Void) -> Bool {
+        unregister(name)
+        let before = nextID
+        guard register(shortcut, handler: handler) else { return false }
+        ids[name] = before
+        return true
+    }
+
+    func unregister(_ name: String) {
+        guard let id = ids.removeValue(forKey: name), let ref = hotKeyRefs.removeValue(forKey: id) else { return }
+        UnregisterEventHotKey(ref)
+        handlers[id] = nil
+    }
+
     @discardableResult
     func register(_ shortcut: HotkeyShortcut, handler: @escaping () -> Void) -> Bool {
         installEventHandlerIfNeeded()

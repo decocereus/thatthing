@@ -8,116 +8,170 @@ enum EngramMain {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(DevSpace.isOn ? .accessory : .regular)
         withExtendedLifetime(delegate) {
             app.run()
         }
     }
 }
 
-/// What the sidebar can show.
-enum SidebarItem: Hashable {
-    case all, pinned, inbox, archived
-    case kind(CaptureKind)
-    case space(String)
-    case agents, sync
-
-    var isLibrary: Bool {
-        switch self {
-        case .agents, .sync: false
-        default: true
-        }
-    }
-}
-
-/// Navigation state shared by the dashboard, the HUD, and the menu bar.
-@MainActor
-final class AppRouter: ObservableObject {
-    @Published var sidebar: SidebarItem = .all
-    @Published var selectedCaptureID: String?
-    /// A capture opened from outside the list. The stream keeps it selected even when its filters hide it.
-    @Published var revealedCaptureID: String?
-    @Published var sidebarVisible = true
-    @Published var isFullScreen = false
-    /// Bumped by Find (⌘F). The stream focuses its search field when this changes.
-    @Published private(set) var focusSearchTrigger = 0
-    /// The last trigger the stream acted on, so a stream that appears later doesn't replay an old one.
-    var handledSearchTrigger = 0
-
-    var openCapture: () -> Void = {}
-    var openRecall: () -> Void = {}
-    var captureContext: (GrabbedContext) -> Void = { _ in }
-
-    func reveal(captureID: String) {
-        sidebar = .all
-        revealedCaptureID = captureID
-        selectedCaptureID = captureID
-    }
-
-    /// Shows the library if another page is up, then asks the stream to focus its search field.
-    func focusSearch() {
-        if !sidebar.isLibrary { sidebar = .all }
-        focusSearchTrigger += 1
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let client = DaemonClient()
-    let router = AppRouter()
-    private lazy var hud = FloatingCaptureController(client: client)
+    lazy var app = AppModel(client: client)
+    private lazy var capture = CaptureController(app: app)
+    private let toast = MenuBarToast()
     private let hotkeys = GlobalHotkeyCenter()
     private var statusItem: NSStatusItem?
     private var statusLine: NSMenuItem?
-    private var dashboardWindow: DashboardWindow?
+    private var mainWindow: MainWindow?
+    private var settingsWindow: NSWindow?
+    private var onboardingWindow: NSWindow?
     private var workspaceObserver: NSObjectProtocol?
-    /// The last app that was frontmost before Engram, which is where a capture's context comes from.
+    /// The last app in front before Engram. Capture reads its tab and selection.
     private var lastExternalApp: NSRunningApplication?
-
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
+    /// The capture shortcut that is actually registered. ⌥⌘E when ⌥Space is taken.
+    private(set) var activeCaptureShortcut = HotkeyShortcut.savedCapture
+    private(set) var captureShortcutConflict = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Typeface.registerBundledFonts()
+        NSApp.applicationIconImage = OrbitMark.appIconImage()
+        app.applyTheme()
         buildMainMenu()
-        setupMenuBar()
+        if !DevSpace.isOn { setupMenuBar() }
         trackExternalApps()
 
-        router.openCapture = { [weak self] in self?.showHUD(.capture) }
-        router.openRecall = { [weak self] in self?.showHUD(.recall) }
-        router.captureContext = { [weak self] context in
-            self?.hud.present(mode: .capture, context: context)
+        app.openSettings = { [weak self] pane in self?.showSettings(pane) }
+        app.openCapture = { [weak self] in self?.showCapture() }
+        app.openOnboarding = { [weak self] in self?.showOnboarding() }
+        app.changeCaptureShortcut = { [weak self] shortcut in
+            HotkeyShortcut.savedCapture = shortcut
+            guard let self else { return }
+            if DevSpace.isOn {
+                self.app.captureShortcut = shortcut
+            } else {
+                self.registerCaptureShortcut(shortcut)
+            }
         }
-        hud.onOpenInApp = { [weak self] id in
-            self?.router.reveal(captureID: id)
-            self?.showDashboard()
+        app.pauseShortcuts = { [weak self] paused in
+            guard let self, !DevSpace.isOn else { return }
+            if paused { self.hotkeys.unregister("capture") } else { self.registerCaptureShortcut(HotkeyShortcut.savedCapture) }
+        }
+        capture.confirm = { [weak self] prefix, name, count, tint in
+            self?.confirmSave(prefix: prefix, name: name, count: count, tint: tint)
         }
 
-        hotkeys.register(.capture) { [weak self] in
-            self?.hud.toggle(mode: .capture, targetApp: self?.captureTarget())
-        }
-        hotkeys.register(.recall) { [weak self] in
-            self?.hud.toggle(mode: .recall, targetApp: self?.captureTarget())
-        }
+        if !DevSpace.isOn { registerShortcuts() }
 
-        showDashboard()
-        Task {
-            await client.ensureDaemonRunning()
+        if let raw = ProcessInfo.processInfo.environment["ENGRAM_START_TAB"], let tab = MainTab(rawValue: raw) {
+            app.tab = tab
+        }
+        if UserDefaults.standard.bool(forKey: "onboarded") || ProcessInfo.processInfo.environment["ENGRAM_SKIP_ONBOARDING"] != nil {
+            showMain()
+        } else {
+            showOnboarding()
+        }
+        Task { await client.ensureDaemonRunning() }
+        openDevHooks()
+    }
+
+    private func registerShortcuts() {
+        registerCaptureShortcut(HotkeyShortcut.savedCapture)
+        hotkeys.register("recall", .recall) { [weak self] in
+            guard let self else { return }
+            self.app.tab = .ask
+            self.showMain()
+            self.app.focusAskTrigger += 1
+        }
+    }
+
+    /// Dev-only: lets screenshot scripts open surfaces without driving the UI.
+    private func openDevHooks() {
+        let env = ProcessInfo.processInfo.environment
+        if env["ENGRAM_DEV_CAPTURE"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                guard let self else { return }
+                self.capture.show(context: nil)
+                if let text = env["ENGRAM_DEV_CAPTURE_TEXT"] { self.capture.model.text = text }
+                if let url = env["ENGRAM_DEV_CAPTURE_URL"] { self.capture.model.attachLink(url, title: nil) }
+            }
+        }
+        if let pane = env["ENGRAM_DEV_SETTINGS"].flatMap(SettingsPane.init(rawValue:)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.showSettings(pane) }
+        }
+        if let raw = env["ENGRAM_DEV_ONBOARDING"], let step = Int(raw) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.app.onboardingStep = step
+                self?.showOnboarding()
+            }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-        }
+        if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
         client.stopManagedDaemon()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
-    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showDashboard() }
+        if !flag { showMain() }
         return true
+    }
+
+    // MARK: - Capture shortcut
+
+    /// Registers the capture shortcut. Returns false when another app owns it.
+    @discardableResult
+    func registerCaptureShortcut(_ shortcut: HotkeyShortcut) -> Bool {
+        let handler: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.capture.toggle(targetApp: self.captureTarget())
+        }
+        hotkeys.unregister("capture")
+        if hotkeys.register("capture", shortcut, handler: handler) {
+            activeCaptureShortcut = shortcut
+            captureShortcutConflict = false
+        } else {
+            captureShortcutConflict = true
+            if shortcut != .captureFallback, hotkeys.register("capture", .captureFallback, handler: handler) {
+                activeCaptureShortcut = .captureFallback
+            }
+        }
+        app.captureShortcut = activeCaptureShortcut
+        app.captureShortcutConflict = captureShortcutConflict
+        return !captureShortcutConflict
+    }
+
+    private func showCapture() {
+        capture.show(context: CaptureSettings.attachContext ? ContextGrabber.capture(targetApp: captureTarget()) : nil)
+    }
+
+    private func confirmSave(prefix: String, name: String?, count: Int?, tint: Color) {
+        let anchor = statusItem?.button?.window?.frame
+        toast.show(prefix: prefix, name: name, count: count, tint: tint, below: anchor)
+        bumpGlyph(tint: NSColor(tint))
+    }
+
+    /// The menu bar glyph swells once and its core takes the area's colour for the toast's life.
+    private func bumpGlyph(tint: NSColor) {
+        guard let button = statusItem?.button else { return }
+        button.image = OrbitMark.menuBarImage(coreFill: tint)
+        if !Motion.reduceMotion, let layer = button.layer {
+            let bump = CAKeyframeAnimation(keyPath: "transform.scale")
+            bump.values = [1, 1.25, 1]
+            bump.duration = 0.3
+            bump.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            layer.position = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
+            layer.add(bump, forKey: "bump")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.1) { [weak self] in
+            self?.statusItem?.button?.image = OrbitMark.menuBarImage()
+        }
     }
 
     // MARK: - Capture target
@@ -137,59 +191,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
-    /// The frontmost app, or the one used just before Engram when Engram itself is in front.
     private func captureTarget() -> NSRunningApplication? {
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
             lastExternalApp = front
             return front
         }
-        if lastExternalApp?.isTerminated == true {
-            lastExternalApp = nil
-        }
-        return lastExternalApp
+        if lastExternalApp?.isTerminated == true { lastExternalApp = nil }
+        // From inside Engram the thought is about nothing on screen, so grab no context.
+        return nil
     }
 
-    private func showHUD(_ mode: HUDMode) {
-        hud.present(mode: mode, targetApp: captureTarget())
+    // MARK: - Windows
+
+    func showMain() {
+        let isNew = mainWindow == nil
+        let window = mainWindow ?? makeMainWindow()
+        mainWindow = window
+        DevSpace.activate()
+        DevSpace.show(window)
+        if isNew { window.layoutTrafficLights() }
     }
 
-    // MARK: - Dashboard window
-
-    private func showDashboard() {
-        let isNew = dashboardWindow == nil
-        let window = dashboardWindow ?? makeDashboardWindow()
-        dashboardWindow = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        if isNew {
-            // A new window hands focus to its first text field, the search. Start with nothing focused instead.
-            DispatchQueue.main.async { window.makeFirstResponder(nil) }
-        }
-    }
-
-    /// Builds the window by hand: a plain container view with the SwiftUI root pinned to its four edges.
-    /// The root can then only ever be as large as the window, whatever its content asks for.
-    private func makeDashboardWindow() -> DashboardWindow {
-        let window = DashboardWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+    private func makeMainWindow() -> MainWindow {
+        let window = MainWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false
         )
         window.title = "Engram"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
-        window.contentMinSize = NSSize(width: 1040, height: 640)
+        window.contentMinSize = NSSize(width: 760, height: 520)
         window.delegate = self
+        window.backgroundColor = NSColor(Palette.ground)
+        window.contentView = pinnedHost(MainShell(app: app, client: client), size: NSSize(width: 1180, height: 760))
+        window.setContentSize(NSSize(width: 1180, height: 760))
+        window.center()
+        window.setFrameAutosaveName("EngramMainWindowGQ")
+        return window
+    }
 
-        let hosting = NSHostingView(rootView: DashboardView(client: client, router: router))
+    func showSettings(_ pane: SettingsPane?) {
+        let window = settingsWindow ?? makeSettingsWindow()
+        settingsWindow = window
+        if let pane { app.settingsPane = pane }
+        DevSpace.activate()
+        DevSpace.show(window)
+        (window as? MainWindow)?.layoutTrafficLights()
+    }
+
+    private func makeSettingsWindow() -> NSWindow {
+        let size = NSSize(width: 760, height: 520)
+        let window = MainWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.trafficLightTop = 14
+        window.title = "Settings"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.delegate = self
+        window.backgroundColor = NSColor(Palette.ground)
+        window.contentView = pinnedHost(SettingsView(app: app, client: client, delegate: self), size: size)
+        window.setContentSize(size)
+        window.center()
+        return window
+    }
+
+    func showOnboarding() {
+        let window = onboardingWindow ?? makeOnboardingWindow()
+        onboardingWindow = window
+        DevSpace.activate()
+        DevSpace.show(window)
+        (window as? MainWindow)?.layoutTrafficLights()
+    }
+
+    private func makeOnboardingWindow() -> NSWindow {
+        let size = NSSize(width: 640, height: 480)
+        let window = MainWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.trafficLightTop = 14
+        window.title = "Welcome to Engram"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = true
+        window.delegate = self
+        window.backgroundColor = NSColor(Palette.ground)
+        window.contentView = pinnedHost(OnboardingView(app: app, client: client, delegate: self) { [weak self] in
+            UserDefaults.standard.set(true, forKey: "onboarded")
+            self?.onboardingWindow?.close()
+            self?.showMain()
+        }, size: size)
+        window.setContentSize(size)
+        window.center()
+        return window
+    }
+
+    /// A plain container with the SwiftUI root pinned to its edges, so the root is never larger than the window.
+    private func pinnedHost<V: View>(_ root: V, size: NSSize) -> NSView {
+        let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
         hosting.safeAreaRegions = []
         hosting.translatesAutoresizingMaskIntoConstraints = false
-
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
+        let container = NSView(frame: NSRect(origin: .zero, size: size))
         container.addSubview(hosting)
         NSLayoutConstraint.activate([
             hosting.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -197,88 +310,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             hosting.topAnchor.constraint(equalTo: container.topAnchor),
             hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
-        window.contentView = container
-
-        window.setContentSize(NSSize(width: 1280, height: 800))
-        window.center()
-        // A new name, so a frame saved by the old broken shell is never restored.
-        window.setFrameAutosaveName("EngramMainWindowV2")
-        window.layoutTrafficLights()
-        return window
+        return container
     }
 
     func windowDidResize(_ notification: Notification) {
-        dashboardWindow?.layoutTrafficLights()
-    }
-
-    func windowWillEnterFullScreen(_ notification: Notification) {
-        router.isFullScreen = true
-    }
-
-    func windowWillExitFullScreen(_ notification: Notification) {
-        router.isFullScreen = false
+        (notification.object as? MainWindow)?.layoutTrafficLights()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        dashboardWindow?.layoutTrafficLights()
+        (notification.object as? MainWindow)?.layoutTrafficLights()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        (notification.object as? MainWindow)?.layoutTrafficLights()
     }
 
     // MARK: - Menu bar
 
     private func setupMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "brain.head.profile", accessibilityDescription: "Engram")
+        item.button?.image = OrbitMark.menuBarImage()
+        item.button?.wantsLayer = true
+        item.button?.setAccessibilityLabel("Engram")
 
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-
         let status = NSMenuItem(title: "Engram", action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
         statusLine = status
         menu.addItem(.separator())
-
-        menu.addItem(menuItem("Quick Capture", #selector(openCapture), key: "e", modifiers: [.command, .option]))
-        menu.addItem(menuItem("Instant Recall", #selector(openRecall), key: "k", modifiers: [.command, .option]))
-        menu.addItem(menuItem("Open Second Brain", #selector(openDashboard), key: "o"))
+        menu.addItem(menuItem("Capture", #selector(openCaptureAction)))
+        menu.addItem(menuItem("Ask", #selector(openAskAction), key: "k", modifiers: [.command, .option]))
+        menu.addItem(menuItem("Open Engram", #selector(openMainAction), key: "o"))
         menu.addItem(.separator())
-        menu.addItem(menuItem("Quit Engram", #selector(quitApp), key: "q"))
-
+        menu.addItem(menuItem("Settings…", #selector(openSettingsAction), key: ","))
+        menu.addItem(menuItem("Quit Engram", #selector(quitAction), key: "q"))
         item.menu = menu
         statusItem = item
     }
 
-    /// Refreshes the status line each time the menu opens: a health dot and the capture count.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let capture = menu.items.first(where: { $0.action == #selector(openCaptureAction) }) {
+            capture.title = "Capture    \(activeCaptureShortcut.display)"
+        }
         guard let statusLine else { return }
         let healthy = client.isConnected
         let text: String
         if healthy, let count = client.status?.captureCount {
-            text = "\(count.formatted()) \(count == 1 ? "capture" : "captures")  ·  Daemon running"
+            text = "\(count.formatted()) \(count == 1 ? "save" : "saves")"
         } else {
-            text = healthy ? "Daemon running" : "Daemon offline"
+            text = healthy ? "Running" : "Not running"
         }
-        let title = NSMutableAttributedString(
-            string: "●  ",
-            attributes: [
-                .foregroundColor: healthy ? NSColor.systemGreen : NSColor.systemRed,
-                .font: NSFont.systemFont(ofSize: 9),
-                .baselineOffset: 1.5,
-            ]
-        )
-        title.append(NSAttributedString(
-            string: text,
-            attributes: [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.secondaryLabelColor]
-        ))
-        statusLine.attributedTitle = title
+        statusLine.attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.secondaryLabelColor,
+        ])
         Task { await client.fetchStatus() }
     }
 
-    private func menuItem(
-        _ title: String, _ action: Selector, key: String = "",
-        modifiers: NSEvent.ModifierFlags = .command
-    ) -> NSMenuItem {
+    private func menuItem(_ title: String, _ action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.keyEquivalentModifierMask = modifiers
         item.target = self
@@ -287,13 +378,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: - Main menu
 
-    /// The app runs without a storyboard or SwiftUI scene, so the menu bar is built here.
-    /// The Edit menu is what makes ⌘C, ⌘V, and undo work in text fields.
     private func buildMainMenu() {
         let main = NSMenu()
 
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Engram", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(menuItem("Settings…", #selector(openSettingsAction), key: ","))
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Engram", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -304,11 +395,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         main.addItem(submenu(appMenu, title: "Engram"))
 
         let fileMenu = NSMenu(title: "File")
-        fileMenu.addItem(menuItem("New Capture", #selector(openCapture), key: "n"))
-        fileMenu.addItem(menuItem("Quick Capture", #selector(openCapture), key: "e", modifiers: [.command, .option]))
-        fileMenu.addItem(menuItem("Instant Recall", #selector(openRecall), key: "k", modifiers: [.command, .option]))
+        fileMenu.addItem(menuItem("Capture", #selector(openCaptureAction), key: "n"))
         fileMenu.addItem(.separator())
-        fileMenu.addItem(menuItem("Open Second Brain", #selector(openDashboard), key: "o"))
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         main.addItem(submenu(fileMenu, title: "File"))
 
@@ -321,13 +409,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        editMenu.addItem(.separator())
-        editMenu.addItem(menuItem("Find", #selector(findInLibrary), key: "f"))
         main.addItem(submenu(editMenu, title: "Edit"))
 
         let viewMenu = NSMenu(title: "View")
-        viewMenu.addItem(menuItem("Toggle Sidebar", #selector(toggleSidebar), key: "s", modifiers: [.command, .control]))
-        viewMenu.addItem(menuItem("Refresh", #selector(refresh), key: "r"))
+        viewMenu.addItem(menuItem("Ask", #selector(tabAsk), key: "1"))
+        viewMenu.addItem(menuItem("Brain", #selector(tabBrain), key: "2"))
+        viewMenu.addItem(menuItem("Library", #selector(tabLibrary), key: "3"))
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(menuItem("Refresh", #selector(refreshAction), key: "r"))
         main.addItem(submenu(viewMenu, title: "View"))
 
         let windowMenu = NSMenu(title: "Window")
@@ -346,67 +435,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return item
     }
 
-    @objc private func openCapture() {
-        showHUD(.capture)
-    }
-
-    @objc private func openRecall() {
-        showHUD(.recall)
-    }
-
-    @objc private func openDashboard() {
-        showDashboard()
-    }
-
-    @objc private func toggleSidebar() {
-        showDashboard()
-        router.sidebarVisible.toggle()
-    }
-
-    @objc private func findInLibrary() {
-        showDashboard()
-        router.focusSearch()
-    }
-
-    @objc private func refresh() {
-        Task { await client.refreshAll() }
-    }
-
-    @objc private func quitApp() {
-        NSApp.terminate(nil)
-    }
+    @objc private func openCaptureAction() { showCapture() }
+    @objc private func openAskAction() { app.tab = .ask; showMain(); app.focusAskTrigger += 1 }
+    @objc private func openMainAction() { showMain() }
+    @objc private func openSettingsAction() { showSettings(nil) }
+    @objc private func quitAction() { NSApp.terminate(nil) }
+    @objc private func tabAsk() { app.tab = .ask; showMain() }
+    @objc private func tabBrain() { app.tab = .brain; showMain() }
+    @objc private func tabLibrary() { app.tab = .library; showMain() }
+    @objc private func refreshAction() { Task { await client.refreshAll() } }
 }
 
-/// The main window. It keeps the traffic lights centered in the 40pt strip the columns share,
-/// instead of the 28pt titlebar AppKit lays them out for.
-final class DashboardWindow: NSWindow {
+/// A window whose traffic lights sit centred in the 42pt bar at 14pt from the edge, as in the design.
+final class MainWindow: NSWindow {
+    /// Centre line of the lights, from the top.
+    var trafficLightTop: CGFloat = ShellMetrics.barHeight / 2 - 7
     private let firstButtonX: CGFloat = 14
     private let buttonPitch: CGFloat = 20
 
-    /// AppKit puts the buttons back whenever it lays out the titlebar, so this runs again after each resize.
     func layoutTrafficLights() {
         guard !styleMask.contains(.fullScreen),
-              NSApp.userInterfaceLayoutDirection == .leftToRight,
               let close = standardWindowButton(.closeButton),
               let minimize = standardWindowButton(.miniaturizeButton),
               let zoom = standardWindowButton(.zoomButton),
               let container = close.superview?.superview
         else { return }
-
-        let height = Theme.Metrics.titlebarHeight
+        let height = trafficLightTop * 2 + close.frame.height
         var frame = container.frame
         frame.size.height = height
         frame.origin.y = self.frame.height - height
-        if container.frame != frame {
-            container.frame = frame
-        }
-
+        if container.frame != frame { container.frame = frame }
         let y = ((close.superview?.bounds.height ?? height) - close.frame.height) / 2
         for (index, button) in [close, minimize, zoom].enumerated() {
             let origin = NSPoint(x: firstButtonX + CGFloat(index) * buttonPitch, y: y)
-            if button.frame.origin != origin {
-                button.setFrameOrigin(origin)
-            }
+            if button.frame.origin != origin { button.setFrameOrigin(origin) }
         }
     }
 }

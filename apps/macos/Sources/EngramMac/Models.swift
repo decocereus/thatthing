@@ -62,9 +62,15 @@ struct DaemonStatus: Decodable, Equatable {
     let typeCounts: [String: Int]
     let spaceCounts: [SpaceCount]
     let sync: SyncStatusSummary
+    let embeddingModel: String?
+    let embeddedCount: Int
+    let decisionsProvider: String?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.fields()
+        embeddingModel = c.text("embedding_model")
+        embeddedCount = c.int("embedded_count") ?? 0
+        decisionsProvider = c.text("decisions_provider")
         version = c.value("version", or: "")
         vaultDir = c.value("vault_dir", or: "")
         deviceID = c.value("device_id", or: "")
@@ -206,9 +212,19 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
     let enrichmentStatus: String?
     let score: Double
     let snippet: String
+    let group: String?
+    let mediaCategory: String?
+    /// Links in and out. Zero when the daemon omits it.
+    let linkCount: Int
+    /// Opens from the app and agents combined.
+    let accessCount: Int
 
     init(from decoder: Decoder) throws {
         let c = try decoder.fields()
+        group = c.text("group")
+        mediaCategory = c.text("media_category")
+        linkCount = c.int("link_count") ?? 0
+        accessCount = c.int("access_count") ?? 0
         id = c.text("id") ?? UUID().uuidString
         type = c.value("type", or: "link")
         title = c.value("title", or: "")
@@ -254,9 +270,15 @@ struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
     let pinned: Bool
     /// Background enrichment state: "pending", "done", "failed", or nil.
     let enrichmentStatus: String?
+    let group: String?
+    let links: [CaptureLink]
+    let handoffs: [CaptureHandoff]
 
     init(from decoder: Decoder) throws {
         let c = try decoder.fields()
+        group = c.text("group")
+        links = c.value("links", or: [])
+        handoffs = c.value("handoffs", or: [])
         id = c.value("id", or: "")
         type = c.value("type", or: "link")
         title = c.value("title", or: "")
