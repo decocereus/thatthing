@@ -700,6 +700,7 @@ name = "engram-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dirs",
  "engram-core",
  "engram-index",
  "engram-protocol",
@@ -708,6 +709,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
