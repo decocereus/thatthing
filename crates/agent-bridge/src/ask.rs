@@ -74,29 +74,101 @@ impl AskBackend for AcpDriver {
     }
 }
 
-/// `claude -p --output-format stream-json --verbose --permission-mode plan`, prompt on stdin.
+/// Read-only Engram MCP tools that Ask may call to fetch full capture bodies and related context.
+const ALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__engram__brain_search,mcp__engram__brain_recent,mcp__engram__brain_get,mcp__engram__brain_related,mcp__engram__brain_graph,mcp__engram__brain_list_spaces";
+
+/// Engram write MCP tools and built-in write/shell tools explicitly denied during Ask, even if
+/// previously approved in the user's Claude Code settings.
+const DISALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,Bash,Edit,Write,NotebookEdit";
+
+/// Ephemeral `0600` JSON file holding only the Ask-scoped Engram MCP config so bearer tokens
+/// never appear in argv and `--strict-mcp-config` excludes all other MCP servers.
+struct TempMcpConfig(PathBuf);
+
+impl TempMcpConfig {
+    fn write(mcp: &McpEndpoint) -> Result<Self, AskFailure> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let mut server = serde_json::json!({
+            "type": "http",
+            "url": mcp.url,
+        });
+        if let Some(tok) = mcp.bearer.as_deref().filter(|s| !s.trim().is_empty()) {
+            server["headers"] = serde_json::json!({ "Authorization": format!("Bearer {tok}") });
+        }
+        let body = serde_json::json!({ "mcpServers": { "engram": server } }).to_string();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = dir.join(format!("engram-ask-mcp-{pid}-{nanos}-{n}.json"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut f) => {
+                    let guard = Self(path);
+                    f.write_all(body.as_bytes())
+                        .map_err(|e| AskFailure::new(format!("could not write MCP config: {e}")))?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(AskFailure::new(format!("could not create MCP config: {e}"))),
+            }
+        }
+        Err(AskFailure::new("could not allocate temporary MCP config"))
+    }
+}
+
+impl Drop for TempMcpConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// `claude -p --output-format stream-json --verbose --permission-mode dontAsk`, prompt on stdin.
+/// Restricts built-in tools to none (`--tools ""`), isolates MCP to an Ask-only Engram config
+/// (`--strict-mcp-config`), allows only Engram's read-only MCP tools, and explicitly denies
+/// Engram's write MCP tools so prior user approvals cannot mutate anything during Ask.
 pub struct ClaudeCliDriver;
 
 #[async_trait]
 impl AskBackend for ClaudeCliDriver {
     async fn run(&self, inv: &AskInvocation, tx: &mpsc::Sender<AskEvent>) -> Result<String, AskFailure> {
         let mut parser = ClaudeStreamParser::default();
-        run_jsonl_cli(
-            inv,
-            &[
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--permission-mode",
-                "plan",
-                "--disallowedTools",
-                "Bash,Edit,Write,NotebookEdit",
-            ],
-            tx,
-            |v| parser.parse(v),
-        )
-        .await
+        let temp_mcp = match &inv.mcp {
+            Some(mcp) => Some(TempMcpConfig::write(mcp)?),
+            None => None,
+        };
+        let mcp_path = temp_mcp.as_ref().map(|t| t.0.to_string_lossy().into_owned());
+        let mut args: Vec<&str> = vec![
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "dontAsk",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--disallowedTools",
+            DISALLOWED_ENGRAM_ASK_TOOLS,
+        ];
+        if let Some(path) = mcp_path.as_deref() {
+            args.extend(["--mcp-config", path, "--allowedTools", ALLOWED_ENGRAM_ASK_TOOLS]);
+        }
+        run_jsonl_cli(inv, &args, tx, |v| parser.parse(v)).await
     }
 }
 

@@ -62,11 +62,7 @@ struct ItemCard: View {
     private func card(_ c: CaptureFrontmatter) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if let url = client.imageURL(for: c), LibraryKind(type: c.type) != .notes {
-                CachedImage(url: url) { Palette.raised }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 150)
-                    .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.line, lineWidth: 1))
+                Thumbnail(url: url, source: c.webURL, isVideo: LibraryKind(type: c.type) == .videos, help: SourceLink(c).help)
                     .padding(.bottom, 12)
             }
 
@@ -80,13 +76,11 @@ struct ItemCard: View {
                 AreaPicker(app: app, capture: c)
                 Chip(text: When.long(c.capturedAt))
                 Spacer(minLength: 0)
-                if let url = c.webURL {
-                    Button { NSWorkspace.shared.open(url) } label: {
-                        IconView(.arrowUpRight, size: 13).foregroundStyle(Palette.text2).frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(PlainPressStyle())
-                    .help("Open \(c.displayDomain ?? "source")")
-                }
+            }
+
+            if let url = c.webURL {
+                SourceButton(link: SourceLink(c), url: url)
+                    .padding(.top, 12)
             }
 
             whyBlock(c)
@@ -245,6 +239,136 @@ struct ItemCard: View {
         if c.space != "inbox" { out.append(Activity(text: "Filed under \(app.spaceName(c.space))", agent: false)) }
         if c.enrichmentStatus == "pending" { out.append(Activity(text: "Reading the page", agent: false)) }
         return out
+    }
+}
+
+/// How to name the way out to a save's source: "Watch on YouTube", "Open on X", "Read article".
+private struct SourceLink {
+    let icon: Icon
+    let label: String
+    /// The domain, shown after the label when the label doesn't already name the site.
+    let domain: String?
+
+    init(_ c: CaptureFrontmatter) {
+        let host = (c.webURL?.host ?? c.displayDomain ?? "").lowercased()
+        let isYouTube = Self.matchesHost(host, domain: "youtube.com") || Self.matchesHost(host, domain: "youtu.be")
+        let isX = Self.matchesHost(host, domain: "x.com") || Self.matchesHost(host, domain: "twitter.com")
+        switch true {
+        case isYouTube: (icon, label, domain) = (.video, "Watch on YouTube", nil)
+        case LibraryKind(type: c.type) == .videos: (icon, label, domain) = (.video, "Watch video", c.displayDomain)
+        case isX || c.kind == .tweet: (icon, label, domain) = (.link, "Open on X", nil)
+        case c.kind == .article: (icon, label, domain) = (.article, "Read article", c.displayDomain)
+        default: (icon, label, domain) = (.globe, "Open link", c.displayDomain)
+        }
+    }
+
+    private static func matchesHost(_ host: String, domain: String) -> Bool {
+        host == domain || host.hasSuffix("." + domain)
+    }
+
+    var help: String { domain.map { "\(label) on \($0)" } ?? label }
+}
+
+/// The labelled way out to the source: icon, label, domain, ↗.
+private struct SourceButton: View {
+    let link: SourceLink
+    let url: URL
+
+    var body: some View {
+        Button { NSWorkspace.shared.open(url) } label: {
+            HStack(spacing: 7) {
+                IconView(link.icon, size: 14)
+                Text(link.label)
+                if let domain = link.domain {
+                    Text(domain).foregroundStyle(Palette.text3).lineLimit(1).truncationMode(.middle)
+                }
+                IconView(.arrowUpRight, size: 13).foregroundStyle(Palette.text2)
+            }
+        }
+        .buttonStyle(.outline)
+        .pointingHandCursor()
+        .help(url.absoluteString)
+    }
+}
+
+/// The thumbnail. With a source it opens it; a video gets a centred play badge.
+private struct Thumbnail: View {
+    let url: URL
+    let source: URL?
+    let isVideo: Bool
+    let help: String
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+        let image = CachedImage(url: url) { Palette.raised }
+            .frame(maxWidth: .infinity)
+            .frame(height: 150)
+            .overlay { if source != nil, hovering { Color.black.opacity(0.12) } }
+            .overlay { if isVideo, source != nil { PlayBadge(hovering: hovering) } }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Palette.line, lineWidth: 1))
+            .animation(Motion.shift, value: hovering)
+
+        if let source {
+            Button { NSWorkspace.shared.open(source) } label: { image }
+                .buttonStyle(PlainPressStyle())
+                .onHover { hovering = $0 }
+                .pointingHandCursor()
+                .help(help)
+                .accessibilityLabel(Text(help))
+        } else {
+            image
+        }
+    }
+}
+
+private struct PlayBadge: View {
+    let hovering: Bool
+
+    var body: some View {
+        ZStack {
+            Circle().fill(Color.black.opacity(hovering ? 0.62 : 0.5))
+            Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+            PlayTriangle()
+                .fill(Color.white)
+                .frame(width: 13, height: 15)
+                .offset(x: 1.5)
+        }
+        .frame(width: 44, height: 44)
+        .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
+        .scaleEffect(hovering ? 1.06 : 1)
+    }
+}
+
+private struct PlayTriangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private extension View {
+    /// The pointing hand over something that opens a link. `.pointerStyle(.link)` needs macOS 15.
+    func pointingHandCursor() -> some View {
+        modifier(PointingHandCursor())
+    }
+}
+
+private struct PointingHandCursor: ViewModifier {
+    @State private var pushed = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                if inside, !pushed { NSCursor.pointingHand.push(); pushed = true }
+                if !inside, pushed { NSCursor.pop(); pushed = false }
+            }
+            .onDisappear { if pushed { NSCursor.pop(); pushed = false } }
     }
 }
 

@@ -317,9 +317,37 @@ async fn claude_driver_streams_and_reports_auth_errors() {
     let prompt = std::fs::read_to_string(state.path().join("prompt.txt")).unwrap();
     assert_eq!(prompt, "Question: hooks? it's $(touch pwned)", "prompt goes through stdin untouched");
     let args = std::fs::read_to_string(state.path().join("args.txt")).unwrap();
-    assert!(args.contains("--permission-mode plan"), "{args}");
-    assert!(args.contains("--disallowedTools Bash,Edit,Write,NotebookEdit"), "{args}");
+    assert!(args.contains("--permission-mode dontAsk"), "{args}");
+    assert!(args.contains("--tools "), "{args}");
+    assert!(args.contains("--strict-mcp-config"), "{args}");
+    assert!(args.contains("--disallowedTools mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,Bash,Edit,Write,NotebookEdit"), "{args}");
+    assert!(!args.contains("--mcp-config"), "without an MCP endpoint no --mcp-config is passed: {args}");
     assert!(!state.path().join("pwned").exists());
+
+    // With an MCP endpoint configured, Claude receives an Ask-only --mcp-config file and
+    // read-only --allowedTools; the bearer token stays out of argv and the temp file is removed.
+    let mut opts = BridgeOptions::new(fast_config(), state.path());
+    opts.search_dirs = Some(vec![bin.path().to_path_buf()]);
+    opts.mcp = Some(McpEndpoint {
+        url: "http://127.0.0.1:47821/mcp".into(),
+        bearer: Some("secret-tok".into()),
+    });
+    let mcp_bridge = AgentBridge::new(opts);
+    let h = mcp_bridge.select_ask_harness(Some("claude")).await.unwrap();
+    let (tx, rx) = mpsc::channel(16);
+    mcp_bridge.stream_prompt(&h, "Question: hooks?".into(), tx).await;
+    let _ = collect(rx).await;
+    let args = std::fs::read_to_string(state.path().join("args.txt")).unwrap();
+    assert!(args.contains("--strict-mcp-config"), "{args}");
+    assert!(args.contains("--mcp-config "), "{args}");
+    assert!(args.contains("--allowedTools mcp__engram__brain_search"), "{args}");
+    assert!(!args.contains("secret-tok"), "bearer token must never appear in argv: {args}");
+    let cfg_path = args
+        .split_whitespace()
+        .skip_while(|a| *a != "--mcp-config")
+        .nth(1)
+        .expect("mcp config path");
+    assert!(!std::path::Path::new(cfg_path).exists(), "temp MCP config cleaned up: {cfg_path}");
 }
 
 #[tokio::test]

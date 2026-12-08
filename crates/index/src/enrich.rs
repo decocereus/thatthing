@@ -664,6 +664,7 @@ pub fn enrich_from_fxtwitter(json: &Value, fallback_user: &str) -> Option<Enrich
         let preview = json_str(article, "/preview_text");
         let body = rendered.clone().or_else(|| preview.clone());
         let thumbnail_url = json_str(article, "/cover_media/media_info/original_img_url")
+            .or_else(|| json_str(article, "/media_entities/0/media_info/original_img_url"))
             .or_else(|| media_thumbnail(tweet))
             .or(avatar);
         let summary = preview

@@ -10,6 +10,17 @@ struct RecentSave: Identifiable, Equatable {
     var id: String { hit.id }
 }
 
+/// A finished question and answer kept above the latest one while the user asks follow-ups.
+struct AskTurn: Identifiable, Equatable {
+    let id = UUID()
+    let question: String
+    let answer: String
+    let sources: [SearchHit]
+    let harness: String?
+    let error: String?
+    var interrupted: Bool = false
+}
+
 /// State behind the Ask tab. Lives on AppModel so it survives tab switches.
 @MainActor
 final class AskModel: ObservableObject {
@@ -28,6 +39,10 @@ final class AskModel: ObservableObject {
     @Published var sources: [SearchHit] = []
     @Published var answering = false
     @Published var answerError: String?
+    /// The bridge that answered the latest question (`claude`, `codex`, ...), from the `sources` event.
+    @Published var activeHarness: String?
+    /// Earlier exchanges in this Ask session, oldest first. Cleared on `backHome()`.
+    @Published var history: [AskTurn] = []
     @Published var loginCommand: String?
     @Published var handoffStatus: String?
     @Published var handingOff: HandoffTarget?
@@ -36,6 +51,8 @@ final class AskModel: ObservableObject {
 
     private var searchTask: Task<Void, Never>?
     private var askTask: Task<Void, Never>?
+    /// Monotonic token so a cancelled Ask task can never clear `answering` on a newer request.
+    private var askGeneration = 0
 
     init(client: DaemonClient) {
         self.client = client
@@ -100,12 +117,24 @@ final class AskModel: ObservableObject {
     func ask(waitingFor pendingDefaultPatch: Task<Void, Never>? = nil) {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        let wasAnswering = answering
+        askGeneration += 1
+        let generation = askGeneration
         askTask?.cancel()
+        if phase == .answer, !question.isEmpty, !answer.isEmpty || answerError != nil {
+            history.append(AskTurn(
+                question: question, answer: answer, sources: sources,
+                harness: activeHarness, error: answerError, interrupted: wasAnswering && answerError == nil
+            ))
+        } else if phase == .home {
+            history = []
+        }
         question = q
         text = ""
         matches = []
         answer = ""
         sources = []
+        activeHarness = nil
         answerError = nil
         loginCommand = nil
         handoffStatus = nil
@@ -113,27 +142,39 @@ final class AskModel: ObservableObject {
         phase = .answer
         askTask = Task {
             await pendingDefaultPatch?.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, askGeneration == generation else { return }
             do {
                 for try await event in client.ask(q, harness: nil) {
+                    guard askGeneration == generation else { return }
                     switch event {
-                    case .sources(let hits, _): sources = hits
+                    case .sources(let hits, let harness):
+                        sources = hits
+                        activeHarness = harness.isEmpty ? nil : harness
                     case .delta(let chunk): answer += chunk
-                    case .done(let full): if !full.isEmpty { answer = full }
+                    case .done(let full):
+                        if !full.isEmpty { answer = full }
+                        answering = false
+                        return
                     case .failed(let message, _, let login):
                         answerError = message
                         loginCommand = login
+                        answering = false
+                        return
                     }
                 }
             } catch is CancellationError {
+                return
             } catch {
+                guard askGeneration == generation else { return }
                 answerError = error.localizedDescription
             }
+            guard askGeneration == generation else { return }
             answering = false
         }
     }
 
     func stopAnswer() {
+        askGeneration += 1
         askTask?.cancel()
         answering = false
     }
@@ -141,6 +182,7 @@ final class AskModel: ObservableObject {
     func backHome() {
         stopAnswer()
         phase = .home
+        history = []
     }
 
     // MARK: - Save a thought
