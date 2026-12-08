@@ -57,7 +57,7 @@ final class DaemonClient: ObservableObject {
         return URLSession(configuration: config)
     }()
 
-    private static let encoder: JSONEncoder = {
+    static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         return encoder
@@ -421,28 +421,28 @@ final class DaemonClient: ObservableObject {
 
     // MARK: - Transport
 
-    private func didMutate() async {
+    func didMutate() async {
         await fetchStatus()
         revision += 1
     }
 
-    private func get<T: Decodable>(
+    func get<T: Decodable>(
         _ path: String, query: [URLQueryItem] = [], timeout: TimeInterval = 30
     ) async throws -> T {
         try decode(await send("GET", path, query: query, timeout: timeout))
     }
 
-    private func decode<T: Decodable>(_ data: Data) throws -> T {
+    func decode<T: Decodable>(_ data: Data) throws -> T {
         try JSONDecoder().decode(T.self, from: data)
     }
 
-    private func send(
+    func send(
         _ method: String, _ path: String, query: [URLQueryItem] = [], timeout: TimeInterval = 30
     ) async throws -> Data {
         try await perform(method, path, query: query, body: nil, timeout: timeout)
     }
 
-    private func send<Body: Encodable>(
+    func send<Body: Encodable>(
         _ method: String, _ path: String, body: Body, timeout: TimeInterval = 30
     ) async throws -> Data {
         try await perform(method, path, query: [], body: Self.encoder.encode(body), timeout: timeout)

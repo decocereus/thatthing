@@ -13,6 +13,7 @@ let package = Package(
         .executableTarget(
             name: "EngramMac",
             path: "Sources/EngramMac",
+            resources: [.copy("Resources/Fonts")],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
