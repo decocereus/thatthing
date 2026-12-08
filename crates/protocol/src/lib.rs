@@ -213,6 +213,37 @@ pub struct EngramConfig {
     /// Optional bearer token required by the daemon's Streamable HTTP `/mcp` endpoint (for remote/tunneled MCP clients like Grok Bot).
     #[serde(default)]
     pub mcp_http_token: Option<String>,
+    /// Bring-your-own-subscription agent bridge (local Claude Code / Codex / ACP CLIs, T3 Code).
+    #[serde(default)]
+    pub agent_bridge: AgentBridgeConfig,
+}
+
+/// `[agent_bridge]` in `engram.toml`. Holds no secrets: each harness keeps its own login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentBridgeConfig {
+    /// Harness id used for Ask when the request names none, e.g. `claude` or `codex`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_harness: Option<String>,
+    /// T3 Code MCP endpoint for handoffs, e.g. `http://127.0.0.1:3773/mcp`.
+    /// `ENGRAM_T3_MCP_URL` is used when this is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t3_code_mcp_url: Option<String>,
+    /// Longest an Ask may run before the harness process is killed.
+    pub ask_timeout_secs: u64,
+    /// Longest one harness install/auth probe may run.
+    pub probe_timeout_secs: u64,
+}
+
+impl Default for AgentBridgeConfig {
+    fn default() -> Self {
+        Self {
+            default_harness: None,
+            t3_code_mcp_url: None,
+            ask_timeout_secs: 120,
+            probe_timeout_secs: 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1001,4 +1032,179 @@ pub struct DaemonEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub revision: u64,
+}
+
+// ============================================================================
+// Agent bridge (BYOS Ask + handoff) and in-app sync onboarding
+// ============================================================================
+
+/// How Engram talks to a harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessProtocol {
+    /// Agent Client Protocol: JSON-RPC 2.0 over the agent's stdio.
+    Acp,
+    /// `claude -p --output-format stream-json`.
+    ClaudeCli,
+    /// `codex exec --json`.
+    CodexCli,
+    /// T3 Code's MCP endpoint (handoff only).
+    T3Mcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessAuthState {
+    Authenticated,
+    Unauthenticated,
+    Unknown,
+}
+
+/// One local harness as found by the agent bridge's probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessStatus {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub protocol: HarnessProtocol,
+    pub auth_state: HarnessAuthState,
+    pub auth_detail: Option<String>,
+    /// Command the user runs in a terminal to sign in, e.g. `claude auth login`.
+    pub login_command: Option<String>,
+    pub supports_ask: bool,
+    pub supports_handoff: bool,
+}
+
+/// `POST /api/ask` body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AskRequest {
+    pub query: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub space: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Ground the answer on these captures (ids or unique prefixes) instead of a search.
+    #[serde(default)]
+    pub capture_ids: Option<Vec<String>>,
+}
+
+/// One server-sent event of `POST /api/ask`. The SSE event name equals `type`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AskEvent {
+    Sources {
+        hits: Vec<SearchHit>,
+        harness: String,
+        protocol: HarnessProtocol,
+    },
+    Delta {
+        text: String,
+    },
+    Done {
+        full_text: String,
+        harness: String,
+    },
+    Error {
+        message: String,
+        auth_required: bool,
+        login_command: Option<String>,
+    },
+}
+
+impl AskEvent {
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::Sources { .. } => "sources",
+            Self::Delta { .. } => "delta",
+            Self::Done { .. } => "done",
+            Self::Error { .. } => "error",
+        }
+    }
+}
+
+/// `POST /api/handoff` body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HandoffRequest {
+    pub capture_ids: Vec<String>,
+    pub instruction: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// T3 Code project to create the thread in.
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffResponse {
+    pub harness: String,
+    pub thread_id: Option<String>,
+    pub thread_url: Option<String>,
+    /// `true` when a thread was started; `false` when the caller should run `launch_command`.
+    pub launched: bool,
+    pub prompt: String,
+    pub launch_command: Option<String>,
+    pub handoffs_recorded: usize,
+}
+
+/// `POST /api/sync/register` body. The passphrase only unlocks the vault key in memory.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct SyncRegisterRequest {
+    pub server_url: String,
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    pub passphrase: String,
+}
+
+impl std::fmt::Debug for SyncRegisterRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncRegisterRequest")
+            .field("server_url", &self.server_url)
+            .field("vault_id", &self.vault_id)
+            .field("passphrase", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRegisterResponse {
+    pub vault_id: String,
+    pub device_id: String,
+    pub server_url: String,
+    pub synced: bool,
+    pub latest_rev: Option<i64>,
+    pub warning: Option<String>,
+}
+
+#[cfg(test)]
+mod agent_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_without_agent_bridge_gets_defaults() {
+        let raw = r#"{"version":1,"vault_dir":"/tmp/v"}"#;
+        let cfg: EngramConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.agent_bridge, AgentBridgeConfig::default());
+        assert_eq!(cfg.agent_bridge.ask_timeout_secs, 120);
+        assert_eq!(cfg.agent_bridge.probe_timeout_secs, 5);
+
+        let partial: AgentBridgeConfig = serde_json::from_str(r#"{"default_harness":"codex"}"#).unwrap();
+        assert_eq!(partial.default_harness.as_deref(), Some("codex"));
+        assert_eq!(partial.ask_timeout_secs, 120);
+    }
+
+    #[test]
+    fn ask_events_are_tagged_snake_case() {
+        let ev = AskEvent::Error { message: "x".into(), auth_required: true, login_command: None };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["auth_required"], true);
+        assert_eq!(ev.event_name(), "error");
+        let p = serde_json::to_value(HarnessProtocol::ClaudeCli).unwrap();
+        assert_eq!(p, "claude_cli");
+        assert_eq!(serde_json::to_value(HarnessAuthState::Unauthenticated).unwrap(), "unauthenticated");
+    }
 }

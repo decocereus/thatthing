@@ -46,10 +46,13 @@ pub struct SyncEngine {
 
 impl SyncEngine {
     pub fn new(paths: VaultPaths) -> Self {
-        Self {
-            paths,
-            http: reqwest::Client::new(),
-        }
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { paths, http }
     }
 
     pub fn load_state(&self) -> LocalSyncState {
@@ -140,12 +143,43 @@ impl SyncEngine {
         Ok(reg)
     }
 
+    /// Path of the cross-process lock held for the length of one sync cycle.
+    pub fn sync_lock_path(&self) -> PathBuf {
+        self.paths.root.join(".engram").join("sync.lock")
+    }
+
+    /// Wait for an exclusive OS lock on [`Self::sync_lock_path`]. The lock is released when the
+    /// returned guard drops, including on error or cancellation.
+    async fn acquire_sync_lock(&self) -> Result<SyncFileLock> {
+        let path = self.sync_lock_path();
+        tokio::task::spawn_blocking(move || -> Result<SyncFileLock> {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+            }
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("failed to open {}", path.display()))?;
+            file.lock().with_context(|| format!("failed to lock {}", path.display()))?;
+            Ok(SyncFileLock(file))
+        })
+        .await
+        .context("sync lock task failed")?
+    }
+
     /// Run a full pull-then-push E2EE sync cycle.
+    ///
+    /// Holds `.engram/sync.lock` for the whole cycle, so cycles from different processes on the
+    /// same vault (the daemon, `engram sync`, a second daemon) run one after another.
     pub async fn sync_once(
         &self,
         cfg: &EngramConfig,
         vault_key: &VaultKey,
     ) -> Result<SyncCycleReport> {
+        let _sync_lock = self.acquire_sync_lock().await?;
         let server_url = cfg
             .sync
             .server_url
@@ -558,6 +592,15 @@ impl SyncEngine {
             }
         }
         map
+    }
+}
+
+/// An exclusive OS file lock, released on drop (closing the file would release it too).
+struct SyncFileLock(fs::File);
+
+impl Drop for SyncFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -1163,5 +1206,61 @@ mod tests {
         // Device A pulls and receives B's preserved edit!
         sync_a.sync_once(&cfg_a, &key_a).await.unwrap();
         assert_eq!(fs::read_to_string(&path_a).unwrap(), "edited on B during A delete");
+    }
+
+    #[tokio::test]
+    async fn sync_lock_serializes_concurrent_cycles_on_one_vault() {
+        let (_server, _url, _ta, _tb, cfg_a, cfg_b, paths_a, paths_b, sync_a, sync_b, key_a, key_b) =
+            setup_two_devices().await;
+        for i in 0..5 {
+            fs::write(paths_a.captures_dir.join(format!("01LOCK{i}-note.md")), format!("note {i}")).unwrap();
+        }
+        let expected = sync_a.scan_syncable_files();
+
+        // Another process holds the lock: a cycle waits for it instead of running alongside.
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(sync_a.sync_lock_path())
+            .unwrap();
+        held.lock().unwrap();
+        let waiting = {
+            let (paths, cfg, key) = (paths_a.clone(), cfg_a.clone(), key_a.clone());
+            tokio::spawn(async move { SyncEngine::new(paths).sync_once(&cfg, &key).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!waiting.is_finished(), "sync_once must wait for sync.lock");
+        held.unlock().unwrap();
+        drop(held);
+        let first = waiting.await.unwrap().unwrap();
+        assert_eq!(first.pushed, expected.len());
+
+        // Two cycles started together on one vault (separate engines, like separate processes)
+        // never push the same change twice or make self-conflicts.
+        for i in 5..10 {
+            fs::write(paths_a.captures_dir.join(format!("01LOCK{i}-note.md")), format!("note {i}")).unwrap();
+        }
+        let other = SyncEngine::new(paths_a.clone());
+        let (r1, r2) = tokio::join!(sync_a.sync_once(&cfg_a, &key_a), other.sync_once(&cfg_a, &key_a));
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert_eq!(r1.pushed + r2.pushed, 5, "each new file is pushed exactly once");
+        assert!(r1.conflicts.is_empty() && r2.conflicts.is_empty());
+
+        let state = sync_a.load_state();
+        let on_disk = sync_a.scan_syncable_files();
+        assert!(!on_disk.contains_key(".engram/sync.lock"));
+        assert!(on_disk.keys().all(|rel| !rel.contains("conflict")), "{on_disk:?}");
+        for (rel, hash) in &on_disk {
+            assert_eq!(&state.files[rel].plaintext_hash, hash, "{rel} tracked at its current content");
+        }
+
+        // Device B receives every file intact.
+        sync_b.sync_once(&cfg_b, &key_b).await.unwrap();
+        for i in 0..10 {
+            let rel = format!("01LOCK{i}-note.md");
+            assert_eq!(fs::read_to_string(paths_b.captures_dir.join(&rel)).unwrap(), format!("note {i}"));
+        }
+        assert!(paths_a.root.join(".engram/sync.lock").exists());
     }
 }

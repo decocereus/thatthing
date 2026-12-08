@@ -734,6 +734,26 @@ impl BrainIndex {
         Ok(out)
     }
 
+    /// Agent handoffs recorded on a capture's index row (empty when none or not indexed).
+    pub fn handoffs(&self, capture_id: &str) -> Result<Vec<engram_protocol::CaptureHandoff>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT handoffs_json FROM captures WHERE id = ?1", params![capture_id], |r| r.get(0))
+            .optional()?;
+        Ok(raw.map(|r| serde_json::from_str(&r)).transpose()?.unwrap_or_default())
+    }
+
+    /// Search hits for exact capture ids, in the order given. Unknown ids are skipped.
+    pub fn hits_by_ids(&self, ids: &[&str]) -> Result<Vec<SearchHit>> {
+        let mut by_id: HashMap<String, Candidate> =
+            self.candidates_by_ids(ids)?.into_iter().map(|c| (c.hit.id.clone(), c)).collect();
+        Ok(ids
+            .iter()
+            .filter_map(|id| by_id.remove(*id))
+            .map(|c| finish_hit(c, None, 1.0))
+            .collect())
+    }
+
     /// The full id of the capture matching `id` exactly, or by a prefix that matches exactly one.
     pub fn resolve_id(&self, id: &str) -> Result<Option<String>> {
         let id = id.trim();

@@ -15,6 +15,7 @@ engram-core.workspace = true
 engram-index.workspace = true
 engram-sync.workspace = true
 engram-mcp.workspace = true
+engram-agent-bridge.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -32,6 +33,7 @@ notify-debouncer-mini.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+engram-server = { path = "../server" }
 reqwest.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

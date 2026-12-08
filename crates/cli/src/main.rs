@@ -30,11 +30,13 @@ use engram_index::{
     update_capture, update_loaded_capture, BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter,
     ClassifyInput, LocalClassifier, SemanticEngine, ENRICHMENT_PENDING, MAX_BRAIN_POINTS,
 };
+use engram_agent_bridge::{build_ask_prompt, AgentBridge, BridgeError, BridgeOptions, McpEndpoint};
 use engram_mcp::{apply_capture_edits, McpServer};
 use engram_protocol::{
-    BrainGraph, CaptureItem, CaptureLink, CaptureRequest, CaptureType, DaemonEvent, DaemonEventKind,
-    DaemonStatus, HarnessId, LinkSource, LinkTargetKind, PreviewRequest, PreviewResponse, RelatedHit,
-    SearchHit, SourceMountConfig, SpaceCount, SpaceDef,
+    AskEvent, AskRequest, BrainGraph, CaptureHandoff, CaptureItem, CaptureLink, CaptureRequest, CaptureType,
+    DaemonEvent, DaemonEventKind, DaemonStatus, HandoffRequest, HandoffResponse, HarnessId, HarnessStatus,
+    LinkSource, LinkTargetKind, PreviewRequest, PreviewResponse, RelatedHit, SearchHit, SourceMountConfig,
+    SpaceCount, SpaceDef, SyncRegisterRequest, SyncRegisterResponse,
 };
 use engram_sync::SyncEngine;
 use serde::Deserialize;
@@ -765,6 +767,8 @@ struct DaemonState {
     /// Routes saved captures (space, group, image category, tags, links) in the background.
     decisions: Arc<dyn DecisionEngine>,
     decision_slots: Arc<Semaphore>,
+    /// Local harnesses (Claude Code, Codex, ACP agents, T3 Code) for Ask and handoffs.
+    agent_bridge: Arc<AgentBridge>,
 }
 
 impl DaemonState {
@@ -777,8 +781,26 @@ impl DaemonState {
             semantic: Arc::new(OnceLock::new()),
             decisions: Self::configured_decisions(&vault_root),
             decision_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_DECISIONS)),
+            agent_bridge: Arc::new(Self::configured_bridge(&vault_root, None)),
             vault_root,
         }
+    }
+
+    /// An agent bridge from `[agent_bridge]` and the environment. `mcp` is Engram's own MCP
+    /// endpoint, offered to ACP agents during Ask.
+    fn configured_bridge(vault_root: &std::path::Path, mcp: Option<McpEndpoint>) -> AgentBridge {
+        let config = engram_core::load_config(&VaultPaths::from_root(vault_root))
+            .map(|c| c.agent_bridge)
+            .unwrap_or_default();
+        let mut opts = BridgeOptions::from_env(config, vault_root);
+        opts.mcp = mcp;
+        AgentBridge::new(opts)
+    }
+
+    /// Replace the agent bridge (the daemon adds its MCP URL; tests pin harness search dirs).
+    fn with_agent_bridge(mut self, bridge: Arc<AgentBridge>) -> Self {
+        self.agent_bridge = bridge;
+        self
     }
 
     /// The Decisions engine `[decisions]` asks for; local rules when the config can't be read.
@@ -983,7 +1005,23 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
         _ => None,
     };
 
-    let state = DaemonState::new(vault_root.clone(), initial_key);
+    let addr: SocketAddr = bind.parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    let mcp_host = match local_addr.ip() {
+        ip if ip.is_unspecified() && ip.is_ipv4() => std::net::IpAddr::from([127, 0, 0, 1]),
+        ip if ip.is_unspecified() => std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let mcp = McpEndpoint {
+        url: format!("http://{}/mcp", SocketAddr::new(mcp_host, local_addr.port())),
+        bearer: std::env::var("ENGRAM_MCP_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cfg.mcp_http_token.clone()),
+    };
+    let bridge = Arc::new(DaemonState::configured_bridge(&vault_root, Some(mcp)));
+    let state = DaemonState::new(vault_root.clone(), initial_key).with_agent_bridge(bridge);
     state.init_semantic();
 
     // Finish enrichments a previous daemon run left pending (skipping archived items).
@@ -1025,9 +1063,7 @@ async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>)
     });
 
     let app = build_app(state);
-    let addr: SocketAddr = bind.parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Engram daemon listening on http://{addr} (vault: {})", vault_root.display());
+    tracing::info!("Engram daemon listening on http://{local_addr} (vault: {})", vault_root.display());
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -1057,6 +1093,11 @@ fn local_api_router() -> Router<DaemonState> {
         .route("/api/preview", post(api_preview))
         .route("/api/attachments/{filename}", get(api_attachment))
         .route("/api/sync", post(api_sync))
+        .route("/api/harnesses/status", get(api_harness_status))
+        .route("/api/harnesses/recheck", post(api_harness_recheck))
+        .route("/api/ask", post(api_ask))
+        .route("/api/handoff", post(api_handoff))
+        .route("/api/sync/register", post(api_sync_register))
         .route("/api/harnesses/reconcile", post(api_reconcile))
         .route("/api/harnesses/register-mcp", post(api_register_mcp))
         .route("/api/mounts", post(api_add_mount))
@@ -1863,6 +1904,290 @@ async fn api_sync(
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     st.emit_synced(&rep);
     Ok(Json(rep))
+}
+
+// ----------------------------------------------------------------------------
+// Agent bridge: harness status, BYOS Ask, handoffs
+// ----------------------------------------------------------------------------
+
+/// Sources an Ask gets when the request sets no `limit`.
+const ASK_DEFAULT_SOURCES: usize = 8;
+const ASK_MAX_SOURCES: usize = 20;
+
+fn bridge_error(e: BridgeError) -> ApiError {
+    let code = match &e {
+        BridgeError::UnknownHarness(_)
+        | BridgeError::NotInstalled(_)
+        | BridgeError::Unsupported { .. }
+        | BridgeError::InvalidUrl(_) => StatusCode::BAD_REQUEST,
+        BridgeError::NoHarness(_) | BridgeError::T3NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
+        BridgeError::Upstream(_) => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(code, e.to_string())
+}
+
+/// Pick up `[agent_bridge]` edits in `engram.toml`.
+fn refresh_bridge_config(st: &DaemonState) {
+    if let Ok((_paths, cfg)) = load_or_init_config(&st.vault_root) {
+        st.agent_bridge.set_config(cfg.agent_bridge);
+    }
+}
+
+/// `GET /api/harnesses/status`: installed harnesses and sign-in state (cached after first probe).
+async fn api_harness_status(State(st): State<DaemonState>) -> ApiResult<Vec<HarnessStatus>> {
+    Ok(Json(st.agent_bridge.status().await))
+}
+
+/// `POST /api/harnesses/recheck`: probe again now, e.g. after the user signs in to a harness.
+async fn api_harness_recheck(State(st): State<DaemonState>) -> ApiResult<Vec<HarnessStatus>> {
+    refresh_bridge_config(&st);
+    Ok(Json(st.agent_bridge.recheck().await))
+}
+
+/// Grounding for an Ask: the given captures, or a hybrid search, plus captures linked to them
+/// (one hop). Deduplicated, seeds first. Archived neighbors are left out.
+async fn ask_sources(st: &DaemonState, query: &str, req: &AskRequest) -> Result<Vec<SearchHit>, ApiError> {
+    let limit = req.limit.unwrap_or(ASK_DEFAULT_SOURCES).clamp(1, ASK_MAX_SOURCES);
+    let explicit: Option<&Vec<String>> = req.capture_ids.as_ref().filter(|ids| !ids.is_empty());
+    // Embed before opening the index: the index is not held across an await.
+    let engine = st.semantic().filter(|_| explicit.is_none());
+    let vector = match &engine {
+        Some(e) => e.query_vector_within(query, SEARCH_EMBED_TIMEOUT).await,
+        None => None,
+    };
+    let (_paths, _cfg, idx) = open_vault(st)?;
+    let seeds = match explicit {
+        Some(raw_ids) => {
+            if raw_ids.len() > ASK_MAX_SOURCES {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("at most {ASK_MAX_SOURCES} capture_ids are allowed"),
+                ));
+            }
+            let mut ids: Vec<String> = Vec::new();
+            for raw in raw_ids {
+                let id = idx
+                    .resolve_id(raw)?
+                    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("capture not found: {raw}")))?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            idx.hits_by_ids(&refs)?
+        }
+        None => {
+            let filter = CaptureFilter {
+                space: req.space.clone().filter(|s| !s.trim().is_empty()),
+                limit,
+                ..Default::default()
+            };
+            let semantic = engine.as_deref().zip(vector.as_deref()).map(|(e, v)| e.semantic_query(v));
+            idx.search_hybrid(query, &filter, semantic)?
+        }
+    };
+    let mut seen: std::collections::HashSet<String> = seeds.iter().map(|h| h.id.clone()).collect();
+    let mut neighbor_ids: Vec<String> = Vec::new();
+    for hit in &seeds {
+        for link in idx.links_for_capture(&hit.id)? {
+            if link.target_kind == LinkTargetKind::Capture && seen.insert(link.target.clone()) {
+                neighbor_ids.push(link.target);
+            }
+        }
+    }
+    let refs: Vec<&str> = neighbor_ids.iter().map(String::as_str).collect();
+    let neighbors = idx
+        .hits_by_ids(&refs)?
+        .into_iter()
+        .filter(|h| h.status != "archived")
+        .take(limit);
+    Ok(seeds.into_iter().chain(neighbors).collect())
+}
+
+/// `POST /api/ask`: answer a question through the user's own harness, as server-sent events:
+/// `sources` first, then `delta`s, then one `done` or `error`. Closing the stream stops the
+/// harness. A bad request or an unusable harness fails with a JSON error before streaming.
+async fn api_ask(
+    State(st): State<DaemonState>,
+    Json(req): Json<AskRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let query = req.query.trim().to_string();
+    if query.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "query is required"));
+    }
+    refresh_bridge_config(&st);
+    let harness = st.agent_bridge.select_ask_harness(req.harness.as_deref()).await.map_err(bridge_error)?;
+    let hits = ask_sources(&st, &query, &req).await?;
+    let prompt = build_ask_prompt(&query, &hits);
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<AskEvent>(64);
+    let bridge = st.agent_bridge.clone();
+    let sources = AskEvent::Sources { hits, harness: harness.id.clone(), protocol: harness.protocol };
+    tokio::spawn(async move {
+        if tx.send(sources).await.is_ok() {
+            bridge.stream_prompt(&harness, prompt, tx).await;
+        }
+    });
+    let events = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) }).map(|ev| {
+        Ok(Event::default()
+            .event(ev.event_name())
+            .json_data(&ev)
+            .expect("AskEvent serializes to JSON"))
+    });
+    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+}
+
+/// `POST /api/handoff`: hand captures to an agent thread (T3 Code) or get a command to run.
+/// A started thread is recorded on each capture (Markdown + SQLite), once per thread.
+async fn api_handoff(
+    State(st): State<DaemonState>,
+    Json(req): Json<HandoffRequest>,
+) -> ApiResult<HandoffResponse> {
+    if req.capture_ids.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "capture_ids is required"));
+    }
+    if req.capture_ids.len() > ASK_MAX_SOURCES {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("at most {ASK_MAX_SOURCES} capture_ids are allowed"),
+        ));
+    }
+    if req.instruction.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "instruction is required"));
+    }
+    refresh_bridge_config(&st);
+    let (ids, items) = {
+        let (paths, _cfg, idx) = open_vault(&st)?;
+        let mut ids: Vec<String> = Vec::new();
+        for raw in &req.capture_ids {
+            let id = idx
+                .resolve_id(raw)?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("capture not found: {raw}")))?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let mut items = Vec::with_capacity(ids.len());
+        for id in &ids {
+            items.push(read_capture_by_id(&paths, id)?.ok_or_else(|| ApiError::not_found("capture"))?);
+        }
+        (ids, items)
+    };
+
+    let mut resp = st.agent_bridge.handoff(&req, &items).await.map_err(bridge_error)?;
+    if resp.launched {
+        let record = CaptureHandoff {
+            harness: resp.harness.clone(),
+            thread_id: resp.thread_id.clone(),
+            thread_url: resp.thread_url.clone(),
+            started_at: chrono::Utc::now(),
+        };
+        match open_vault(&st) {
+            Ok((paths, _cfg, idx)) => {
+                for id in &ids {
+                    let mut added = false;
+                    match update_capture(&paths, &idx, id, |item| {
+                        let duplicate = record.thread_id.is_some()
+                            && item
+                                .frontmatter
+                                .handoffs
+                                .iter()
+                                .any(|h| h.harness == record.harness && h.thread_id == record.thread_id);
+                        added = !duplicate;
+                        if added {
+                            item.frontmatter.handoffs.push(record.clone());
+                        }
+                        Ok(added)
+                    }) {
+                        Ok(_) => {
+                            if added {
+                                resp.handoffs_recorded += 1;
+                                st.emit(DaemonEventKind::CaptureUpdated, Some(id.clone()));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("could not record handoff on capture {id}: {e:#}");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("could not open vault to record handoff after launch: {}", e.1);
+            }
+        }
+    }
+    Ok(Json(resp))
+}
+
+/// `POST /api/sync/register`: connect this device to a sync server from the app, unlock the
+/// vault key in memory, and run a first sync. The passphrase is never stored, logged or echoed.
+/// A first sync that fails after registration succeeded still answers 200 with a `warning`.
+async fn api_sync_register(
+    State(st): State<DaemonState>,
+    Json(req): Json<SyncRegisterRequest>,
+) -> ApiResult<SyncRegisterResponse> {
+    let server_url = engram_agent_bridge::validate_http_url(&req.server_url, "server_url")
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let server_url = server_url.as_str().trim_end_matches('/').to_string();
+    if req.passphrase.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "passphrase is required"));
+    }
+    let vault_id = req.vault_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    let _sync_guard = st.sync_lock.lock().await;
+    let (paths, mut cfg) = load_or_init_config(&st.vault_root)?;
+    let prev_cfg = cfg.clone();
+    let target_changed = prev_cfg.sync.enabled
+        && (prev_cfg.sync.server_url.as_deref() != Some(server_url.as_str())
+            || (vault_id.is_some() && prev_cfg.sync.vault_id != vault_id));
+    if target_changed {
+        cfg.sync.key_salt_b64 = None;
+    }
+    let engine = SyncEngine::new(paths.clone());
+    let reg = engine
+        .register_device(&mut cfg, &server_url, vault_id)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let passphrase = req.passphrase;
+    let salt = reg.key_salt_b64.clone();
+    let derived = tokio::task::spawn_blocking(move || VaultKey::derive_from_passphrase(&passphrase, &salt))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let key = match derived {
+        Ok(k) => k,
+        Err(_) => {
+            if let Err(rollback_err) = save_config(&paths, &prev_cfg) {
+                tracing::warn!("could not roll back engram.toml after key derivation failure: {rollback_err:#}");
+            }
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "could not derive the vault key from this passphrase",
+            ));
+        }
+    };
+    if target_changed {
+        let _ = std::fs::remove_file(&paths.sync_state_file);
+    }
+    *st.vault_key.lock().await = Some(key.clone());
+
+    let (synced, latest_rev, warning) = match engine.sync_once(&cfg, &key).await {
+        Ok(rep) => {
+            st.emit_synced(&rep);
+            (true, Some(rep.latest_rev), None)
+        }
+        Err(e) => {
+            tracing::warn!("first sync after registration failed: {e:#}");
+            (false, Some(reg.latest_rev), Some(format!("device registered, but the first sync failed: {e:#}")))
+        }
+    };
+    Ok(Json(SyncRegisterResponse {
+        vault_id: reg.vault_id,
+        device_id: cfg.device_id,
+        server_url,
+        synced,
+        latest_rev,
+        warning,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2878,5 +3203,353 @@ mod tests {
         assert!(safe_attachment_name("01ABC.png"));
         assert!(!safe_attachment_name("../x.png"));
         assert!(!safe_attachment_name("a/b.png"));
+    }
+    // ------------------------------------------------------------------------
+    // Agent bridge, handoff and sync onboarding
+    // ------------------------------------------------------------------------
+
+    /// Write an executable via `cp`, so no write handle of ours can leak into a concurrently
+    /// forked child (which would make exec fail with ETXTBSY).
+    fn write_exec(dir: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let src = dir.join(format!(".{name}.src"));
+        std::fs::write(&src, body).unwrap();
+        let dst = dir.join(name);
+        let _ = std::fs::remove_file(&dst);
+        assert!(std::process::Command::new("/bin/cp").arg(&src).arg(&dst).status().unwrap().success());
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A `claude` CLI signed in while `<state>/logged_in` exists. `-p` saves the prompt and
+    /// answers in stream-json.
+    fn mock_claude_cli(bin: &std::path::Path, state: &std::path::Path) {
+        let s = state.display();
+        write_exec(
+            bin,
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+  --version) echo "2.1.0 (Claude Code)" ;;
+  auth) if [ -f "{s}/logged_in" ]; then echo '{{"loggedIn": true, "authMethod": "claude.ai"}}'; else echo '{{"loggedIn": false}}'; exit 1; fi ;;
+  -p)
+    cat > "{s}/prompt.txt"
+    echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Open on "}}]}}}}'
+    echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"motion [1]."}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"Open on motion [1]."}}' ;;
+esac
+"#
+            ),
+        );
+    }
+
+    /// A vault whose agent bridge only sees harnesses in `bin`. `[agent_bridge]` is written to
+    /// `engram.toml` because handlers reload it.
+    fn bridge_app(bin: &std::path::Path, t3_url: Option<String>) -> (TempDir, Router, VaultPaths, DaemonState) {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = init_vault(tmp.path(), vec![]).unwrap();
+        cfg.agent_bridge = engram_protocol::AgentBridgeConfig {
+            t3_code_mcp_url: t3_url,
+            probe_timeout_secs: 15,
+            ask_timeout_secs: 30,
+            ..Default::default()
+        };
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        save_config(&paths, &cfg).unwrap();
+        let mut opts = BridgeOptions::new(cfg.agent_bridge.clone(), &paths.root);
+        opts.search_dirs = Some(vec![bin.to_path_buf()]);
+        let state = test_state(paths.root.clone(), None).with_agent_bridge(Arc::new(AgentBridge::new(opts)));
+        (tmp, build_app(state.clone()), paths, state)
+    }
+
+    fn harness<'a>(all: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        all.as_array().unwrap().iter().find(|h| h["id"] == id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn harness_status_is_cached_until_recheck() {
+        let bin = TempDir::new().unwrap();
+        mock_claude_cli(bin.path(), bin.path());
+        let (_tmp, app, _paths, _st) = bridge_app(bin.path(), None);
+
+        let (st, all) = send_json(&app, "GET", "/api/harnesses/status", None).await;
+        assert_eq!(st, StatusCode::OK, "{all}");
+        let claude = harness(&all, "claude");
+        assert_eq!(claude["installed"], true);
+        assert_eq!(claude["protocol"], "claude_cli");
+        assert_eq!(claude["auth_state"], "unauthenticated");
+        assert_eq!(claude["login_command"], "claude auth login");
+        assert_eq!(harness(&all, "codex")["installed"], false);
+        assert_eq!(harness(&all, "t3-code")["installed"], false);
+
+        std::fs::write(bin.path().join("logged_in"), "").unwrap();
+        let (_, cached) = send_json(&app, "GET", "/api/harnesses/status", None).await;
+        assert_eq!(harness(&cached, "claude")["auth_state"], "unauthenticated");
+        let (st, fresh) = send_json(&app, "POST", "/api/harnesses/recheck", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(harness(&fresh, "claude")["auth_state"], "authenticated");
+        let (_, after) = send_json(&app, "GET", "/api/harnesses/status", None).await;
+        assert_eq!(harness(&after, "claude")["auth_state"], "authenticated");
+    }
+
+    /// `(event, data)` frames of an Ask stream, up to and including `done` or `error`.
+    async fn read_ask_stream(app: &Router, body: serde_json::Value) -> Vec<(String, serde_json::Value)> {
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/ask")
+            .header("host", "127.0.0.1:47821")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+        let mut stream = resp.into_body().into_data_stream();
+        let (mut buf, mut out) = (String::new(), Vec::new());
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(30), stream.next())
+                .await
+                .expect("ask event within 30s")
+                .expect("stream open")
+                .unwrap();
+            buf.push_str(std::str::from_utf8(&chunk).unwrap());
+            while let Some(end) = buf.find("\n\n") {
+                let frame: String = buf.drain(..end + 2).collect();
+                let field = |name: &str| frame.lines().find_map(|l| l.strip_prefix(name)).map(str::to_string);
+                if let (Some(kind), Some(data)) = (field("event: "), field("data: ")) {
+                    let done = kind == "done" || kind == "error";
+                    out.push((kind, serde_json::from_str(&data).unwrap()));
+                    if done {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_streams_grounded_sources_then_the_answer() {
+        let bin = TempDir::new().unwrap();
+        mock_claude_cli(bin.path(), bin.path());
+        std::fs::write(bin.path().join("logged_in"), "").unwrap();
+        let (_tmp, app, _paths, _st) = bridge_app(bin.path(), None);
+        let save = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let (st, item) = send_json(&app, "POST", "/api/capture", Some(body)).await;
+                assert_eq!(st, StatusCode::OK, "{item}");
+                item["frontmatter"]["id"].as_str().unwrap().to_string()
+            }
+        };
+        let pricing = save(serde_json::json!({"content": "Pricing grid with three tiers", "intent": "pricing", "space": "building", "skip_enrich": true})).await;
+        let hook = save(serde_json::json!({
+            "content": "Cold open hook: start on motion", "intent": "hooks", "space": "video-editing", "skip_enrich": true,
+            "links": [{"target": pricing, "reason": "same pattern"}]
+        }))
+        .await;
+
+        let events = read_ask_stream(&app, serde_json::json!({"query": "cold open hook"})).await;
+        let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(kinds, ["sources", "delta", "delta", "done"], "{events:?}");
+        let sources = &events[0].1;
+        assert_eq!(sources["type"], "sources");
+        assert_eq!((sources["harness"].as_str(), sources["protocol"].as_str()), (Some("claude"), Some("claude_cli")));
+        let ids: Vec<&str> = sources["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, [hook.as_str(), pricing.as_str()], "search hit first, then its 1-hop linked neighbor");
+        let text: String = events.iter().filter(|(k, _)| k == "delta").map(|(_, v)| v["text"].as_str().unwrap()).collect();
+        assert_eq!(text, "Open on \n\nmotion [1].");
+        assert_eq!(events[3].1["full_text"], text.as_str());
+        assert_eq!(events[3].1["harness"], "claude");
+        let prompt = std::fs::read_to_string(bin.path().join("prompt.txt")).unwrap();
+        assert!(prompt.contains("Question: cold open hook") && prompt.contains(&hook) && prompt.contains(&pricing));
+
+        // Explicit captures (by prefix) replace the search; links still pull in neighbors.
+        let events = read_ask_stream(&app, serde_json::json!({"query": "summarize", "capture_ids": [&pricing[..12], pricing]})).await;
+        let ids: Vec<&str> = events[0].1["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, [pricing.as_str(), hook.as_str()], "deduplicated, incoming link included");
+
+        let (st, _) = send_json(&app, "POST", "/api/ask", Some(serde_json::json!({"query": "   "}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, err) = send_json(&app, "POST", "/api/ask", Some(serde_json::json!({"query": "q", "harness": "nope"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        let (st, _) = send_json(&app, "POST", "/api/ask", Some(serde_json::json!({"query": "q", "harness": "codex"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "codex is not installed");
+        let (st, _) = send_json(&app, "POST", "/api/ask", Some(serde_json::json!({"query": "q", "capture_ids": ["NOPE"]}))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[derive(Clone, Default)]
+    struct T3Calls(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+    /// A T3 Code MCP endpoint whose `t3_thread_create` always returns thread `thr_1`.
+    async fn spawn_t3_mock() -> (String, T3Calls) {
+        async fn mcp(State(calls): State<T3Calls>, Json(req): Json<serde_json::Value>) -> Response {
+            let result = match req["method"].as_str().unwrap_or("") {
+                "initialize" => serde_json::json!({"protocolVersion": "2024-11-05", "serverInfo": {"name": "t3", "version": "1.0"}}),
+                "tools/list" => serde_json::json!({"tools": [{"name": "t3_thread_create", "inputSchema": {"properties": {"title": {}, "prompt": {}, "projectId": {}}}}]}),
+                "tools/call" => {
+                    calls.0.lock().unwrap().push(req["params"].clone());
+                    serde_json::json!({"structuredContent": {"threadId": "thr_1", "threadUrl": "t3code://thread/thr_1"}})
+                }
+                _ => return StatusCode::ACCEPTED.into_response(),
+            };
+            Json(serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})).into_response()
+        }
+        let calls = T3Calls::default();
+        let app = Router::new().route("/mcp", post(mcp)).with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, calls)
+    }
+
+    #[tokio::test]
+    async fn handoff_to_t3_records_the_thread_once_per_capture() {
+        let (t3_url, calls) = spawn_t3_mock().await;
+        let bin = TempDir::new().unwrap();
+        let (_tmp, app, paths, st) = bridge_app(bin.path(), Some(t3_url));
+        let mut ids = Vec::new();
+        for content in ["Agent memory design", "Vector index notes"] {
+            let (code, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({"content": content, "intent": "research", "skip_enrich": true}))).await;
+            assert_eq!(code, StatusCode::OK);
+            ids.push(item["frontmatter"]["id"].as_str().unwrap().to_string());
+        }
+        let (mut events, _) = st.events.subscribe_with_revision();
+
+        let body = serde_json::json!({"capture_ids": [&ids[0][..12], ids[1], ids[0]], "instruction": "Prototype this", "project_id": "p1"});
+        let (code, resp) = send_json(&app, "POST", "/api/handoff", Some(body.clone())).await;
+        assert_eq!(code, StatusCode::OK, "{resp}");
+        assert_eq!(resp["harness"], "t3-code");
+        assert_eq!(resp["launched"], true);
+        assert_eq!(resp["thread_id"], "thr_1");
+        assert_eq!(resp["thread_url"], "t3code://thread/thr_1");
+        assert_eq!(resp["handoffs_recorded"], 2);
+        assert!(resp["prompt"].as_str().unwrap().contains(&ids[1]));
+        let sent = calls.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["arguments"]["projectId"], "p1");
+
+        for id in &ids {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            assert_eq!((ev.kind, ev.id.as_deref()), (DaemonEventKind::CaptureUpdated, Some(id.as_str())));
+            let (_, item) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
+            let handoffs = item["frontmatter"]["handoffs"].as_array().unwrap();
+            assert_eq!(handoffs.len(), 1);
+            assert_eq!((handoffs[0]["harness"].as_str(), handoffs[0]["thread_id"].as_str()), (Some("t3-code"), Some("thr_1")));
+            let markdown = std::fs::read_to_string(paths.root.join(item["rel_path"].as_str().unwrap())).unwrap();
+            assert!(markdown.contains("handoffs:") && markdown.contains("thr_1"));
+            let indexed = BrainIndex::open(&paths.index_db).unwrap().handoffs(id).unwrap();
+            assert_eq!(indexed.len(), 1);
+            assert_eq!(indexed[0].thread_url.as_deref(), Some("t3code://thread/thr_1"));
+        }
+
+        // Handing off to the same thread again records nothing new.
+        let (_, again) = send_json(&app, "POST", "/api/handoff", Some(body)).await;
+        assert_eq!(again["handoffs_recorded"], 0);
+        assert_eq!(BrainIndex::open(&paths.index_db).unwrap().handoffs(&ids[0]).unwrap().len(), 1);
+
+        let bad = [
+            (serde_json::json!({"capture_ids": [], "instruction": "x"}), StatusCode::BAD_REQUEST),
+            (serde_json::json!({"capture_ids": [ids[0]], "instruction": "  "}), StatusCode::BAD_REQUEST),
+            (serde_json::json!({"capture_ids": ["NOPE"], "instruction": "x"}), StatusCode::NOT_FOUND),
+            (serde_json::json!({"capture_ids": [ids[0]], "instruction": "x", "harness": "claude"}), StatusCode::BAD_REQUEST),
+        ];
+        for (body, want) in bad {
+            let (code, err) = send_json(&app, "POST", "/api/handoff", Some(body.clone())).await;
+            assert_eq!(code, want, "{body} -> {err}");
+        }
+    }
+
+    async fn spawn_sync_server() -> (TempDir, String) {
+        let dir = TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = engram_server::build_state_from_env(dir.path().to_path_buf(), base.clone()).await.unwrap();
+        let router = engram_server::build_router(state);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (dir, base)
+    }
+
+    #[tokio::test]
+    async fn sync_register_unlocks_the_key_and_runs_a_first_sync() {
+        let (_server_dir, base) = spawn_sync_server().await;
+        let (_tmp, paths) = {
+            let tmp = TempDir::new().unwrap();
+            let cfg = init_vault(tmp.path(), vec![]).unwrap();
+            (tmp, VaultPaths::from_root(&cfg.vault_dir))
+        };
+        let state = test_state(paths.root.clone(), None);
+        let app = build_app(state.clone());
+        let (_, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({"content": "Synced from the app", "intent": "sync", "skip_enrich": true}))).await;
+        let rel_path = item["rel_path"].as_str().unwrap().to_string();
+
+        let passphrase = "correct horse battery staple";
+        let (code, bytes, _) = send(&app, "POST", "/api/sync/register", Some(serde_json::json!({"server_url": format!("{base}/"), "passphrase": passphrase}))).await;
+        let raw = String::from_utf8(bytes).unwrap();
+        assert_eq!(code, StatusCode::OK, "{raw}");
+        let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let cfg = engram_core::load_config(&paths).unwrap();
+        assert_eq!(resp["synced"], true);
+        assert!(resp["warning"].is_null());
+        assert_eq!(resp["server_url"], base.as_str());
+        assert_eq!(resp["device_id"], cfg.device_id.as_str());
+        assert_eq!(resp["vault_id"], cfg.sync.vault_id.as_deref().unwrap());
+        assert!(resp["latest_rev"].is_i64(), "pushes do not advance the pull cursor, so 0 is fine");
+        let token = cfg.sync.auth_token.clone().unwrap();
+        assert!(!raw.contains(passphrase) && !raw.contains(&token), "no secrets in the response");
+        assert!(!std::fs::read_to_string(&paths.config_file).unwrap().contains(passphrase));
+        assert!(state.vault_key.lock().await.is_some(), "key unlocked in memory");
+        let (_, status) = send_json(&app, "GET", "/api/status", None).await;
+        assert_eq!(status["sync"]["pending_changes"], 0, "{status}");
+
+        // A second device with the same passphrase decrypts what the first sync pushed.
+        let other = TempDir::new().unwrap();
+        let mut cfg_b = init_vault(other.path(), vec![]).unwrap();
+        let paths_b = VaultPaths::from_root(other.path());
+        let engine_b = SyncEngine::new(paths_b.clone());
+        let reg_b = engine_b.register_device(&mut cfg_b, &base, cfg.sync.vault_id.clone()).await.unwrap();
+        let key_b = VaultKey::derive_from_passphrase(passphrase, &reg_b.key_salt_b64).unwrap();
+        engine_b.sync_once(&cfg_b, &key_b).await.unwrap();
+        assert!(std::fs::read_to_string(paths_b.root.join(&rel_path)).unwrap().contains("Synced from the app"));
+
+        for (body, needle) in [
+            (serde_json::json!({"server_url": "file:///etc/passwd", "passphrase": "p"}), "http or https"),
+            (serde_json::json!({"server_url": "http://user:hunter2@127.0.0.1:1/", "passphrase": "p"}), "credentials"),
+            (serde_json::json!({"server_url": base, "passphrase": "   "}), "passphrase is required"),
+        ] {
+            let (code, err) = send_json(&app, "POST", "/api/sync/register", Some(body)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            let msg = err["error"].as_str().unwrap();
+            assert!(msg.contains(needle) && !msg.contains("hunter2"), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_register_reports_a_failed_first_sync_as_a_warning() {
+        async fn register(Json(req): Json<engram_protocol::RegisterDeviceRequest>) -> Json<engram_protocol::RegisterDeviceResponse> {
+            Json(engram_protocol::RegisterDeviceResponse {
+                auth_token: "tok-should-not-leak".into(),
+                vault_id: req.vault_id,
+                key_salt_b64: req.key_salt_b64,
+                latest_rev: 7,
+            })
+        }
+        let app = Router::new()
+            .route("/v1/devices/register", post(register))
+            .route("/v1/sync/changes", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (_tmp, daemon, _paths) = test_app();
+        let (code, bytes, _) = send(&daemon, "POST", "/api/sync/register", Some(serde_json::json!({"server_url": base, "vault_id": "v1", "passphrase": "pw-should-not-leak"}))).await;
+        let raw = String::from_utf8(bytes).unwrap();
+        assert_eq!(code, StatusCode::OK, "{raw}");
+        let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(resp["synced"], false);
+        assert_eq!(resp["vault_id"], "v1");
+        assert_eq!(resp["latest_rev"], 7);
+        assert!(resp["warning"].as_str().unwrap().contains("first sync failed"));
+        assert!(!raw.contains("tok-should-not-leak") && !raw.contains("pw-should-not-leak"));
     }
 }

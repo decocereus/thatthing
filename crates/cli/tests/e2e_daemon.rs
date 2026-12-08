@@ -1429,3 +1429,170 @@ async fn live_daemon_decisions_route_screenshots_and_connect_areas() {
     let (status, _) = post_json(&http, format!("{base}/api/captures/NOPE/analyze"), json!({})).await;
     assert_eq!(status, 404);
 }
+
+// ---------------------------------------------------------------------------
+// Agent bridge (harness status, BYOS Ask, T3 Code handoff) and in-app sync onboarding
+// ---------------------------------------------------------------------------
+
+/// Write an executable via `cp`, so no write handle of this process can leak into a child
+/// forked concurrently (exec would fail with ETXTBSY).
+fn write_exec(dir: &Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let src = dir.join(format!(".{name}.src"));
+    std::fs::write(&src, body).expect("write script source");
+    assert!(Command::new("/bin/cp").arg(&src).arg(dir.join(name)).status().expect("cp").success());
+    std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// A T3 Code MCP endpoint whose `t3_thread_create` returns thread `thr_live`.
+async fn spawn_t3_stub() -> String {
+    async fn mcp(axum::Json(req): axum::Json<Value>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let result = match req["method"].as_str().unwrap_or("") {
+            "initialize" => json!({"protocolVersion": "2024-11-05", "serverInfo": {"name": "t3", "version": "1.0"}}),
+            "tools/list" => json!({"tools": [{"name": "t3_thread_create", "inputSchema": {"properties": {"title": {}, "prompt": {}}}}]}),
+            "tools/call" => json!({"content": [{"type": "text", "text": "{\"threadId\":\"thr_live\",\"threadUrl\":\"t3code://thread/thr_live\"}"}]}),
+            _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+        };
+        axum::Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result})).into_response()
+    }
+    let app = axum::Router::new().route("/mcp", axum::routing::post(mcp));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind t3 stub");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("t3 stub") });
+    url
+}
+
+/// Read `POST /api/ask` server-sent events until `done` or `error`.
+async fn ask_events(base: &str, body: Value) -> Vec<(String, Value)> {
+    let mut resp = reqwest::Client::new()
+        .post(format!("{base}/api/ask"))
+        .json(&body)
+        .send()
+        .await
+        .expect("ask request");
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    let (mut buf, mut out) = (String::new(), Vec::new());
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
+            .await
+            .expect("ask event within 30s")
+            .expect("read ask stream")
+            .expect("ask stream ended before done");
+        buf.push_str(std::str::from_utf8(&chunk).expect("utf-8"));
+        while let Some(end) = buf.find("\n\n") {
+            let frame: String = buf.drain(..end + 2).collect();
+            let field = |name: &str| frame.lines().find_map(|l| l.strip_prefix(name)).map(str::to_string);
+            if let (Some(kind), Some(data)) = (field("event: "), field("data: ")) {
+                let last = kind == "done" || kind == "error";
+                out.push((kind, serde_json::from_str(&data).expect("ask data is JSON")));
+                if last {
+                    return out;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_daemon_agent_bridge_handoff_and_sync_register() {
+    let vault = TempDir::new().expect("vault");
+    let bin = TempDir::new().expect("harness bin");
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("client");
+
+    // Freshly written scripts can take seconds on first exec while macOS scans them.
+    let mut cfg = engram_core::init_vault(vault.path(), vec![]).expect("init vault");
+    cfg.agent_bridge.probe_timeout_secs = 15;
+    engram_core::save_config(&engram_core::VaultPaths::from_root(vault.path()), &cfg).expect("save config");
+
+    let state = bin.path().display().to_string();
+    write_exec(
+        bin.path(),
+        "claude",
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  --version) echo "2.1.0 (Claude Code)" ;;
+  auth) if [ -f "{state}/logged_in" ]; then echo '{{"loggedIn": true}}'; else echo '{{"loggedIn": false}}'; exit 1; fi ;;
+  -p)
+    cat > /dev/null
+    echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Start on motion."}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"Start on motion."}}' ;;
+esac
+"#
+        ),
+    );
+    let t3_url = spawn_t3_stub().await;
+    let search_path = bin.path().to_str().expect("utf-8 path").to_string();
+    let (_guard, base) = start_daemon_with_env(
+        vault.path(),
+        &http,
+        &[("ENGRAM_HARNESS_SEARCH_PATH", search_path.as_str()), ("ENGRAM_T3_MCP_URL", t3_url.as_str())],
+    )
+    .await;
+
+    // 1. Harness status: only the pinned search path counts, so host CLIs never leak in.
+    let (status, all) = get_json(&http, format!("{base}/api/harnesses/status")).await;
+    assert_eq!(status, 200, "{all}");
+    let find = |all: &Value, id: &str| all.as_array().unwrap().iter().find(|h| h["id"] == id).cloned().unwrap();
+    assert_eq!(find(&all, "claude")["installed"], true);
+    assert_eq!(find(&all, "claude")["auth_state"], "unauthenticated");
+    assert_eq!(find(&all, "codex")["installed"], false);
+    assert_eq!(find(&all, "t3-code")["auth_state"], "authenticated");
+
+    std::fs::write(bin.path().join("logged_in"), "").expect("sign in");
+    let (status, all) = post_json(&http, format!("{base}/api/harnesses/recheck"), json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(find(&all, "claude")["auth_state"], "authenticated");
+
+    // 2. Ask: sources (search hit + linked neighbor), then the streamed answer.
+    let (_, neighbor) = post_json(&http, format!("{base}/api/capture"), json!({"content": "Pricing grid with tiers", "intent": "pricing", "skip_enrich": true})).await;
+    let neighbor = neighbor["frontmatter"]["id"].as_str().expect("id").to_string();
+    let (_, hook) = post_json(
+        &http,
+        format!("{base}/api/capture"),
+        json!({"content": "Cold open hook on motion", "intent": "hooks", "skip_enrich": true, "links": [{"target": neighbor}]}),
+    )
+    .await;
+    let hook = hook["frontmatter"]["id"].as_str().expect("id").to_string();
+    let events = ask_events(&base, json!({"query": "cold open hook"})).await;
+    let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["sources", "delta", "done"], "{events:?}");
+    let ids: Vec<&str> = events[0].1["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [hook.as_str(), neighbor.as_str()]);
+    assert_eq!(events[2].1["full_text"], "Start on motion.");
+
+    // 3. Handoff goes to T3 Code (configured through the environment) and is recorded.
+    let (status, resp) = post_json(&http, format!("{base}/api/handoff"), json!({"capture_ids": [hook], "instruction": "Build a demo"})).await;
+    assert_eq!(status, 200, "{resp}");
+    assert_eq!((resp["harness"].as_str(), resp["launched"].as_bool()), (Some("t3-code"), Some(true)));
+    assert_eq!(resp["thread_id"], "thr_live");
+    assert_eq!(resp["handoffs_recorded"], 1);
+    let item = get_capture(&http, &base, &hook).await;
+    assert_eq!(item["frontmatter"]["handoffs"][0]["thread_url"], "t3code://thread/thr_live");
+
+    // 4. In-app sync onboarding against a real sync server.
+    let server_dir = TempDir::new().expect("server dir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind sync server");
+    let sync_base = format!("http://{}", listener.local_addr().expect("addr"));
+    let server_state = engram_server::build_state_from_env(server_dir.path().to_path_buf(), sync_base.clone())
+        .await
+        .expect("sync server state");
+    let router = engram_server::build_router(server_state);
+    tokio::spawn(async move { axum::serve(listener, router).await.expect("sync server") });
+    let resp = http
+        .post(format!("{base}/api/sync/register"))
+        .json(&json!({"server_url": sync_base, "passphrase": "live passphrase"}))
+        .send()
+        .await
+        .expect("register");
+    assert_eq!(resp.status(), 200);
+    let raw = resp.text().await.expect("body");
+    assert!(!raw.contains("live passphrase"));
+    let reg: Value = serde_json::from_str(&raw).expect("json");
+    assert_eq!(reg["synced"], true, "{reg}");
+    let (_, status) = get_json(&http, format!("{base}/api/status")).await;
+    assert_eq!(status["sync"]["enabled"], true);
+    assert_eq!(status["sync"]["pending_changes"], 0, "{status}");
+}

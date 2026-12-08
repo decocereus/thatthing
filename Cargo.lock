@@ -580,6 +580,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-agent-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "dirs",
+ "engram-protocol",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "engram-cli"
 version = "0.1.0"
 dependencies = [
@@ -589,11 +610,13 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "engram-agent-bridge",
  "engram-core",
  "engram-crypto",
  "engram-index",
  "engram-mcp",
  "engram-protocol",
+ "engram-server",
  "engram-sync",
  "futures-util",
  "notify-debouncer-mini",

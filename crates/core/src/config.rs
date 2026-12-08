@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use engram_crypto::VaultKey;
 use engram_protocol::{
-    ClassifierConfig, EngramConfig, HarnessConfig, SourceMountConfig, SpaceDef, SyncConfig,
+    AgentBridgeConfig, ClassifierConfig, EngramConfig, HarnessConfig, SourceMountConfig, SpaceDef, SyncConfig,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -182,6 +182,7 @@ pub fn init_vault(vault_root: impl AsRef<Path>, mounts: Vec<SourceMountConfig>) 
         },
         embeddings: Default::default(),
         mcp_http_token: None,
+        agent_bridge: AgentBridgeConfig::default(),
     };
 
     save_config(&paths, &cfg)?;
@@ -217,7 +218,77 @@ pub fn load_or_init_config(vault_root: impl AsRef<Path>) -> Result<(VaultPaths, 
 pub fn save_config(paths: &VaultPaths, cfg: &EngramConfig) -> Result<()> {
     paths.ensure_dirs()?;
     let serialized = toml::to_string_pretty(cfg)?;
-    fs::write(&paths.config_file, serialized)
-        .with_context(|| format!("failed to write {}", paths.config_file.display()))?;
+    let parent = paths
+        .config_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".engram.toml.tmp.{}.{}", std::process::id(), seq));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("failed to create temp config {}", tmp.display()))?;
+        if let Err(e) = f.write_all(serialized.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("failed to write {}", paths.config_file.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(e) = fs::write(&tmp, serialized.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("failed to write {}", paths.config_file.display()));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, &paths.config_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to replace {}", paths.config_file.display()));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_writes_agent_bridge_defaults_and_legacy_configs_still_load() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        assert_eq!(cfg.agent_bridge, AgentBridgeConfig::default());
+        let paths = VaultPaths::from_root(tmp.path());
+        let raw = fs::read_to_string(&paths.config_file).unwrap();
+        assert!(raw.contains("[agent_bridge]"), "{raw}");
+        assert!(raw.contains("ask_timeout_secs = 120"));
+        assert!(!raw.contains("default_harness"), "unset options are omitted");
+        assert_eq!(load_config(&paths).unwrap().agent_bridge, AgentBridgeConfig::default());
+
+        // A config written before `[agent_bridge]` existed.
+        let legacy: String = raw.split("[agent_bridge]").next().unwrap().to_string();
+        let legacy = legacy
+            .lines()
+            .filter(|l| !l.starts_with("ask_timeout_secs") && !l.starts_with("probe_timeout_secs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&paths.config_file, legacy).unwrap();
+        let loaded = load_config(&paths).unwrap();
+        assert_eq!(loaded.agent_bridge.ask_timeout_secs, 120);
+        assert_eq!(loaded.device_id, cfg.device_id);
+
+        fs::write(
+            &paths.config_file,
+            format!("{}\n[agent_bridge]\ndefault_harness = \"codex\"\n", fs::read_to_string(&paths.config_file).unwrap()),
+        )
+        .unwrap();
+        let partial = load_config(&paths).unwrap();
+        assert_eq!(partial.agent_bridge.default_harness.as_deref(), Some("codex"));
+        assert_eq!(partial.agent_bridge.probe_timeout_secs, 5);
+    }
 }
