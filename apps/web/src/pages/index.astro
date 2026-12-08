@@ -1,0 +1,244 @@
+---
+import "../styles/index.css"
+import BrainGrowth from "../components/BrainGrowth.astro"
+import CaptureDemo from "../components/CaptureDemo.astro"
+import Chip from "../components/Chip.astro"
+import HeroShot from "../components/HeroShot.astro"
+import Icon from "../components/Icon.astro"
+import Mark from "../components/Mark.astro"
+
+// The marketing page, in page order. Three parts move (HeroShot, CaptureDemo,
+// BrainGrowth) and bring their own small scripts. Everything else is static.
+//
+// Sentences with chips in them are written on one line each: a line break in
+// the markup would put a space before the punctuation.
+
+// Where the page's links go. The site is one page for now, so the ones to
+// pages that don't exist yet all point at the top.
+const links = {
+  download: "#download",
+  how: "#how",
+  product: "#product",
+  privacy: "#privacy",
+  docs: "#",
+  changelog: "#",
+  mcp: "#",
+  contact: "#"
+}
+
+const agents = ["Claude Code", "Codex", "Cursor", "T3 Code", "Windsurf", "OpenCode"]
+// A dot stands for an agent. They grow down the list, like the mark's.
+const dotSize = (index: number) => {
+  const size = Math.round(7 + index * 2.2)
+  return `width:${size}px;height:${size}px`
+}
+
+const steps = [
+  { time: "1:04 am", title: "Capture", text: "Press ⌥ Space anywhere and type. One line is enough." },
+  {
+    time: "1:04 am",
+    title: "It files itself",
+    text: "Engram works out where it goes, and what it connects to. You never sort anything."
+  },
+  {
+    time: "9:14 am",
+    title: "Pick it up",
+    text: "Open any agent the next day and mention it. Your saves are already there."
+  }
+]
+
+const privacy = [
+  ["Plain Markdown", "Every save is a file in a folder you choose. Open it. Move it. Back it up."],
+  ["Encrypted sync", "Pair a phone or a second Mac. Everything is encrypted before it leaves a device."],
+  ["Search stays local", "Your saves are indexed on your Mac, so finding things works offline."]
+]
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#1e1e1e" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+    <title>Engram: everything you saved, ready when your agent is.</title>
+    <meta
+      name="description"
+      content="Engram catches thoughts, links and screenshots the second you have them, then hands them to whichever agent you open next."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <!-- Sections fade in as they scroll into view. The class goes on before
+         first paint, so the page never flashes, and a browser without
+         scripts shows everything. -->
+    <script is:inline>
+      if ("IntersectionObserver" in window && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        document.documentElement.classList.add("anim")
+      }
+    </script>
+  </head>
+  <body>
+    <!-- `d` is the app's base class. The page shares its reset and controls. -->
+    <div class="d ws">
+      <nav class="x-nav" aria-label="Main">
+        <a class="bn" href="#top"><Mark size={26} />Engram</a>
+        <a class="nl" href={links.product}>Product</a>
+        <a class="nl" href={links.how}>How it works</a>
+        <a class="nl" href={links.privacy}>Privacy</a>
+        <a class="nl" href={links.changelog}>Changelog</a>
+        <span class="sp"></span>
+        <a class="nl" href={links.docs}>Docs</a>
+        <a class="btn s" href={links.download}>Download</a>
+      </nav>
+
+      <main>
+        <header class="b-hero" id="top">
+          <h1 class="b-h1 rv">Everything you saved,<br /><em>ready when your agent is.</em></h1>
+          <p class="b-sub rv" style="--dl:.08s">Engram catches thoughts, links and screenshots the second you have them, then hands them to whichever agent you open next.</p>
+          <div class="rv" style="--dl:.16s">
+            <div class="x-cta">
+              <a class="btn" href={links.download}>Download for Mac</a>
+              <a class="ln" href={links.how}>See how it works<Icon name="right" /></a>
+            </div>
+            <p class="x-fine">Local-first. Plain Markdown on your Mac.</p>
+          </div>
+          <div class="rv" style="--dl:.24s"><HeroShot /></div>
+        </header>
+
+        <div class="b-rule" role="presentation"></div>
+
+        <section id="product">
+          <div class="b-say">
+            <p class="rv">Save a thought <Chip after="."><Mark size={30} />once</Chip></p>
+            <p class="rv" style="--dl:.1s">It’s already in <Chip after=","><i style={dotSize(0)}></i>Claude Code</Chip> <Chip after=","><i style={dotSize(1)}></i>Codex</Chip> <Chip><i style={dotSize(2)}></i>Cursor</Chip></p>
+            <p class="dim rv" style="--dl:.2s">and anything else that speaks <Chip after=".">MCP</Chip></p>
+          </div>
+          <ul class="b-names rv">
+            {agents.map((agent, index) => <li><i style={dotSize(index)}></i>{agent}</li>)}
+          </ul>
+        </section>
+
+        <div class="b-rule" role="presentation"></div>
+
+        <section class="b-sec" id="how">
+          <h2 class="b-h2 rv">Tonight’s thought.<br /><em>Tomorrow’s thread.</em></h2>
+          <ol class="b-time">
+            {steps.map((step, index) => (
+              <li class="rv" style={`--dl:${index * .12}s`}>
+                <div class="vis" aria-hidden="true">
+                  {index === 0 && (
+                    <div class="v-capp">
+                      <div class="capp">
+                        <div class="t"><Mark size={22} /><span>credits run backwards<span class="caret"></span></span></div>
+                        <div class="f"><span><kbd>↵</kbd>&nbsp; Save</span><span class="sp"></span><span class="row tight"><i class="dot a0"></i>Spring Film</span></div>
+                      </div>
+                    </div>
+                  )}
+                  {index === 1 && (
+                    <div class="v-item">
+                      <div class="lbl row tight"><Icon name="note" />Note · 1:04 am</div>
+                      <div class="ti">what if the credits run backwards</div>
+                      <div class="ln"><i class="dot a0"></i>Filed under Spring Film</div>
+                      <div class="ln"><Icon name="link" tone="mu3" />Connected to “the sound of the room”</div>
+                    </div>
+                  )}
+                  {index === 2 && (
+                    <div class="v-mono"><b>&gt; pick up last night’s film ideas</b><br /><span class="a">● engram</span> brain_search “film”<br />{" 1  "}<b>the sound of the room</b><br />{" 2  "}<b>credits run backwards</b></div>
+                  )}
+                </div>
+                <div class="tk">
+                  <small>{step.time}</small>
+                  <h3>{step.title}</h3>
+                  <p>{step.text}</p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <div class="b-rule" role="presentation"></div>
+
+        <section class="b-sec">
+          <h2 class="b-h2 rv">Two seconds,<br /><em>then back to what you were doing.</em></h2>
+          <p class="b-lead rv">Press <kbd>⌥ Space</kbd> from anywhere. Engram guesses where the thought goes while you type, saves it and gets out of the way.</p>
+          <div class="rv"><CaptureDemo /></div>
+          <div class="b-say">
+            <p class="rv">Type a <Chip after=","><Icon name="note" />thought</Chip> paste a <Chip after=","><Icon name="link" />link</Chip></p>
+            <p class="rv" style="--dl:.1s">drop a <Chip after="."><Icon name="image" />screenshot</Chip> <span class="dim">Or just <Chip after="."><Icon name="voice" />say it</Chip></span></p>
+          </div>
+        </section>
+
+        <div class="b-rule" role="presentation"></div>
+
+        <section class="b-sec b-brain">
+          <h2 class="b-h2 rv">A brain that fills in<br /><em>as you go.</em></h2>
+          <p class="b-lead rv">Every save is a dot. Related saves gather into areas, and the links between them show up on their own.</p>
+          <div class="rv"><BrainGrowth /></div>
+        </section>
+
+        <div class="b-rule" role="presentation"></div>
+
+        <section class="b-sec">
+          <h2 class="b-h2 rv">It remembers<br /><em>why you saved it.</em></h2>
+          <p class="b-lead rv">Engram fills in the context for every save. Here’s one.</p>
+          <div class="b-save rv">
+            <div class="hd">
+              <span class="lbl">Article · 8 min read · saved yesterday</span>
+              <h3>Storytelling in thirty seconds</h3>
+            </div>
+            <dl>
+              <div class="rw">
+                <dt>Why you saved it</dt>
+                <dd>For the Instagram series. You wanted a tighter way to open each reel.</dd>
+                <dd><small>Written for you when you save. Edit it any time.</small></dd>
+              </div>
+              <div class="rw">
+                <dt>Connected to</dt>
+                <dd><span>Reel 04 script draft</span><span>Hooks that worked in March</span></dd>
+                <dd><small>The drafts, notes and projects it belongs with.</small></dd>
+              </div>
+              <div class="rw">
+                <dt>Agent activity</dt>
+                <dd><span class="acc"><i></i>Claude Code read this, today 9:14</span></dd>
+                <dd><small>Which agent used it, and when.</small></dd>
+              </div>
+            </dl>
+          </div>
+        </section>
+
+        <div class="b-rule" role="presentation"></div>
+
+        <section class="b-sec" id="privacy">
+          <h2 class="b-h2 rv">Your files.<br /><em>Your Mac.</em></h2>
+          <dl class="b-list rv">
+            {privacy.map(([title, text]) => <div><dt>{title}</dt><dd>{text}</dd></div>)}
+          </dl>
+        </section>
+
+        <div class="b-rule" role="presentation"></div>
+      </main>
+
+      <footer class="b-end" id="download">
+        <h2 class="b-h1 rv">Have the thought now.<br /><em>Deal with it tomorrow.</em></h2>
+        <div class="x-cta">
+          <a class="btn" href={links.download}>Download for Mac</a>
+          <a class="ln" href={links.docs}>Read the docs<Icon name="right" /></a>
+        </div>
+        <p class="x-fine">Stable and nightly builds.</p>
+        <ul class="b-links">
+          <li><a href={links.docs}>Docs</a></li>
+          <li><a href={links.changelog}>Changelog</a></li>
+          <li><a href={links.mcp}>MCP setup</a></li>
+          <li><a href={links.privacy}>Privacy</a></li>
+          <li><a href={links.contact}>Contact</a></li>
+          <li>© 2026 Engram</li>
+        </ul>
+        <div class="b-word" aria-hidden="true">Engram</div>
+      </footer>
+    </div>
+
+    <script>
+      import { initReveal } from "../scripts/reveal.ts"
+      initReveal()
+    </script>
+  </body>
+</html>

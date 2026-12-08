@@ -1,0 +1,27 @@
+---
+import AskScreen from "./AskScreen.astro"
+import BrainScreen from "./BrainScreen.astro"
+import LibraryScreen from "./LibraryScreen.astro"
+
+// The app window under the headline, and the tabs that switch its screen.
+const screens = [
+  { label: "Ask your saves", Screen: AskScreen },
+  { label: "See the brain", Screen: BrainScreen },
+  { label: "Browse the library", Screen: LibraryScreen }
+]
+---
+<div class="b-stage" data-hero>
+  <div class="b-tabs" role="tablist" aria-label="App screens">
+    {screens.map((screen, index) => (
+      <button class:list={[index === 0 && "on"]} type="button" role="tab" aria-selected={index === 0 ? "true" : "false"}>{screen.label}</button>
+    ))}
+  </div>
+  <div class="b-shot">
+    {screens.map(({ Screen }, index) => <div class:list={["scr", index === 0 && "on"]}><Screen /></div>)}
+  </div>
+</div>
+
+<script>
+  import { initHero } from "../scripts/hero.ts"
+  document.querySelectorAll<HTMLElement>("[data-hero]").forEach(initHero)
+</script>

@@ -36,7 +36,8 @@ engram/
 │   ├── server/      # Axum sync server (local SQLite/blobs OR Neon Postgres + Cloudflare R2)
 │   └── cli/         # Single `engram` binary (CLI + MCP server + local HTTP daemon)
 ├── apps/
-│   └── macos/       # Native SwiftUI + AppKit app (⌥⌘E Capture HUD, ⌥⌘K Recall HUD, Reader)
+│   ├── macos/       # Native SwiftUI + AppKit app (⌥⌘E Capture HUD, ⌥⌘K Recall HUD, Reader)
+│   └── web/         # Marketing website (static Astro)
 └── scripts/
     └── build-macos-app.sh
 ```
