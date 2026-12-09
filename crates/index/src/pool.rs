@@ -77,7 +77,10 @@ impl BrainPool {
                 guard.index = BrainIndex::open(&self.db_path)?;
                 guard.identity = file_identity(&self.db_path);
                 // Drop stale reader handles pointing at the unlinked inode.
-                self.readers.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                self.readers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
             }
         }
         Ok(BrainWriteGuard { guard })
@@ -156,7 +159,11 @@ pub struct BrainReadGuard<'a> {
 impl Deref for BrainReadGuard<'_> {
     type Target = BrainIndex;
     fn deref(&self) -> &Self::Target {
-        &self.reader.as_ref().expect("reader present until drop").index
+        &self
+            .reader
+            .as_ref()
+            .expect("reader present until drop")
+            .index
     }
 }
 

@@ -1,29 +1,32 @@
 import XCTest
+
 @testable import EngramMac
 
 final class EngramMacTests: XCTestCase {
     func testAnswerParserPreservesTabsInFencesAndParsesPipeOptionalTables() {
         let md = """
-        ## Findings [1]
+            ## Findings [1]
 
-        Col A | Col B
-        --- | ---
-        foo | B\\|C
-        tail | D\\|
+            Col A | Col B
+            --- | ---
+            foo | B\\|C
+            tail | D\\|
 
-        ```makefile
-        build:
-        \tcargo test
-        ```
-        """
+            ```makefile
+            build:
+            \tcargo test
+            ```
+            """
         let blocks = AnswerParser.blocks(md)
         XCTAssertEqual(blocks.count, 3)
         XCTAssertEqual(blocks[0], .heading(level: 2, text: "Findings [1]"))
-        XCTAssertEqual(blocks[1], .table([
-            ["Col A", "Col B"],
-            ["foo", "B|C"],
-            ["tail", "D|"],
-        ]))
+        XCTAssertEqual(
+            blocks[1],
+            .table([
+                ["Col A", "Col B"],
+                ["foo", "B|C"],
+                ["tail", "D|"],
+            ]))
         XCTAssertEqual(blocks[2], .code(language: "makefile", text: "build:\n\tcargo test"))
     }
 
@@ -35,14 +38,14 @@ final class EngramMacTests: XCTestCase {
 
     func testActivityRowAndHarnessStatusDecoding() throws {
         let activityJSON = """
-        {
-          "capture_id": "01ABC",
-          "access_count": 4,
-          "agent_reads": 3,
-          "last_agent": "codex",
-          "agent_counts": { "claude-code": 2, "codex": 1 }
-        }
-        """.data(using: .utf8)!
+            {
+              "capture_id": "01ABC",
+              "access_count": 4,
+              "agent_reads": 3,
+              "last_agent": "codex",
+              "agent_counts": { "claude-code": 2, "codex": 1 }
+            }
+            """.data(using: .utf8)!
         let row = try JSONDecoder().decode(ActivityRow.self, from: activityJSON)
         XCTAssertEqual(row.captureID, "01ABC")
         XCTAssertEqual(row.agentReads, 3)
@@ -50,16 +53,16 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(row.agentCounts["codex"], 1)
 
         let harnessJSON = """
-        {
-          "id": "t3-code",
-          "name": "T3 Code",
-          "installed": true,
-          "auth_state": "unknown",
-          "auth_detail": "endpoint unreachable",
-          "supports_ask": false,
-          "supports_handoff": true
-        }
-        """.data(using: .utf8)!
+            {
+              "id": "t3-code",
+              "name": "T3 Code",
+              "installed": true,
+              "auth_state": "unknown",
+              "auth_detail": "endpoint unreachable",
+              "supports_ask": false,
+              "supports_handoff": true
+            }
+            """.data(using: .utf8)!
         let h = try JSONDecoder().decode(HarnessStatus.self, from: harnessJSON)
         XCTAssertEqual(h.id, "t3-code")
         XCTAssertEqual(h.authDetail, "endpoint unreachable")
@@ -110,19 +113,19 @@ final class EngramMacTests: XCTestCase {
 
     func testProfileResponseDecoding() throws {
         let json = """
-        {
-          "exists": true,
-          "path": "/Users/test/Engram/profile.md",
-          "updated_at": "2026-12-08T12:00:00Z",
-          "content": "# About Me\\n\\n## Focus & Projects\\n- Engram\\n",
-          "char_count": 43,
-          "word_count": 7,
-          "interview_prompt_version": "v1",
-          "interview_prompt": "Call brain_profile_get first.",
-          "harness_snippet": "Use brain_profile_get.",
-          "template": "# About Me\\n"
-        }
-        """.data(using: .utf8)!
+            {
+              "exists": true,
+              "path": "/Users/test/Engram/profile.md",
+              "updated_at": "2026-12-08T12:00:00Z",
+              "content": "# About Me\\n\\n## Focus & Projects\\n- Engram\\n",
+              "char_count": 43,
+              "word_count": 7,
+              "interview_prompt_version": "v1",
+              "interview_prompt": "Call brain_profile_get first.",
+              "harness_snippet": "Use brain_profile_get.",
+              "template": "# About Me\\n"
+            }
+            """.data(using: .utf8)!
         let profile = try JSONDecoder().decode(ProfileResponse.self, from: json)
         XCTAssertTrue(profile.exists)
         XCTAssertEqual(profile.wordCount, 7)
@@ -132,26 +135,26 @@ final class EngramMacTests: XCTestCase {
 
     func testSearchHitLastHandoffSamePageURLZeroRectSVGAndFractionalDates() throws {
         let hitJSON = """
-        {
-          "id": "01HIT",
-          "type": "article",
-          "title": "Latency Guide",
-          "space": "building",
-          "intent": "perf",
-          "tags": [],
-          "captured_at": "2026-12-08T12:00:00.123456Z",
-          "status": "active",
-          "pinned": false,
-          "score": 1.0,
-          "snippet": "",
-          "last_handoff": {
-            "harness": "t3-code",
-            "thread_id": "thr_9",
-            "thread_url": "t3code://thread/thr_9",
-            "started_at": "2026-12-08T12:05:00.987Z"
-          }
-        }
-        """.data(using: .utf8)!
+            {
+              "id": "01HIT",
+              "type": "article",
+              "title": "Latency Guide",
+              "space": "building",
+              "intent": "perf",
+              "tags": [],
+              "captured_at": "2026-12-08T12:00:00.123456Z",
+              "status": "active",
+              "pinned": false,
+              "score": 1.0,
+              "snippet": "",
+              "last_handoff": {
+                "harness": "t3-code",
+                "thread_id": "thr_9",
+                "thread_url": "t3code://thread/thr_9",
+                "started_at": "2026-12-08T12:05:00.987Z"
+              }
+            }
+            """.data(using: .utf8)!
         let hit = try JSONDecoder().decode(SearchHit.self, from: hitJSON)
         XCTAssertEqual(hit.lastHandoff?.harness, "t3-code")
         XCTAssertEqual(hit.lastHandoff?.threadID, "thr_9")
@@ -282,7 +285,8 @@ final class EngramMacTests: XCTestCase {
             .currentTabBrowser
         )
         XCTAssertEqual(
-            ContextGrabber.parseScriptDialect(sdefXML: #"<class-extension extends="document"><property name="URL" code="pURL"/></class-extension>"#),
+            ContextGrabber.parseScriptDialect(
+                sdefXML: #"<class-extension extends="document"><property name="URL" code="pURL"/></class-extension>"#),
             .documentUrlBrowser
         )
         XCTAssertEqual(ContextGrabber.parseScriptDialect(sdefXML: #"<class name="window"/>"#), .none)
@@ -309,8 +313,10 @@ final class EngramMacTests: XCTestCase {
         XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 0, width: 0, height: 0), windowFrame: window))
         XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 0, width: 40, height: 40), windowFrame: window))
         XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: -2000, y: 0, width: 1200, height: 800), windowFrame: window))
-        let sidebarScore = ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 50, width: 300, height: 800), windowFrame: window) ?? 0
-        let mainScore = ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 300, y: 50, width: 1100, height: 850), windowFrame: window) ?? 0
+        let sidebarScore =
+            ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 50, width: 300, height: 800), windowFrame: window) ?? 0
+        let mainScore =
+            ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 300, y: 50, width: 1100, height: 850), windowFrame: window) ?? 0
         XCTAssertGreaterThan(mainScore, sidebarScore)
 
         let empty = ContextGrabber.capture(targetApp: nil)

@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import XCTest
+
 @testable import EngramMac
 
 private final class MockDaemonURLProtocol: URLProtocol {
@@ -63,17 +64,17 @@ final class HeadlessUITests: XCTestCase {
 
     func testDefensiveDecodingHandlesMissingNullBlankFloatAndMistypedFields() throws {
         let noisyStatus = """
-        {
-          "version": "0.2.0",
-          "capture_count": 12.9,
-          "pinned_count": "not-a-number",
-          "embedding_model": "   ",
-          "decisions_provider": null,
-          "space_counts": [
-            { "slug": "video-editing", "name": "   ", "count": 4.0 }
-          ]
-        }
-        """.data(using: .utf8)!
+            {
+              "version": "0.2.0",
+              "capture_count": 12.9,
+              "pinned_count": "not-a-number",
+              "embedding_model": "   ",
+              "decisions_provider": null,
+              "space_counts": [
+                { "slug": "video-editing", "name": "   ", "count": 4.0 }
+              ]
+            }
+            """.data(using: .utf8)!
 
         let status = try JSONDecoder().decode(DaemonStatus.self, from: noisyStatus)
         XCTAssertEqual(status.version, "0.2.0")
@@ -85,17 +86,17 @@ final class HeadlessUITests: XCTestCase {
         XCTAssertEqual(status.spaceCounts.first?.count, 4)
 
         let noisyHit = """
-        {
-          "id": "  ",
-          "type": 999,
-          "title": "Demo",
-          "author": "   ",
-          "duration_secs": 95.8,
-          "pinned": "yes",
-          "status": "",
-          "link_count": 3.0
-        }
-        """.data(using: .utf8)!
+            {
+              "id": "  ",
+              "type": 999,
+              "title": "Demo",
+              "author": "   ",
+              "duration_secs": 95.8,
+              "pinned": "yes",
+              "status": "",
+              "link_count": 3.0
+            }
+            """.data(using: .utf8)!
         let hit = try JSONDecoder().decode(SearchHit.self, from: noisyHit)
         XCTAssertFalse(hit.id.isEmpty, "blank id falls back to generated UUID")
         XCTAssertEqual(hit.type, "link")
@@ -135,10 +136,14 @@ final class HeadlessUITests: XCTestCase {
             if path == "/api/v1/captures" {
                 let cursor = query.first(where: { $0.name == "cursor" })?.value
                 if cursor == nil {
-                    let body = #"[{"id":"01A","type":"note","title":"First","space":"inbox","intent":"","captured_at":"2026-12-09T02:00:00Z"}]"#.data(using: .utf8)!
+                    let body =
+                        #"[{"id":"01A","type":"note","title":"First","space":"inbox","intent":"","captured_at":"2026-12-09T02:00:00Z"}]"#
+                        .data(using: .utf8)!
                     return (200, ["Content-Type": "application/json", "X-Next-Cursor": "cur_page_2"], body)
                 } else if cursor == "cur_page_2" {
-                    let body = #"[{"id":"01B","type":"note","title":"Second","space":"inbox","intent":"","captured_at":"2026-12-09T01:00:00Z"}]"#.data(using: .utf8)!
+                    let body =
+                        #"[{"id":"01B","type":"note","title":"Second","space":"inbox","intent":"","captured_at":"2026-12-09T01:00:00Z"}]"#
+                        .data(using: .utf8)!
                     return (200, ["Content-Type": "application/json"], body)
                 } else {
                     let body = #"{"code":"invalid_cursor","error":"invalid pagination cursor"}"#.data(using: .utf8)!
@@ -238,7 +243,9 @@ final class HeadlessUITests: XCTestCase {
 
         let preview = try? JSONDecoder().decode(
             PreviewResponse.self,
-            from: #"{"url":"https://www.youtube.com/watch?v=O_zcc6Xl12g","title":"All Code Is Slop","domain":"youtube.com","duration_secs":1245,"capture_type":"video","suggested_space":"building"}"#.data(using: .utf8)!
+            from:
+                #"{"url":"https://www.youtube.com/watch?v=O_zcc6Xl12g","title":"All Code Is Slop","domain":"youtube.com","duration_secs":1245,"capture_type":"video","suggested_space":"building"}"#
+                .data(using: .utf8)!
         )
         captureModel.link = CaptureLinkCard(
             url: "https://www.youtube.com/watch?v=O_zcc6Xl12g",
@@ -354,35 +361,35 @@ final class HeadlessUITests: XCTestCase {
     @MainActor
     func testVideoTranscriptionSettingsDecodeClientCallsAndOffscreenRender() async throws {
         let reuseJSON = #"""
-        {
-          "decisions": { "provider": "auto", "link_threshold": 0.72 },
-          "active_decisions_provider": "local",
-          "agent_bridge": {},
-          "sync": { "enabled": false, "token_in_keychain": false },
-          "video_transcription": { "enabled": true, "provider": "auto" },
-          "video_transcription_status": {
-            "apple_silicon": true,
-            "detected_models": [
-              {
-                "engine": "cohere-mlx",
-                "name": "Cohere Transcribe 2 (8-bit MLX)",
-                "path": "/tmp/fake-cohere",
-                "source": "HuggingFace cache",
-                "size_bytes": 2410000000,
-                "runtime_ready": true
+            {
+              "decisions": { "provider": "auto", "link_threshold": 0.72 },
+              "active_decisions_provider": "local",
+              "agent_bridge": {},
+              "sync": { "enabled": false, "token_in_keychain": false },
+              "video_transcription": { "enabled": true, "provider": "auto" },
+              "video_transcription_status": {
+                "apple_silicon": true,
+                "detected_models": [
+                  {
+                    "engine": "cohere-mlx",
+                    "name": "Cohere Transcribe 2 (8-bit MLX)",
+                    "path": "/tmp/fake-cohere",
+                    "source": "HuggingFace cache",
+                    "size_bytes": 2410000000,
+                    "runtime_ready": true
+                  }
+                ],
+                "active_engine": "cohere-mlx",
+                "ready": true,
+                "cohere_model_present": true,
+                "cohere_runtime_ready": true,
+                "cohere_model_id": "mlx-community/cohere-transcribe-2.0-8bit",
+                "cohere_download_size_gb": 2.4,
+                "missing_tools": [],
+                "download": { "status": "idle" }
               }
-            ],
-            "active_engine": "cohere-mlx",
-            "ready": true,
-            "cohere_model_present": true,
-            "cohere_runtime_ready": true,
-            "cohere_model_id": "mlx-community/cohere-transcribe-2.0-8bit",
-            "cohere_download_size_gb": 2.4,
-            "missing_tools": [],
-            "download": { "status": "idle" }
-          }
-        }
-        """#
+            }
+            """#
         let decoded = try JSONDecoder().decode(SettingsResponse.self, from: Data(reuseJSON.utf8))
         XCTAssertTrue(decoded.videoTranscription.enabled)
         XCTAssertTrue(decoded.videoTranscriptionStatus.ready)
@@ -406,11 +413,13 @@ final class HeadlessUITests: XCTestCase {
         _ = try await client.cancelVideoTranscriptionDownload()
 
         XCTAssertEqual(seen.map(\.0), ["PATCH", "POST", "POST"])
-        XCTAssertEqual(seen.map(\.1), [
-            "/api/v1/config/video-transcription",
-            "/api/v1/config/video-transcription/download",
-            "/api/v1/config/video-transcription/cancel-download",
-        ])
+        XCTAssertEqual(
+            seen.map(\.1),
+            [
+                "/api/v1/config/video-transcription",
+                "/api/v1/config/video-transcription/download",
+                "/api/v1/config/video-transcription/cancel-download",
+            ])
 
         let reusePNG = renderOffscreenPNG(
             VideoTranscriptionSettingsView(client: client, initialSettings: decoded),

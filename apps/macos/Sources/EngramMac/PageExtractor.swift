@@ -63,7 +63,7 @@ enum PageExtractor {
             if body.count > maxBodyChars {
                 body = String(body.prefix(maxBodyChars))
                 if let cut = body.range(of: "\n", options: .backwards),
-                   body.distance(from: body.startIndex, to: cut.lowerBound) > maxBodyChars / 2
+                    body.distance(from: body.startIndex, to: cut.lowerBound) > maxBodyChars / 2
                 {
                     body = String(body[..<cut.lowerBound])
                 }
@@ -166,7 +166,8 @@ enum PageExtractor {
 
     /// An AppleScript string literal, quotes included.
     static func appleScriptStringLiteral(_ text: String) -> String {
-        let escaped = text
+        let escaped =
+            text
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         return "\"\(escaped)\""
@@ -233,7 +234,7 @@ private enum JavaScriptTier {
             return nil
         }
         guard let data = output.data(using: .utf8),
-              let payload = try? JSONDecoder().decode(Payload.self, from: data)
+            let payload = try? JSONDecoder().decode(Payload.self, from: data)
         else { return nil }
 
         // The user may have switched tabs since the HUD opened. Don't save another page's text.
@@ -254,7 +255,7 @@ private enum JavaScriptTier {
 
     private static func detectDialect(bundleID: String) -> Dialect {
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-              let xml = ContextGrabber.scriptingDefinitionXML(bundleURL: appURL)
+            let xml = ContextGrabber.scriptingDefinitionXML(bundleURL: appURL)
         else { return .unsupported }
         if xml.contains("name=\"execute\""), xml.contains("name=\"javascript\"") {
             return .chromium
@@ -301,62 +302,62 @@ private enum JavaScriptTier {
 
     /// Self-contained; returns `JSON.stringify` of the fields `Payload` decodes.
     private static let script = #"""
-    (function(){
-    var d=document,loc=location,host=loc.hostname.replace(/^(www|m|mobile)\./,'');
-    function meta(s){var e=d.querySelector(s);return e?(e.getAttribute('content')||'').trim():''}
-    function txt(e){return e?(e.innerText||e.textContent||'').trim():''}
-    function flat(s){return String(s||'').split('\n').map(function(l){return l.replace(/[ \t ]+/g,' ').trim()}).filter(Boolean).join('\n')}
-    function md(root){
-    var c=root.cloneNode(true);
-    [].forEach.call(c.querySelectorAll('nav,aside,footer,header,script,style,noscript,svg,iframe,form,button'),function(e){e.remove()});
-    var out=[],seen={};
-    [].forEach.call(c.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre'),function(e){
-    if(e.parentElement&&e.parentElement.closest('li,blockquote,pre'))return;
-    var g=e.tagName,t=g==='PRE'?String(e.textContent||'').replace(/\s+$/,''):flat(e.textContent).replace(/\n/g,' ');
-    if(!t||seen[t])return;seen[t]=1;
-    if(g==='H1')t='# '+t;else if(g==='H2')t='## '+t;else if(/^H[3-6]$/.test(g))t='### '+t;
-    else if(g==='LI')t='- '+t;else if(g==='BLOCKQUOTE')t='> '+t;else if(g==='PRE')t='```\n'+t+'\n```';
-    out.push(t)});
-    var s='';out.forEach(function(t,i){s+=(i?(t.slice(0,2)==='- '&&out[i-1].slice(0,2)==='- '?'\n':'\n\n'):'')+t});
-    if(s.length<200){var f=flat(c.textContent);if(f.length>s.length)s=f}
-    return s}
-    var r={href:loc.href,title:'',author:'',thumbnailUrl:'',selectedText:'',captureType:'link',bodyMarkdown:''};
-    try{r.selectedText=String(window.getSelection()||'').trim().slice(0,10000)}catch(e){}
-    r.title=meta('meta[property="og:title"]')||d.title||'';
-    r.author=meta('meta[name="author"]')||meta('meta[property="article:author"]');
-    r.thumbnailUrl=meta('meta[property="og:image"]');
-    if(/(^|\.)youtube\.com$/.test(host)||host==='youtu.be'){
-    r.captureType='video';
-    var h=txt(d.querySelector('h1.ytd-watch-metadata,#title h1'));if(h)r.title=h;
-    var ch=txt(d.querySelector('ytd-video-owner-renderer #channel-name a,#owner #channel-name a'));if(ch)r.author=ch;
-    var id=new URLSearchParams(loc.search).get('v');if(id)r.thumbnailUrl='https://i.ytimg.com/vi/'+id+'/hqdefault.jpg';
-    r.bodyMarkdown=flat(txt(d.querySelector('ytd-watch-metadata #description-inline-expander,#description-inline-expander')));
-    }else if(/^(x|twitter)\.com$/.test(host)){
-    var pm=loc.pathname.match(/^\/([^\/]+)\/(status|article)\//),primary=pm&&pm[1]!=='i'?pm[1]:'';
-    var art=d.querySelector('[data-testid="twitterArticleReadView"]');
-    if(art){r.captureType='article';r.bodyMarkdown=md(art)}
-    else{
-    r.captureType='tweet';
-    function who(el){var a=el.querySelector('[data-testid="User-Name"] a[href^="/"]');return a?(a.getAttribute('href').split('/')[1]||''):''}
-    var tw=[].slice.call(d.querySelectorAll('article[data-testid="tweet"]'));
-    if(!primary&&tw.length)primary=who(tw[0]);
-    var parts=[];
-    tw.forEach(function(el){
-    if(primary&&who(el).toLowerCase()!==primary.toLowerCase())return;
-    var s=flat(txt(el.querySelector('[data-testid="tweetText"]')));
-    if(s&&parts.indexOf(s)<0)parts.push(s)});
-    r.bodyMarkdown=parts.join('\n\n---\n\n');
-    }
-    if(primary)r.author='@'+primary;
-    }else{
-    var root=d.querySelector('article')||d.querySelector('main')||d.querySelector('[role="main"]')||d.body;
-    r.bodyMarkdown=root?md(root):'';
-    r.captureType=r.bodyMarkdown.split(/\s+/).length>=180?'article':'link';
-    }
-    r.bodyMarkdown=String(r.bodyMarkdown||'').slice(0,28000);
-    return JSON.stringify(r);
-    })()
-    """#
+        (function(){
+        var d=document,loc=location,host=loc.hostname.replace(/^(www|m|mobile)\./,'');
+        function meta(s){var e=d.querySelector(s);return e?(e.getAttribute('content')||'').trim():''}
+        function txt(e){return e?(e.innerText||e.textContent||'').trim():''}
+        function flat(s){return String(s||'').split('\n').map(function(l){return l.replace(/[ \t ]+/g,' ').trim()}).filter(Boolean).join('\n')}
+        function md(root){
+        var c=root.cloneNode(true);
+        [].forEach.call(c.querySelectorAll('nav,aside,footer,header,script,style,noscript,svg,iframe,form,button'),function(e){e.remove()});
+        var out=[],seen={};
+        [].forEach.call(c.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre'),function(e){
+        if(e.parentElement&&e.parentElement.closest('li,blockquote,pre'))return;
+        var g=e.tagName,t=g==='PRE'?String(e.textContent||'').replace(/\s+$/,''):flat(e.textContent).replace(/\n/g,' ');
+        if(!t||seen[t])return;seen[t]=1;
+        if(g==='H1')t='# '+t;else if(g==='H2')t='## '+t;else if(/^H[3-6]$/.test(g))t='### '+t;
+        else if(g==='LI')t='- '+t;else if(g==='BLOCKQUOTE')t='> '+t;else if(g==='PRE')t='```\n'+t+'\n```';
+        out.push(t)});
+        var s='';out.forEach(function(t,i){s+=(i?(t.slice(0,2)==='- '&&out[i-1].slice(0,2)==='- '?'\n':'\n\n'):'')+t});
+        if(s.length<200){var f=flat(c.textContent);if(f.length>s.length)s=f}
+        return s}
+        var r={href:loc.href,title:'',author:'',thumbnailUrl:'',selectedText:'',captureType:'link',bodyMarkdown:''};
+        try{r.selectedText=String(window.getSelection()||'').trim().slice(0,10000)}catch(e){}
+        r.title=meta('meta[property="og:title"]')||d.title||'';
+        r.author=meta('meta[name="author"]')||meta('meta[property="article:author"]');
+        r.thumbnailUrl=meta('meta[property="og:image"]');
+        if(/(^|\.)youtube\.com$/.test(host)||host==='youtu.be'){
+        r.captureType='video';
+        var h=txt(d.querySelector('h1.ytd-watch-metadata,#title h1'));if(h)r.title=h;
+        var ch=txt(d.querySelector('ytd-video-owner-renderer #channel-name a,#owner #channel-name a'));if(ch)r.author=ch;
+        var id=new URLSearchParams(loc.search).get('v');if(id)r.thumbnailUrl='https://i.ytimg.com/vi/'+id+'/hqdefault.jpg';
+        r.bodyMarkdown=flat(txt(d.querySelector('ytd-watch-metadata #description-inline-expander,#description-inline-expander')));
+        }else if(/^(x|twitter)\.com$/.test(host)){
+        var pm=loc.pathname.match(/^\/([^\/]+)\/(status|article)\//),primary=pm&&pm[1]!=='i'?pm[1]:'';
+        var art=d.querySelector('[data-testid="twitterArticleReadView"]');
+        if(art){r.captureType='article';r.bodyMarkdown=md(art)}
+        else{
+        r.captureType='tweet';
+        function who(el){var a=el.querySelector('[data-testid="User-Name"] a[href^="/"]');return a?(a.getAttribute('href').split('/')[1]||''):''}
+        var tw=[].slice.call(d.querySelectorAll('article[data-testid="tweet"]'));
+        if(!primary&&tw.length)primary=who(tw[0]);
+        var parts=[];
+        tw.forEach(function(el){
+        if(primary&&who(el).toLowerCase()!==primary.toLowerCase())return;
+        var s=flat(txt(el.querySelector('[data-testid="tweetText"]')));
+        if(s&&parts.indexOf(s)<0)parts.push(s)});
+        r.bodyMarkdown=parts.join('\n\n---\n\n');
+        }
+        if(primary)r.author='@'+primary;
+        }else{
+        var root=d.querySelector('article')||d.querySelector('main')||d.querySelector('[role="main"]')||d.body;
+        r.bodyMarkdown=root?md(root):'';
+        r.captureType=r.bodyMarkdown.split(/\s+/).length>=180?'article':'link';
+        }
+        r.bodyMarkdown=String(r.bodyMarkdown||'').slice(0,28000);
+        return JSON.stringify(r);
+        })()
+        """#
 }
 
 // MARK: - Tier B: Accessibility tree
@@ -376,9 +377,10 @@ private enum AccessibilityTier {
             _ = enableManualAccessibility(app)
         }
 
-        guard let window = AX.element(app, kAXFocusedWindowAttribute)
-            ?? AX.element(app, kAXMainWindowAttribute)
-            ?? AX.elements(app, kAXWindowsAttribute).first
+        guard
+            let window = AX.element(app, kAXFocusedWindowAttribute)
+                ?? AX.element(app, kAXMainWindowAttribute)
+                ?? AX.elements(app, kAXWindowsAttribute).first
         else { return nil }
 
         // WebKit and Chromium build the web tree on the first AX query, so it can start out empty.
@@ -403,7 +405,7 @@ private enum AccessibilityTier {
         let attribute = "AXManualAccessibility" as CFString
         var current: CFTypeRef?
         if AXUIElementCopyAttributeValue(app, attribute, &current) == .success,
-           (current as? Bool) == true
+            (current as? Bool) == true
         {
             return false
         }
@@ -413,7 +415,7 @@ private enum AccessibilityTier {
     private static func extractWeb(webArea: AXUIElement, windowTitle: String?, url: String?) -> ExtractedPageContext? {
         // Skip a web area showing another page than the one captured.
         if let url, let areaURL = AX.urlString(webArea, "AXURL"),
-           areaURL.hasPrefix("http"), !PageExtractor.samePageURL(areaURL, url)
+            areaURL.hasPrefix("http"), !PageExtractor.samePageURL(areaURL, url)
         {
             return nil
         }
@@ -448,14 +450,15 @@ private enum AccessibilityTier {
         }
 
         let words = PageExtractor.wordCount(markdown)
-        let hint: String? = if isX {
-            (url?.contains("/article/") == true || (walker.headingCount > 0 && words >= 180))
-                ? CaptureKind.article.apiValue : CaptureKind.tweet.apiValue
-        } else if url != nil {
-            words >= 180 ? CaptureKind.article.apiValue : CaptureKind.link.apiValue
-        } else {
-            nil
-        }
+        let hint: String? =
+            if isX {
+                (url?.contains("/article/") == true || (walker.headingCount > 0 && words >= 180))
+                    ? CaptureKind.article.apiValue : CaptureKind.tweet.apiValue
+            } else if url != nil {
+                words >= 180 ? CaptureKind.article.apiValue : CaptureKind.link.apiValue
+            } else {
+                nil
+            }
         return ExtractedPageContext(
             bodyMarkdown: markdown,
             title: pageTitle,
@@ -509,7 +512,7 @@ private struct ContentTargets {
                     targets.webArea = element
                     targets.webAreaIsEmpty = node.children.isEmpty
                 }
-                continue // nested web areas are iframes
+                continue  // nested web areas are iframes
             case kAXTextAreaRole:
                 if let value = node.value as? String, value.count > (targets.textAreaValue?.count ?? 0) {
                     targets.textAreaValue = value
@@ -541,15 +544,16 @@ private struct AXNode {
     var detail: String?
     var children: [AXUIElement] = []
 
-    private static let attributes = [
-        kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute,
-        kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute,
-    ] as CFArray
+    private static let attributes =
+        [
+            kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute,
+            kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute,
+        ] as CFArray
 
     static func fetch(_ element: AXUIElement) -> AXNode {
         var raw: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &raw) == .success,
-              let values = raw as? [Any], values.count == 6
+            let values = raw as? [Any], values.count == 6
         else { return AXNode() }
         let usable = values.map { isError($0) ? nil : $0 }
         return AXNode(
@@ -721,11 +725,12 @@ private final class MarkdownWalker {
 
     private func emitHeading(_ node: AXNode) {
         let text = PageExtractor.nonEmpty(node.title) ?? deepText(of: node, depth: 0)
-        let level: Int = if let number = node.value as? NSNumber, number.intValue > 0 {
-            min(number.intValue, 3)
-        } else {
-            2
-        }
+        let level: Int =
+            if let number = node.value as? NSNumber, number.intValue > 0 {
+                min(number.intValue, 3)
+            } else {
+                2
+            }
         if emit(text, prefix: String(repeating: "#", count: level) + " ") {
             headingCount += 1
         }
@@ -790,7 +795,8 @@ private final class MarkdownWalker {
 
     @discardableResult
     private func emit(_ raw: String, prefix: String = "") -> Bool {
-        let text = raw
+        let text =
+            raw
             .replacingOccurrences(of: #"[ \t\u{00A0}]+"#, with: " ", options: .regularExpression)
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -826,7 +832,9 @@ private final class MarkdownWalker {
         if lower.range(
             of: #"^[\d.,]+[kmb]? (replies|reply|reposts|repost|likes|like|views|view|bookmarks|bookmark|quotes)$"#,
             options: .regularExpression
-        ) != nil { return true }
+        ) != nil {
+            return true
+        }
         return false
     }
 }
@@ -857,7 +865,7 @@ private enum AX {
     static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success,
-              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID()
+            let ref, CFGetTypeID(ref) == AXUIElementGetTypeID()
         else { return nil }
         return (ref as! AXUIElement)
     }
@@ -884,7 +892,7 @@ private enum AX {
     static func area(_ element: AXUIElement) -> CGFloat {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &ref) == .success,
-              let ref, CFGetTypeID(ref) == AXValueGetTypeID()
+            let ref, CFGetTypeID(ref) == AXValueGetTypeID()
         else { return 0 }
         var size = CGSize.zero
         guard AXValueGetValue(ref as! AXValue, .cgSize, &size) else { return 0 }

@@ -31,10 +31,23 @@ enum AnswerParser {
         var code: (language: String?, lines: [String])?
 
         func flush() {
-            if !paragraph.isEmpty { out.append(.paragraph(paragraph.joined(separator: "\n"))); paragraph = [] }
-            if !quote.isEmpty { out.append(.quote(quote.joined(separator: "\n"))); quote = [] }
-            if !items.isEmpty { out.append(.list(items)); items = []; indents = [] }
-            if !table.isEmpty { out.append(.table(table)); table = [] }
+            if !paragraph.isEmpty {
+                out.append(.paragraph(paragraph.joined(separator: "\n")))
+                paragraph = []
+            }
+            if !quote.isEmpty {
+                out.append(.quote(quote.joined(separator: "\n")))
+                quote = []
+            }
+            if !items.isEmpty {
+                out.append(.list(items))
+                items = []
+                indents = []
+            }
+            if !table.isEmpty {
+                out.append(.table(table))
+                table = []
+            }
         }
 
         let lines = source.components(separatedBy: "\n")
@@ -65,14 +78,23 @@ enum AnswerParser {
                 i += 1
                 continue
             }
-            if trimmed.isEmpty { flush(); i += 1; continue }
+            if trimmed.isEmpty {
+                flush()
+                i += 1
+                continue
+            }
             if let match = trimmed.wholeMatch(of: #/(#{1,6})\s+(.+?)\s*#*/#) {
                 flush()
                 out.append(.heading(level: match.output.1.count, text: String(match.output.2)))
                 i += 1
                 continue
             }
-            if isRule(trimmed) { flush(); out.append(.rule); i += 1; continue }
+            if isRule(trimmed) {
+                flush()
+                out.append(.rule)
+                i += 1
+                continue
+            }
             if trimmed.hasPrefix(">") {
                 if quote.isEmpty { flush() }
                 quote.append(trimmed.dropFirst().trimmingCharacters(in: .whitespaces))
@@ -85,9 +107,10 @@ enum AnswerParser {
                 continue
             }
             if table.isEmpty, i + 1 < lines.count,
-               let header = parseTableRow(trimmed),
-               let delim = parseTableRow(lines[i + 1].trimmingCharacters(in: .whitespaces)),
-               isTableDelimiter(delim) {
+                let header = parseTableRow(trimmed),
+                let delim = parseTableRow(lines[i + 1].trimmingCharacters(in: .whitespaces)),
+                isTableDelimiter(delim)
+            {
                 flush()
                 table.append(header)
                 i += 2
@@ -275,12 +298,13 @@ struct AnswerMarkdown: View, Equatable {
     }
 
     private func heading(level: Int, text: String) -> some View {
-        let size: CGFloat = switch level {
-        case 1: 20
-        case 2: 17.5
-        case 3: 15.5
-        default: 15
-        }
+        let size: CGFloat =
+            switch level {
+            case 1: 20
+            case 2: 17.5
+            case 3: 15.5
+            default: 15
+            }
         return Group {
             if level <= 2 {
                 Text(AnswerInline.attributed(text, size: size, weight: 500, family: .bricolage))

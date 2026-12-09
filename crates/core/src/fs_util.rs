@@ -1,6 +1,6 @@
 //! Shared atomic file writes, cross-process OS file locks, and small string/URL helpers.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -93,13 +93,14 @@ pub fn atomic_write(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create {}", parent.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
 
     #[cfg(unix)]
     let effective_mode: Option<u32> = mode.or_else(|| {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(&target).ok().map(|m| m.permissions().mode() & 0o777)
+        fs::metadata(&target)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
     });
     #[cfg(not(unix))]
     let _ = mode;

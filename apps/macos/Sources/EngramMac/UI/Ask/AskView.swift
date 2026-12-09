@@ -81,8 +81,13 @@ struct AskBox: View {
                     .padding(.top, 13)
                     .padding(.bottom, 20)
                 HStack(spacing: 8) {
-                    Button { attach() } label: {
-                        HStack(spacing: 6) { IconView(.plus, size: 13); Text("Attach") }
+                    Button {
+                        attach()
+                    } label: {
+                        HStack(spacing: 6) {
+                            IconView(.plus, size: 13)
+                            Text("Attach")
+                        }
                     }
                     .buttonStyle(.outlineSmall)
                     .help("Save an image or file")
@@ -95,8 +100,9 @@ struct AskBox: View {
         .background {
             RoundedRectangle(cornerRadius: Radius.box, style: .continuous)
                 .fill(Palette.panel)
-                .overlay(RoundedRectangle(cornerRadius: Radius.box, style: .continuous)
-                    .strokeBorder(focused ? Palette.text3 : Palette.line2, lineWidth: 1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.box, style: .continuous)
+                        .strokeBorder(focused ? Palette.text3 : Palette.line2, lineWidth: 1))
         }
         .animation(Motion.shift, value: focused)
         .onChange(of: app.focusAskTrigger) { focused = true }
@@ -129,7 +135,9 @@ struct AskBox: View {
         HStack(spacing: 8) {
             Text("Hand off to").textStyle(.secondary, Palette.text2)
             HandoffMenu(app: app, model: model)
-            Button { model.ask(waitingFor: app.pendingDefaultPatch) } label: {
+            Button {
+                model.ask(waitingFor: app.pendingDefaultPatch)
+            } label: {
                 IconView(.up, size: 14, lineWidth: 1.6)
                     .foregroundStyle(Palette.onAccent)
                     .frame(width: 28, height: 28)
@@ -150,10 +158,11 @@ struct AskBox: View {
         model.text = ""
         Task {
             do {
-                let saved = try await app.client.submitCapture(CaptureRequestPayload(
-                    content: note, intent: note, title: url.deletingPathExtension().lastPathComponent,
-                    attachmentBase64: data.base64EncodedString(), attachmentExt: url.pathExtension.lowercased()
-                ))
+                let saved = try await app.client.submitCapture(
+                    CaptureRequestPayload(
+                        content: note, intent: note, title: url.deletingPathExtension().lastPathComponent,
+                        attachmentBase64: data.base64EncodedString(), attachmentExt: url.pathExtension.lowercased()
+                    ))
                 app.show("Saved \(url.lastPathComponent)", dot: Palette.area(saved.frontmatter.space))
             } catch {
                 app.show("Couldn't save: \(error.localizedDescription)")
@@ -204,9 +213,18 @@ struct HandoffMenu: View {
 private struct TypingHint: View {
     var body: some View {
         HStack(spacing: 14) {
-            HStack(spacing: 6) { Kbd("↵"); Text("Ask") }
-            HStack(spacing: 6) { Kbd("⌘ S"); Text("Save as a thought") }
-            HStack(spacing: 6) { Kbd("esc"); Text("Clear") }
+            HStack(spacing: 6) {
+                Kbd("↵")
+                Text("Ask")
+            }
+            HStack(spacing: 6) {
+                Kbd("⌘ S")
+                Text("Save as a thought")
+            }
+            HStack(spacing: 6) {
+                Kbd("esc")
+                Text("Clear")
+            }
         }
         .textStyle(.secondary, Palette.text3)
         .frame(height: 22)
@@ -236,29 +254,35 @@ private struct Suggestions: View {
         .frame(height: 22)
     }
 
-    private struct Suggestion { let title: String; let action: () -> Void }
+    private struct Suggestion {
+        let title: String
+        let action: () -> Void
+    }
 
     /// Built from the vault: recent saves, the biggest area, and the latest area touched.
     private var suggestions: [Suggestion] {
         var out: [Suggestion] = []
         if !model.recent.isEmpty {
-            out.append(Suggestion(title: "Pick up my latest saves") {
-                model.text = "What did I save most recently, and what should I do with it?"
-                model.ask(waitingFor: app.pendingDefaultPatch)
-            })
+            out.append(
+                Suggestion(title: "Pick up my latest saves") {
+                    model.text = "What did I save most recently, and what should I do with it?"
+                    model.ask(waitingFor: app.pendingDefaultPatch)
+                })
         }
         let areas = (app.client.status?.spaceCounts ?? []).filter { $0.slug != "inbox" && $0.count > 0 }
         if let top = areas.max(by: { $0.count < $1.count }) {
-            out.append(Suggestion(title: "What did I save about \(top.name.lowercased())?") {
-                model.text = "What did I save about \(top.name.lowercased())?"
-                model.ask(waitingFor: app.pendingDefaultPatch)
-            })
+            out.append(
+                Suggestion(title: "What did I save about \(top.name.lowercased())?") {
+                    model.text = "What did I save about \(top.name.lowercased())?"
+                    model.ask(waitingFor: app.pendingDefaultPatch)
+                })
         }
         if let latest = model.recent.first?.hit.space, latest != "inbox" {
-            out.append(Suggestion(title: "Open \(app.spaceName(latest))") {
-                app.brainRoot = "space:\(latest)"
-                app.tab = .brain
-            })
+            out.append(
+                Suggestion(title: "Open \(app.spaceName(latest))") {
+                    app.brainRoot = "space:\(latest)"
+                    app.tab = .brain
+                })
         }
         return out
     }
@@ -291,7 +315,10 @@ private struct SavesList: View {
                     }
                 }
             } else if model.recent.isEmpty {
-                EmptyRow(text: app.client.isConnected ? "Nothing saved yet. Type a thought above and press ⌘S, or press ⌥Space anywhere." : "Engram's background service isn't running.")
+                EmptyRow(
+                    text: app.client.isConnected
+                        ? "Nothing saved yet. Type a thought above and press ⌘S, or press ⌥Space anywhere."
+                        : "Engram's background service isn't running.")
             } else {
                 ForEach(model.recent) { save in
                     SaveRow(app: app, save: save)

@@ -1,6 +1,6 @@
-use crate::fs_util::{atomic_write, SymlinkPolicy};
+use crate::fs_util::{SymlinkPolicy, atomic_write};
 use crate::secrets::scrub_mcp_server;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use engram_protocol::{HarnessId, HarnessReport, McpServerDef, McpTransport, ScanReport};
 use serde::{Deserialize, Serialize};
@@ -538,8 +538,8 @@ fn read_json_config(path: &Path) -> Result<JsonValue> {
     if !path.exists() {
         return Ok(serde_json::json!({}));
     }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     if raw.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
@@ -638,7 +638,11 @@ mod tests {
                 "engram MCP missing in {}",
                 h.display_name
             );
-            assert!(h.engram_connected, "{} not marked connected", h.display_name);
+            assert!(
+                h.engram_connected,
+                "{} not marked connected",
+                h.display_name
+            );
             assert!(h.detected);
         }
     }
@@ -670,7 +674,11 @@ mod tests {
         assert_eq!(cursor["other"], 1);
         // Idempotent: nothing left to remove, file untouched.
         let before = fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
-        assert!(!unregister_engram_mcp(home, &HarnessId::Cursor).unwrap().removed);
+        assert!(
+            !unregister_engram_mcp(home, &HarnessId::Cursor)
+                .unwrap()
+                .removed
+        );
         assert_eq!(
             fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             before
@@ -684,9 +692,11 @@ mod tests {
         )
         .unwrap();
         register_engram_mcp(home, &HarnessId::OpenCode, "/bin/engram", &vault.vault_dir).unwrap();
-        assert!(unregister_engram_mcp(home, &HarnessId::OpenCode)
-            .unwrap()
-            .removed);
+        assert!(
+            unregister_engram_mcp(home, &HarnessId::OpenCode)
+                .unwrap()
+                .removed
+        );
         let oc = read(".config/opencode/opencode.json");
         assert!(oc["mcp"].get("engram").is_none());
         assert_eq!(
@@ -696,8 +706,7 @@ mod tests {
 
         // Codex TOML: comments, other servers and top-level keys stay byte-for-byte.
         fs::create_dir_all(home.join(".codex")).unwrap();
-        let original =
-            "# my codex config\nmodel = \"o4\"\n\n[mcp_servers.node_repl]\ncommand = \"node\" # keep me\n";
+        let original = "# my codex config\nmodel = \"o4\"\n\n[mcp_servers.node_repl]\ncommand = \"node\" # keep me\n";
         fs::write(home.join(".codex/config.toml"), original).unwrap();
         register_engram_mcp(home, &HarnessId::Codex, "/bin/engram", &vault.vault_dir).unwrap();
         let registered = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
@@ -709,7 +718,11 @@ mod tests {
             fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
             original
         );
-        assert!(!unregister_engram_mcp(home, &HarnessId::Codex).unwrap().removed);
+        assert!(
+            !unregister_engram_mcp(home, &HarnessId::Codex)
+                .unwrap()
+                .removed
+        );
 
         // A missing config file is a no-op and is not created; leftover temp files never remain.
         let windsurf = unregister_engram_mcp(home, &HarnessId::Windsurf).unwrap();
@@ -742,13 +755,17 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(home.join("dotfiles/claude.json"), home.join(".claude.json"))
             .unwrap();
-        assert!(unregister_engram_mcp(home, &HarnessId::ClaudeCode)
-            .unwrap()
-            .removed);
-        assert!(fs::symlink_metadata(home.join(".claude.json"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            unregister_engram_mcp(home, &HarnessId::ClaudeCode)
+                .unwrap()
+                .removed
+        );
+        assert!(
+            fs::symlink_metadata(home.join(".claude.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let v: JsonValue =
             serde_json::from_str(&fs::read_to_string(home.join("dotfiles/claude.json")).unwrap())
                 .unwrap();

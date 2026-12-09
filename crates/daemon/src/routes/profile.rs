@@ -1,11 +1,11 @@
 //! Personal profile (`profile.md`) read/write and loopback notify routes.
 
-use crate::state::{emit_if_loopback, ApiError, ApiResult, DaemonState};
-use axum::{extract::State, http::StatusCode, Json};
+use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
+use axum::{Json, extract::State, http::StatusCode};
 use engram_core::{
-    load_profile, save_profile_checked, ProfileSnapshot, ProfileWriteOutcome,
     DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, PROFILE_INTERVIEW_PROMPT_V1,
-    PROFILE_INTERVIEW_VERSION,
+    PROFILE_INTERVIEW_VERSION, ProfileSnapshot, ProfileWriteOutcome, load_profile,
+    save_profile_checked,
 };
 use engram_protocol::DaemonEventKind;
 use serde::{Deserialize, Serialize};

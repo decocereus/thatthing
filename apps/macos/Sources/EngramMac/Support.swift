@@ -141,8 +141,8 @@ final class ImageCache {
             var request = URLRequest(url: url)
             request.timeoutInterval = 20
             guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
-                  let image = NSImage(data: data)
+                (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
+                let image = NSImage(data: data)
             else { return nil }
             let cost = max(data.count, Int(image.size.width * image.size.height * 4))
             cache.setObject(image, forKey: url as NSURL, cost: cost)
@@ -238,7 +238,8 @@ enum AgentCatalog {
         let k = key(raw)
         guard !k.isEmpty else { return nil }
         if let alias = clientAliases.first(where: { k.hasPrefix($0.key) }) { return alias.value }
-        return supported
+        return
+            supported
             .sorted { key($0.slug).count > key($1.slug).count }
             .first { k.hasPrefix(key($0.slug)) }?
             .slug
@@ -294,7 +295,7 @@ enum DropCapture {
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
             _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                 guard let data, let image = NSImage(data: data),
-                      let png = ContextGrabber.pngData(from: image)
+                    let png = ContextGrabber.pngData(from: image)
                 else { return }
                 let context = GrabbedContext.image(png, sourceApp: "Dropped Image")
                 Task { @MainActor in deliver(context) }

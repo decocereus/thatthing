@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -15,7 +15,10 @@ pub fn validate_vault_id(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 128 {
         bail!("invalid vault_id length");
     }
-    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         bail!("invalid vault_id characters");
     }
     Ok(())

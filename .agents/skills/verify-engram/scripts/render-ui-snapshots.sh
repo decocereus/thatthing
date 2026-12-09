@@ -36,8 +36,8 @@ TMP_LOG_DIR="$(mktemp -d /tmp/engram-snapshot-logs.XXXXXX)"
 trap 'rm -rf "$TMP_LOG_DIR"' EXIT
 
 ENGRAM_DEV_SNAPSHOT_DIR="$OUT_DIR" \
-ENGRAM_LOG_DIR="$TMP_LOG_DIR" \
-ENGRAM_KEYCHAIN_BACKEND=none \
+    ENGRAM_LOG_DIR="$TMP_LOG_DIR" \
+    ENGRAM_KEYCHAIN_BACKEND=none \
     "$MACOS_BIN"
 
 COUNT="$(find "$OUT_DIR" -maxdepth 1 -name '*.png' -size +0c | wc -l | tr -d ' ')"

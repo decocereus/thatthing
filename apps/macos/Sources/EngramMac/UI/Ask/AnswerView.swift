@@ -12,9 +12,14 @@ struct AnswerView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        Button { model.backHome() } label: {
-                            HStack(spacing: 4) { IconView(.left, size: 13); Text("Ask") }
-                                .textStyle(.secondary, Palette.text2)
+                        Button {
+                            model.backHome()
+                        } label: {
+                            HStack(spacing: 4) {
+                                IconView(.left, size: 13)
+                                Text("Ask")
+                            }
+                            .textStyle(.secondary, Palette.text2)
                         }
                         .buttonStyle(PlainPressStyle())
                         .keyboardShortcut(.escape, modifiers: [])
@@ -60,8 +65,9 @@ struct AnswerView: View {
     private static let latest = "latest-turn"
 
     private var current: Turn {
-        Turn(question: model.question, answer: model.answer, sources: model.sources,
-             harness: model.activeHarness, error: model.answerError, answering: model.answering)
+        Turn(
+            question: model.question, answer: model.answer, sources: model.sources,
+            harness: model.activeHarness, error: model.answerError, answering: model.answering)
     }
 }
 
@@ -135,13 +141,15 @@ private struct TurnView: View {
                 .hairline(.bottom)
             }
         }
-        .environment(\.openURL, OpenURLAction { url in
-            guard url.scheme == AnswerInline.citeScheme else { return .systemAction }
-            if let n = Int(url.host ?? ""), turn.sources.indices.contains(n - 1) {
-                withAnimation(Motion.shift) { app.reveal(captureID: turn.sources[n - 1].id) }
-            }
-            return .handled
-        })
+        .environment(
+            \.openURL,
+            OpenURLAction { url in
+                guard url.scheme == AnswerInline.citeScheme else { return .systemAction }
+                if let n = Int(url.host ?? ""), turn.sources.indices.contains(n - 1) {
+                    withAnimation(Motion.shift) { app.reveal(captureID: turn.sources[n - 1].id) }
+                }
+                return .handled
+            })
     }
 
     @ViewBuilder private var answerBody: some View {
@@ -205,7 +213,10 @@ private struct PulseDot: View {
         Dot(color: Palette.accent, size: 6)
             .opacity(lit ? 1 : 0.25)
             .onAppear {
-                guard !Motion.reduceMotion else { lit = true; return }
+                guard !Motion.reduceMotion else {
+                    lit = true
+                    return
+                }
                 withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { lit = true }
             }
     }

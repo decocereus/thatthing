@@ -39,7 +39,7 @@ struct NonBlankDefault<Provider: DefaultValue>: Decodable where Provider.Value =
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let raw = try? c.decode(String.self),
-           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             wrappedValue = raw
         } else {
@@ -62,7 +62,7 @@ struct NonBlank: Decodable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let raw = try? c.decode(String.self),
-           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             wrappedValue = raw
         } else {

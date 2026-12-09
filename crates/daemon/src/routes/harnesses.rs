@@ -3,17 +3,17 @@
 use crate::state::{ApiError, ApiResult, DaemonState};
 use crate::{build_status, connect_harnesses};
 use axum::{
+    Json,
     extract::State,
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
-    Json,
 };
 use engram_core::{scan_machine_with_home, unregister_engram_mcp};
 use engram_protocol::{
     DaemonEvent, DaemonEventKind, DaemonStatus, HarnessId, RegisterMcpResponse, ScanReport,
     UnregisterMcpResponse,
 };
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::time::Duration;
@@ -34,38 +34,45 @@ pub(crate) async fn api_events(
         agent: None,
         revision: current_rev,
     };
-    let live = stream::unfold((rx, weak_bus, shutdown), |(mut rx, bus, mut shutdown)| async move {
-        if *shutdown.borrow() {
-            return None;
-        }
-        let recv = tokio::select! {
-            biased;
-            _ = shutdown.changed() => return None,
-            res = rx.recv() => res,
-        };
-        let event = match recv {
-            Ok(event) => event,
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                let (new_rx, snapped_rev) = bus.resubscribe_with_revision()?;
-                rx = new_rx;
-                DaemonEvent {
-                    kind: DaemonEventKind::VaultReindexed,
-                    id: None,
-                    agent: None,
-                    revision: snapped_rev,
-                }
+    let live = stream::unfold(
+        (rx, weak_bus, shutdown),
+        |(mut rx, bus, mut shutdown)| async move {
+            if *shutdown.borrow() {
+                return None;
             }
-            Err(broadcast::error::RecvError::Closed) => return None,
-        };
-        Some((event, (rx, bus, shutdown)))
-    });
+            let recv = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return None,
+                res = rx.recv() => res,
+            };
+            let event = match recv {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (new_rx, snapped_rev) = bus.resubscribe_with_revision()?;
+                    rx = new_rx;
+                    DaemonEvent {
+                        kind: DaemonEventKind::VaultReindexed,
+                        id: None,
+                        agent: None,
+                        revision: snapped_rev,
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            };
+            Some((event, (rx, bus, shutdown)))
+        },
+    );
     let events = stream::once(async { connected }).chain(live).map(|event| {
         Ok(Event::default()
             .event(event.kind.as_str())
             .json_data(&event)
             .expect("DaemonEvent serializes to JSON"))
     });
-    Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+    Sse::new(events).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("ping"),
+    )
 }
 
 pub(crate) async fn api_status(State(st): State<DaemonState>) -> ApiResult<DaemonStatus> {
@@ -113,9 +120,7 @@ pub(crate) async fn api_register_mcp(
         .to_string();
     let all = req.harness.trim().eq_ignore_ascii_case("all");
     let results = connect_harnesses(&home, &req.harness, &bin, &paths.root.to_string_lossy());
-    if !all
-        && let Some(err) = results.first().and_then(|r| r.error.clone())
-    {
+    if !all && let Some(err) = results.first().and_then(|r| r.error.clone()) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, err));
     }
     let registered = if all {

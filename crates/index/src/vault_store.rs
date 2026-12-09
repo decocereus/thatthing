@@ -5,15 +5,15 @@
 
 use crate::decisions::DecisionEngine;
 use crate::pipeline::{
-    analyze_capture_on, apply_auto_links, apply_capture_patch, capture_with_enrichment_on,
-    capture_without_enrichment_on, create_space, delete_capture_locked, delete_space,
-    enrich_capture_on, link_capture, read_capture_indexed, unlink_capture, update_capture,
-    validate_capture_patch, CaptureOutcome, SpaceError,
+    CaptureOutcome, SpaceError, analyze_capture_on, apply_auto_links, apply_capture_patch,
+    capture_with_enrichment_on, capture_without_enrichment_on, create_space, delete_capture_locked,
+    delete_space, enrich_capture_on, link_capture, read_capture_indexed, unlink_capture,
+    update_capture, validate_capture_patch,
 };
 use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
-use engram_core::{capture_write_lock, load_capture_file, load_or_init_config, VaultPaths};
+use engram_core::{VaultPaths, capture_write_lock, load_capture_file, load_or_init_config};
 use engram_protocol::{
     CaptureItem, CaptureLink, CapturePatchRequest, CaptureRequest, EngramConfig, LinkSource,
     LinkTargetKind, SpaceDef,
@@ -137,7 +137,11 @@ impl VaultStore {
     }
 
     /// Enrich an existing capture in place (network outside locks; merge under cross-process lock).
-    pub async fn enrich_capture(&self, cfg: &EngramConfig, id: &str) -> Result<Option<CaptureItem>> {
+    pub async fn enrich_capture(
+        &self,
+        cfg: &EngramConfig,
+        id: &str,
+    ) -> Result<Option<CaptureItem>> {
         enrich_capture_on(&self.paths, &self.pool, cfg, id).await
     }
 
@@ -161,7 +165,9 @@ impl VaultStore {
     ) -> std::result::Result<PatchOutcome, PatchError> {
         self.write(|idx| {
             let Some(resolved_id) = idx.resolve_id(id_or_prefix)? else {
-                return Ok(Err(PatchError::NotFound(format!("capture not found: {id_or_prefix}"))));
+                return Ok(Err(PatchError::NotFound(format!(
+                    "capture not found: {id_or_prefix}"
+                ))));
             };
             let validated = match validate_capture_patch(idx, &resolved_id, req, link_source) {
                 Ok(v) => v,
@@ -176,9 +182,15 @@ impl VaultStore {
                 Ok(c)
             })?
             else {
-                return Ok(Err(PatchError::NotFound(format!("capture not found: {id_or_prefix}"))));
+                return Ok(Err(PatchError::NotFound(format!(
+                    "capture not found: {id_or_prefix}"
+                ))));
             };
-            Ok(Ok(PatchOutcome { item, changed, ocr_merged }))
+            Ok(Ok(PatchOutcome {
+                item,
+                changed,
+                ocr_merged,
+            }))
         })?
     }
 
@@ -312,7 +324,8 @@ impl VaultStore {
                     }
                     let _lock = capture_write_lock(&self.paths, &id)?;
                     // Re-check under lock in case another writer recreated or renamed the capture.
-                    if idx.rel_path_for_id(&id)?.as_deref() == Some(norm.as_str()) && !full.exists() {
+                    if idx.rel_path_for_id(&id)?.as_deref() == Some(norm.as_str()) && !full.exists()
+                    {
                         idx.delete_capture(&id)?;
                         delta.removed_ids.push(id);
                     }
@@ -329,7 +342,10 @@ fn is_capture_rel_path(rel: &str) -> bool {
     if !rel.starts_with("captures/") || !rel.ends_with(".md") {
         return false;
     }
-    let name = Path::new(rel).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let name = Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
     !name.starts_with('.') && !name.contains(".conflict-") && !name.contains(".tmp")
 }
 
@@ -376,7 +392,10 @@ mod tests {
         // Keyset pagination newest-first: 2 + 2 + 1 = all 5 without duplicates or drops.
         let mut seen = Vec::new();
         let mut cur: Option<String> = None;
-        let filter = CaptureFilter { limit: 2, ..Default::default() };
+        let filter = CaptureFilter {
+            limit: 2,
+            ..Default::default()
+        };
         loop {
             let (page, next) = store
                 .read(|idx| idx.list_filtered_page(&filter, cur.as_deref()))
@@ -394,7 +413,11 @@ mod tests {
         // Pinned-first pagination puts pinned items (3, 1) before (4, 2, 0).
         let mut seen_pinned = Vec::new();
         let mut cur: Option<String> = None;
-        let pfilter = CaptureFilter { limit: 2, pinned_first: true, ..Default::default() };
+        let pfilter = CaptureFilter {
+            limit: 2,
+            pinned_first: true,
+            ..Default::default()
+        };
         loop {
             let (page, next) = store
                 .read(|idx| idx.list_filtered_page(&pfilter, cur.as_deref()))
@@ -405,21 +428,46 @@ mod tests {
             }
             cur = next;
         }
-        assert_eq!(seen_pinned, vec![ids[3].clone(), ids[1].clone(), ids[4].clone(), ids[2].clone(), ids[0].clone()]);
+        assert_eq!(
+            seen_pinned,
+            vec![
+                ids[3].clone(),
+                ids[1].clone(),
+                ids[4].clone(),
+                ids[2].clone(),
+                ids[0].clone()
+            ]
+        );
 
         // Invalid or mismatched cursor fails cleanly.
-        assert!(store.read(|idx| idx.list_filtered_page(&filter, Some("not-base64!!!"))).is_err());
-        let (_, first_pinned_cur) = store.read(|idx| idx.list_filtered_page(&pfilter, None)).unwrap();
-        assert!(store.read(|idx| idx.list_filtered_page(&filter, first_pinned_cur.as_deref())).is_err());
+        assert!(
+            store
+                .read(|idx| idx.list_filtered_page(&filter, Some("not-base64!!!")))
+                .is_err()
+        );
+        let (_, first_pinned_cur) = store
+            .read(|idx| idx.list_filtered_page(&pfilter, None))
+            .unwrap();
+        assert!(
+            store
+                .read(|idx| idx.list_filtered_page(&filter, first_pinned_cur.as_deref()))
+                .is_err()
+        );
 
         // Activity cursor pagination across 3 accessed captures.
         for id in [&ids[0], &ids[1], &ids[2]] {
-            store.write(|idx| idx.record_access(id, true, Some("claude-code"))).unwrap();
+            store
+                .write(|idx| idx.record_access(id, true, Some("claude-code")))
+                .unwrap();
         }
-        let (a1, acur) = store.read(|idx| idx.list_activity_page(None, None, 2, None)).unwrap();
+        let (a1, acur) = store
+            .read(|idx| idx.list_activity_page(None, None, 2, None))
+            .unwrap();
         assert_eq!(a1.len(), 2);
         assert!(acur.is_some());
-        let (a2, acur2) = store.read(|idx| idx.list_activity_page(None, None, 2, acur.as_deref())).unwrap();
+        let (a2, acur2) = store
+            .read(|idx| idx.list_activity_page(None, None, 2, acur.as_deref()))
+            .unwrap();
         assert_eq!(a2.len(), 1);
         assert!(acur2.is_none());
 

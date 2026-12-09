@@ -38,10 +38,12 @@ struct OrbitMark: View {
                     let (c, r) = OrbitGeometry.dot(i)
                     let p = rotate(c, by: rotation.radians)
                     let rr = r * (i < pulses.count ? pulses[i] : 1) * s
-                    context.fill(Path(ellipseIn: CGRect(x: p.x * s - rr, y: p.y * s - rr, width: rr * 2, height: rr * 2)), with: .color(dots))
+                    context.fill(
+                        Path(ellipseIn: CGRect(x: p.x * s - rr, y: p.y * s - rr, width: rr * 2, height: rr * 2)), with: .color(dots))
                 }
                 let cr = OrbitGeometry.coreRadius * coreScale * s
-                context.fill(Path(ellipseIn: CGRect(x: 50 * s - cr, y: 50 * s - cr, width: cr * 2, height: cr * 2)), with: .color(coreColor))
+                context.fill(
+                    Path(ellipseIn: CGRect(x: 50 * s - cr, y: 50 * s - cr, width: cr * 2, height: cr * 2)), with: .color(coreColor))
             }
         }
         .frame(width: size, height: size)
@@ -49,7 +51,8 @@ struct OrbitMark: View {
     }
 
     private func rotate(_ p: CGPoint, by a: CGFloat) -> CGPoint {
-        let dx = p.x - 50, dy = p.y - 50
+        let dx = p.x - 50
+        let dy = p.y - 50
         return CGPoint(x: 50 + dx * cos(a) - dy * sin(a), y: 50 + dx * sin(a) + dy * cos(a))
     }
 }
@@ -90,7 +93,9 @@ extension OrbitMark {
             NSColor(hex: 0x1D1D1F).setFill()
             for i in 0..<6 {
                 let (c, r) = OrbitGeometry.dot(i)
-                NSBezierPath(ovalIn: NSRect(x: tile.minX + (c.x - r) * s, y: tile.minY + (c.y - r) * s, width: r * 2 * s, height: r * 2 * s)).fill()
+                NSBezierPath(
+                    ovalIn: NSRect(x: tile.minX + (c.x - r) * s, y: tile.minY + (c.y - r) * s, width: r * 2 * s, height: r * 2 * s)
+                ).fill()
             }
             NSColor(hex: 0x0A84FF).setFill()
             let cr = OrbitGeometry.coreRadius * s

@@ -46,10 +46,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private(set) var captureShortcutConflict = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Diagnostics.log("app_launched", fields: [
-            "version": AppVersion.display,
-            "dev_space": DevSpace.isOn ? "1" : "0",
-        ])
+        Diagnostics.log(
+            "app_launched",
+            fields: [
+                "version": AppVersion.display,
+                "dev_space": DevSpace.isOn ? "1" : "0",
+            ])
         Typeface.registerBundledFonts()
         NSApp.applicationIconImage = OrbitMark.appIconImage()
         app.applyTheme()
@@ -162,7 +164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func showCapture() {
-        let context: GrabbedContext? = CaptureSettings.attachContext
+        let context: GrabbedContext? =
+            CaptureSettings.attachContext
             ? captureTarget().map { ContextGrabber.capture(targetApp: $0) }
             : nil
         capture.show(context: context)
@@ -287,11 +290,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.isMovableByWindowBackground = true
         window.delegate = self
         window.backgroundColor = NSColor(Palette.ground)
-        window.contentView = pinnedHost(OnboardingView(app: app, client: client) { [weak self] in
-            UserDefaults.standard.set(true, forKey: "onboarded")
-            self?.onboardingWindow?.close()
-            self?.showMain()
-        }, size: size)
+        window.contentView = pinnedHost(
+            OnboardingView(app: app, client: client) { [weak self] in
+                UserDefaults.standard.set(true, forKey: "onboarded")
+                self?.onboardingWindow?.close()
+                self?.showMain()
+            }, size: size)
         window.setContentSize(size)
         window.center()
         return window
@@ -364,13 +368,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         } else {
             text = healthy ? "Running" : "Not running"
         }
-        statusLine.attributedTitle = NSAttributedString(string: text, attributes: [
-            .font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.secondaryLabelColor,
-        ])
+        statusLine.attributedTitle = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.secondaryLabelColor,
+            ])
         Task { await client.fetchStatus() }
     }
 
-    private func menuItem(_ title: String, _ action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+    private func menuItem(_ title: String, _ action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem
+    {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.keyEquivalentModifierMask = modifiers
         item.target = self
@@ -388,7 +395,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         appMenu.addItem(menuItem("Settings…", #selector(openSettingsAction), key: ","))
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Engram", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(
+            withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
@@ -437,13 +445,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     @objc private func openCaptureAction() { showCapture() }
-    @objc private func openAskAction() { app.tab = .ask; showMain(); app.focusAskTrigger += 1 }
+    @objc private func openAskAction() {
+        app.tab = .ask
+        showMain()
+        app.focusAskTrigger += 1
+    }
     @objc private func openMainAction() { showMain() }
     @objc private func openSettingsAction() { showSettings(nil) }
     @objc private func quitAction() { NSApp.terminate(nil) }
-    @objc private func tabAsk() { app.tab = .ask; showMain() }
-    @objc private func tabBrain() { app.tab = .brain; showMain() }
-    @objc private func tabLibrary() { app.tab = .library; showMain() }
+    @objc private func tabAsk() {
+        app.tab = .ask
+        showMain()
+    }
+    @objc private func tabBrain() {
+        app.tab = .brain
+        showMain()
+    }
+    @objc private func tabLibrary() {
+        app.tab = .library
+        showMain()
+    }
     @objc private func refreshAction() { Task { await client.refreshAll() } }
 }
 
@@ -456,10 +477,10 @@ final class MainWindow: NSWindow {
 
     func layoutTrafficLights() {
         guard !styleMask.contains(.fullScreen),
-              let close = standardWindowButton(.closeButton),
-              let minimize = standardWindowButton(.miniaturizeButton),
-              let zoom = standardWindowButton(.zoomButton),
-              let container = close.superview?.superview
+            let close = standardWindowButton(.closeButton),
+            let minimize = standardWindowButton(.miniaturizeButton),
+            let zoom = standardWindowButton(.zoomButton),
+            let container = close.superview?.superview
         else { return }
         let height = trafficLightTop * 2 + close.frame.height
         var frame = container.frame

@@ -111,10 +111,11 @@ final class AskModel: ObservableObject {
         let generation = askGeneration
         askTask?.cancel()
         if phase == .answer, !question.isEmpty, !answer.isEmpty || answerError != nil {
-            history.append(AskTurn(
-                question: question, answer: answer, sources: sources,
-                harness: activeHarness, error: answerError, interrupted: wasAnswering && answerError == nil
-            ))
+            history.append(
+                AskTurn(
+                    question: question, answer: answer, sources: sources,
+                    harness: activeHarness, error: answerError, interrupted: wasAnswering && answerError == nil
+                ))
         } else if phase == .home {
             history = []
         }
@@ -198,9 +199,10 @@ final class AskModel: ObservableObject {
         matches = []
         Task {
             do {
-                let saved = try await client.submitCapture(CaptureRequestPayload(
-                    content: thought, intent: "", captureType: "note", skipEnrich: true
-                ))
+                let saved = try await client.submitCapture(
+                    CaptureRequestPayload(
+                        content: thought, intent: "", captureType: "note", skipEnrich: true
+                    ))
                 let space = saved.frontmatter.space
                 app.show(space == "inbox" ? "Saved. Engram will file it" : "Saved to \(app.spaceName(space))", dot: Palette.area(space))
                 await loadRecent()

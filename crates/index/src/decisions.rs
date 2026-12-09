@@ -10,17 +10,20 @@
 //! [`build_decision_engine`] picks one from `[decisions]` in `engram.toml`.
 
 use crate::classifier::{ClassifyInput, LocalClassifier};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use engram_core::normalize_group_path;
-use engram_protocol::{CaptureLink, CaptureType, EngramConfig, LinkSource, LinkTargetKind, SpaceDef};
-use serde_json::{json, Map, Value};
+use engram_protocol::{
+    CaptureLink, CaptureType, EngramConfig, LinkSource, LinkTargetKind, SpaceDef,
+};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
-pub const GEMINI_DECISIONS_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+pub const GEMINI_DECISIONS_ENDPOINT: &str =
+    "https://generativelanguage.googleapis.com/v1beta/decisions";
 pub const GEMINI_DECISIONS_MODEL: &str = "gemini-decision-1";
 pub const GEMINI_KEY_ENV: &str = "GEMINI_API_KEY";
 pub const JEV_DECISIONS_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
@@ -41,23 +44,50 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Closed set of image categories. `other` is never stored (see [`DecisionOutcome::media_category`]).
 pub const IMAGE_CATEGORIES: &[(&str, &str)] = &[
-    ("ui-design", "Screenshot of an app, website or product interface, or a UI/UX design mockup."),
+    (
+        "ui-design",
+        "Screenshot of an app, website or product interface, or a UI/UX design mockup.",
+    ),
     ("code", "Source code, a terminal, a config file or an IDE."),
-    ("tweet", "A social media post (X/Twitter, Threads, LinkedIn, Instagram) showing its author and text."),
-    ("diagram", "A diagram, flowchart, architecture sketch, mind map or whiteboard."),
+    (
+        "tweet",
+        "A social media post (X/Twitter, Threads, LinkedIn, Instagram) showing its author and text.",
+    ),
+    (
+        "diagram",
+        "A diagram, flowchart, architecture sketch, mind map or whiteboard.",
+    ),
     ("slide", "A presentation slide or a text-heavy title card."),
-    ("photo", "A real-world photograph of people, places or objects."),
+    (
+        "photo",
+        "A real-world photograph of people, places or objects.",
+    ),
     ("meme", "A meme, joke or reaction image."),
-    ("chart", "A data chart, graph, metrics dashboard or table of numbers."),
+    (
+        "chart",
+        "A data chart, graph, metrics dashboard or table of numbers.",
+    ),
     ("receipt", "A receipt, invoice, order confirmation or bill."),
     ("other", "Anything else, or not clearly one of the above."),
 ];
 
 /// Behavioral `noul` questions and the tag each one adds.
 const BEHAVIOR_QUESTIONS: &[(&str, &str, &str)] = &[
-    ("is_inspiration", "inspiration", "Is the user saving this primarily as creative, design, or video inspiration?"),
-    ("is_reference", "reference", "Is this a factual or technical reference, tool, or article to consult later?"),
-    ("is_actionable", "actionable", "Does this describe a concrete task, idea, or experiment the user plans to act on?"),
+    (
+        "is_inspiration",
+        "inspiration",
+        "Is the user saving this primarily as creative, design, or video inspiration?",
+    ),
+    (
+        "is_reference",
+        "reference",
+        "Is this a factual or technical reference, tool, or article to consult later?",
+    ),
+    (
+        "is_actionable",
+        "actionable",
+        "Does this describe a concrete task, idea, or experiment the user plans to act on?",
+    ),
 ];
 
 const SPACE_LINK_PREFIX: &str = "connect_space:";
@@ -131,7 +161,9 @@ pub struct DecisionOutcome {
 
 /// Split a [`DecisionOutcome::group`] value into `(space, group path)`.
 pub fn split_group_choice(qualified: &str) -> Option<(&str, &str)> {
-    qualified.split_once('/').filter(|(space, group)| !space.is_empty() && !group.is_empty())
+    qualified
+        .split_once('/')
+        .filter(|(space, group)| !space.is_empty() && !group.is_empty())
 }
 
 #[async_trait]
@@ -152,7 +184,13 @@ pub struct DecisionThresholds {
 
 impl DecisionThresholds {
     pub fn from_config(cfg: &engram_protocol::DecisionsConfig) -> Self {
-        let clean = |v: f32, default: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { default };
+        let clean = |v: f32, default: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                default
+            }
+        };
         Self {
             confidence: clean(cfg.confidence_threshold, 0.70),
             link: clean(cfg.link_threshold, 0.72),
@@ -200,7 +238,9 @@ fn askable_neighbors(input: &DecisionInput) -> impl Iterator<Item = &DecisionCan
 /// `"<space>/<group>"` options, current space first, capped so `none` still fits.
 /// When the capture cannot move (`!can_route_space`), options are scoped to `current_space`.
 fn group_options(input: &DecisionInput) -> Vec<(String, String)> {
-    let space_names: BTreeMap<&str, &str> = non_inbox_spaces(input).map(|s| (s.slug.as_str(), s.name.as_str())).collect();
+    let space_names: BTreeMap<&str, &str> = non_inbox_spaces(input)
+        .map(|s| (s.slug.as_str(), s.name.as_str()))
+        .collect();
     let mut ordered: Vec<(&String, &Vec<String>)> = input
         .existing_groups
         .iter()
@@ -214,7 +254,9 @@ fn group_options(input: &DecisionInput) -> Vec<(String, String)> {
         .into_iter()
         .flat_map(|(space, groups)| {
             let name = space_names[space.as_str()];
-            groups.iter().map(move |g| (format!("{space}/{g}"), format!("{g} (in {name})")))
+            groups
+                .iter()
+                .map(move |g| (format!("{space}/{g}"), format!("{g} (in {name})")))
         })
         .take(MAX_CHOICE_OPTIONS - 1)
         .collect();
@@ -252,12 +294,19 @@ fn build_questions(input: &DecisionInput, ask_image_category: bool) -> Vec<Quest
             id: "image_category".into(),
             prompt: "What kind of image is this saved item?".into(),
             kind: QuestionKind::Choice(
-                IMAGE_CATEGORIES.iter().map(|(v, d)| (v.to_string(), d.to_string())).collect(),
+                IMAGE_CATEGORIES
+                    .iter()
+                    .map(|(v, d)| (v.to_string(), d.to_string()))
+                    .collect(),
             ),
         });
     }
     for (id, _, prompt) in BEHAVIOR_QUESTIONS {
-        questions.push(Question { id: id.to_string(), prompt: prompt.to_string(), kind: QuestionKind::Noul });
+        questions.push(Question {
+            id: id.to_string(),
+            prompt: prompt.to_string(),
+            kind: QuestionKind::Noul,
+        });
     }
     for space in non_inbox_spaces(input) {
         if !input.can_route_space && space.slug == input.current_space {
@@ -317,7 +366,8 @@ fn probability(v: &Value) -> Option<f32> {
 }
 
 fn first<'a>(entry: &'a Value, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter().find_map(|k| entry.get(*k).filter(|v| !v.is_null()))
+    keys.iter()
+        .find_map(|k| entry.get(*k).filter(|v| !v.is_null()))
 }
 
 /// The answer for question `id` from a map (`{"space": {...}}`) or an array
@@ -396,19 +446,29 @@ fn outcome_from_answers(
                 .filter(|(slug, c)| passes(*c) && non_inbox_spaces(input).any(|s| &s.slug == slug))
         })
         .flatten();
-    let effective_space = space.as_ref().map(|(s, _)| s.clone()).unwrap_or_else(|| input.current_space.clone());
+    let effective_space = space
+        .as_ref()
+        .map(|(s, _)| s.clone())
+        .unwrap_or_else(|| input.current_space.clone());
 
-    let group = choice_answer(answers, "group").filter(|(_, c)| passes(*c)).and_then(|(value, c)| {
-        let (space, raw) = split_group_choice(&value)?;
-        let group = normalize_group_path(raw)?;
-        let known = input.existing_groups.get(space).is_some_and(|g| g.contains(&group));
-        (space == effective_space && known).then(|| (format!("{space}/{group}"), c))
-    });
+    let group = choice_answer(answers, "group")
+        .filter(|(_, c)| passes(*c))
+        .and_then(|(value, c)| {
+            let (space, raw) = split_group_choice(&value)?;
+            let group = normalize_group_path(raw)?;
+            let known = input
+                .existing_groups
+                .get(space)
+                .is_some_and(|g| g.contains(&group));
+            (space == effective_space && known).then(|| (format!("{space}/{group}"), c))
+        });
 
     let media_category = asked_image_category
         .then(|| choice_answer(answers, "image_category"))
         .flatten()
-        .filter(|(v, c)| passes(*c) && v != "other" && IMAGE_CATEGORIES.iter().any(|(cat, _)| cat == v));
+        .filter(|(v, c)| {
+            passes(*c) && v != "other" && IMAGE_CATEGORIES.iter().any(|(cat, _)| cat == v)
+        });
 
     let tags = BEHAVIOR_QUESTIONS
         .iter()
@@ -418,12 +478,22 @@ fn outcome_from_answers(
 
     let mut space_links: Vec<(&SpaceDef, f32)> = non_inbox_spaces(input)
         .filter(|s| s.slug != effective_space)
-        .filter_map(|s| Some((s, noul_answer(answers, &format!("{SPACE_LINK_PREFIX}{}", s.slug))?)))
+        .filter_map(|s| {
+            Some((
+                s,
+                noul_answer(answers, &format!("{SPACE_LINK_PREFIX}{}", s.slug))?,
+            ))
+        })
         .filter(|(_, p)| *p >= thresholds.link)
         .collect();
     space_links.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.slug.cmp(&b.0.slug)));
     let mut capture_links: Vec<(&DecisionCandidateNeighbor, f32)> = askable_neighbors(input)
-        .filter_map(|n| Some((n, noul_answer(answers, &format!("{CAPTURE_LINK_PREFIX}{}", n.id))?)))
+        .filter_map(|n| {
+            Some((
+                n,
+                noul_answer(answers, &format!("{CAPTURE_LINK_PREFIX}{}", n.id))?,
+            ))
+        })
         .filter(|(_, p)| *p >= thresholds.link)
         .collect();
     capture_links.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
@@ -438,13 +508,18 @@ fn outcome_from_answers(
             source: LinkSource::Auto,
             weight: p,
         })
-        .chain(capture_links.into_iter().take(MAX_CAPTURE_LINKS).map(|(n, p)| CaptureLink {
-            target: n.id.clone(),
-            target_kind: LinkTargetKind::Capture,
-            reason: Some(format!("Related to {}", n.title)),
-            source: LinkSource::Auto,
-            weight: p,
-        }))
+        .chain(
+            capture_links
+                .into_iter()
+                .take(MAX_CAPTURE_LINKS)
+                .map(|(n, p)| CaptureLink {
+                    target: n.id.clone(),
+                    target_kind: LinkTargetKind::Capture,
+                    reason: Some(format!("Related to {}", n.title)),
+                    source: LinkSource::Auto,
+                    weight: p,
+                }),
+        )
         .collect();
 
     DecisionOutcome {
@@ -552,19 +627,45 @@ impl RemoteDecisionsEngine {
             wire,
             endpoint,
             model: model.to_string(),
-            api_key: api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+            api_key: api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
             key_env: None,
             thresholds,
             http,
         })
     }
 
-    pub fn gemini(endpoint: &str, model: &str, api_key: Option<String>, thresholds: DecisionThresholds) -> Result<Self> {
-        Self::new("gemini-decisions", DecisionsWire::Gemini, endpoint, model, api_key, thresholds)
+    pub fn gemini(
+        endpoint: &str,
+        model: &str,
+        api_key: Option<String>,
+        thresholds: DecisionThresholds,
+    ) -> Result<Self> {
+        Self::new(
+            "gemini-decisions",
+            DecisionsWire::Gemini,
+            endpoint,
+            model,
+            api_key,
+            thresholds,
+        )
     }
 
-    pub fn jev(endpoint: &str, model: &str, api_key: Option<String>, thresholds: DecisionThresholds) -> Result<Self> {
-        Self::new("jev", DecisionsWire::Jev, endpoint, model, api_key, thresholds)
+    pub fn jev(
+        endpoint: &str,
+        model: &str,
+        api_key: Option<String>,
+        thresholds: DecisionThresholds,
+    ) -> Result<Self> {
+        Self::new(
+            "jev",
+            DecisionsWire::Jev,
+            endpoint,
+            model,
+            api_key,
+            thresholds,
+        )
     }
 
     pub fn custom(
@@ -579,7 +680,9 @@ impl RemoteDecisionsEngine {
 
     fn asks_image_category(&self, input: &DecisionInput) -> bool {
         match self.wire {
-            DecisionsWire::Gemini => input.image.is_some() || input.capture_type == CaptureType::Screenshot,
+            DecisionsWire::Gemini => {
+                input.image.is_some() || input.capture_type == CaptureType::Screenshot
+            }
             // Text only: categorize screenshots from their OCR text.
             DecisionsWire::Jev => input.capture_type == CaptureType::Screenshot,
         }
@@ -597,24 +700,40 @@ impl RemoteDecisionsEngine {
             (Some(key), DecisionsWire::Gemini) => req = req.header("x-goog-api-key", key),
             (Some(key), DecisionsWire::Jev) => req = req.bearer_auth(key),
             (None, _) if self.name != "custom" => {
-                bail!("{} Decisions needs an API key in ${}", self.name, self.key_env.as_deref().unwrap_or("<unset>"))
+                bail!(
+                    "{} Decisions needs an API key in ${}",
+                    self.name,
+                    self.key_env.as_deref().unwrap_or("<unset>")
+                )
             }
             (None, _) => {}
         }
         let host = self.endpoint.host_str().unwrap_or("?").to_string();
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow!("{} Decisions request to {host} failed: {}", self.name, e.without_url()))?;
+        let resp = req.send().await.map_err(|e| {
+            anyhow!(
+                "{} Decisions request to {host} failed: {}",
+                self.name,
+                e.without_url()
+            )
+        })?;
         let status = resp.status();
         if !status.is_success() {
             bail!("{} Decisions API returned HTTP {status}", self.name);
         }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| anyhow!("{} Decisions response was not JSON: {}", self.name, e.without_url()))?;
-        Ok(outcome_from_answers(&self.name, input, answers_of(&body), self.thresholds, ask_image))
+        let body: Value = resp.json().await.map_err(|e| {
+            anyhow!(
+                "{} Decisions response was not JSON: {}",
+                self.name,
+                e.without_url()
+            )
+        })?;
+        Ok(outcome_from_answers(
+            &self.name,
+            input,
+            answers_of(&body),
+            self.thresholds,
+            ask_image,
+        ))
     }
 }
 
@@ -655,7 +774,11 @@ impl DecisionEngine for FallbackDecisionEngine {
         match self.primary.analyze(input).await {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
-                warn!("{} Decisions failed for {}; using local rules: {e:#}", self.primary.provider_name(), input.capture_id);
+                warn!(
+                    "{} Decisions failed for {}; using local rules: {e:#}",
+                    self.primary.provider_name(),
+                    input.capture_id
+                );
                 self.local.analyze(input).await
             }
         }
@@ -676,7 +799,10 @@ pub struct LocalDecisionsEngine {
 
 impl LocalDecisionsEngine {
     pub fn new(thresholds: DecisionThresholds) -> Self {
-        Self { thresholds, classifier: LocalClassifier::new(thresholds.confidence) }
+        Self {
+            thresholds,
+            classifier: LocalClassifier::new(thresholds.confidence),
+        }
     }
 
     pub fn analyze_sync(&self, input: &DecisionInput) -> DecisionOutcome {
@@ -688,7 +814,9 @@ impl LocalDecisionsEngine {
             capture_type: input.capture_type.clone(),
             spaces: input.spaces.clone(),
         });
-        let space = (input.can_route_space && cls.space != "inbox" && cls.confidence >= self.thresholds.confidence)
+        let space = (input.can_route_space
+            && cls.space != "inbox"
+            && cls.confidence >= self.thresholds.confidence)
             .then(|| (cls.space.clone(), cls.confidence));
         let effective_space = space
             .as_ref()
@@ -700,17 +828,26 @@ impl LocalDecisionsEngine {
             .into_iter()
             .filter(|t| space.is_some() && BEHAVIOR_QUESTIONS.iter().any(|(_, tag, _)| tag == t))
             .collect();
-        let media_category = (input.capture_type == CaptureType::Screenshot || input.image.is_some())
-            .then(|| guess_image_category(&input.content))
-            .flatten()
-            .filter(|(_, c)| *c >= self.thresholds.confidence)
-            .map(|(cat, c)| (cat.to_string(), c));
+        let media_category = (input.capture_type == CaptureType::Screenshot
+            || input.image.is_some())
+        .then(|| guess_image_category(&input.content))
+        .flatten()
+        .filter(|(_, c)| *c >= self.thresholds.confidence)
+        .map(|(cat, c)| (cat.to_string(), c));
         let mut neighbors: Vec<&DecisionCandidateNeighbor> = input
             .neighbor_candidates
             .iter()
-            .filter(|n| n.id != input.capture_id && n.similarity.is_finite() && n.similarity >= self.thresholds.link)
+            .filter(|n| {
+                n.id != input.capture_id
+                    && n.similarity.is_finite()
+                    && n.similarity >= self.thresholds.link
+            })
             .collect();
-        neighbors.sort_by(|a, b| b.similarity.total_cmp(&a.similarity).then_with(|| a.id.cmp(&b.id)));
+        neighbors.sort_by(|a, b| {
+            b.similarity
+                .total_cmp(&a.similarity)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let links = neighbors
             .into_iter()
             .take(MAX_CAPTURE_LINKS)
@@ -727,7 +864,14 @@ impl LocalDecisionsEngine {
                 weight: n.similarity.clamp(0.0, 1.0),
             })
             .collect();
-        DecisionOutcome { provider: "local".into(), space, group: None, media_category, tags, links }
+        DecisionOutcome {
+            provider: "local".into(),
+            space,
+            group: None,
+            media_category,
+            tags,
+            links,
+        }
     }
 }
 
@@ -746,12 +890,99 @@ impl DecisionEngine for LocalDecisionsEngine {
 
 /// Keyword clues per image category, matched against lowercased OCR text.
 const IMAGE_CLUES: &[(&str, &[&str])] = &[
-    ("code", &["fn ", "func ", "def ", "struct ", "interface ", "import {", "return;", "const ", "let mut ", "=>", "();", "#include", "pub fn ", "async fn ", "console.log", "println!", "npm ", "cargo "]),
-    ("tweet", &["retweet", "repost", "replying to", " likes", " views", "quote", "followers", "x.com", "twitter", "@"]),
-    ("ui-design", &["sign in", "log in", "sign up", "get started", "dashboard", "settings", "submit", "cancel", "search", "menu", "profile", "onboarding", "button", "navbar", "figma", "continue"]),
-    ("receipt", &["subtotal", "total", "tax", "receipt", "invoice", "amount due", "qty", "order #", "paid", "visa"]),
-    ("chart", &["chart", "graph", "y-axis", "x-axis", "q1", "q2", "q3", "q4", "yoy", "mom", "% growth"]),
-    ("diagram", &["diagram", "flowchart", "architecture", "→", "->", "sequence", "node", "edge"]),
+    (
+        "code",
+        &[
+            "fn ",
+            "func ",
+            "def ",
+            "struct ",
+            "interface ",
+            "import {",
+            "return;",
+            "const ",
+            "let mut ",
+            "=>",
+            "();",
+            "#include",
+            "pub fn ",
+            "async fn ",
+            "console.log",
+            "println!",
+            "npm ",
+            "cargo ",
+        ],
+    ),
+    (
+        "tweet",
+        &[
+            "retweet",
+            "repost",
+            "replying to",
+            " likes",
+            " views",
+            "quote",
+            "followers",
+            "x.com",
+            "twitter",
+            "@",
+        ],
+    ),
+    (
+        "ui-design",
+        &[
+            "sign in",
+            "log in",
+            "sign up",
+            "get started",
+            "dashboard",
+            "settings",
+            "submit",
+            "cancel",
+            "search",
+            "menu",
+            "profile",
+            "onboarding",
+            "button",
+            "navbar",
+            "figma",
+            "continue",
+        ],
+    ),
+    (
+        "receipt",
+        &[
+            "subtotal",
+            "total",
+            "tax",
+            "receipt",
+            "invoice",
+            "amount due",
+            "qty",
+            "order #",
+            "paid",
+            "visa",
+        ],
+    ),
+    (
+        "chart",
+        &[
+            "chart", "graph", "y-axis", "x-axis", "q1", "q2", "q3", "q4", "yoy", "mom", "% growth",
+        ],
+    ),
+    (
+        "diagram",
+        &[
+            "diagram",
+            "flowchart",
+            "architecture",
+            "→",
+            "->",
+            "sequence",
+            "node",
+            "edge",
+        ],
+    ),
 ];
 
 /// The image category OCR text points to clearly (at least 3 clues, more than any other),
@@ -775,9 +1006,13 @@ fn guess_image_category(text: &str) -> Option<(&'static str, f32)> {
 /// Check that `raw` is an absolute `http`/`https` URL with a host, no embedded credentials,
 /// and no query string (so API keys never travel in URLs).
 pub fn validate_endpoint(raw: &str) -> Result<url::Url> {
-    let url = url::Url::parse(raw.trim()).map_err(|_| anyhow!("Decisions endpoint is not a valid URL"))?;
+    let url = url::Url::parse(raw.trim())
+        .map_err(|_| anyhow!("Decisions endpoint is not a valid URL"))?;
     if !matches!(url.scheme(), "http" | "https") {
-        bail!("Decisions endpoint must use http or https, not `{}`", url.scheme());
+        bail!(
+            "Decisions endpoint must use http or https, not `{}`",
+            url.scheme()
+        );
     }
     if url.host_str().is_none_or(str::is_empty) {
         bail!("Decisions endpoint has no host");
@@ -792,7 +1027,10 @@ pub fn validate_endpoint(raw: &str) -> Result<url::Url> {
 }
 
 fn clean_opt(s: &Option<String>) -> Option<String> {
-    s.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+    s.as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
 }
 
 /// The engine `[decisions]` resolves to, before any network or key check.
@@ -809,7 +1047,9 @@ enum Resolved {
 }
 
 fn env_key(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
-    env(name).map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+    env(name)
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
 }
 
 fn resolve(cfg: &EngramConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved {
@@ -817,32 +1057,35 @@ fn resolve(cfg: &EngramConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved
     let d_endpoint = clean_opt(&d.endpoint);
     let d_model = clean_opt(&d.model);
     let d_key_env = clean_opt(&d.api_key_env);
-    let gemini = |endpoint: Option<String>, model: Option<String>, key_env: Option<String>| Resolved::Remote {
-        name: "gemini-decisions",
-        wire: DecisionsWire::Gemini,
-        endpoint: endpoint.unwrap_or_else(|| GEMINI_DECISIONS_ENDPOINT.into()),
-        model: model.unwrap_or_else(|| GEMINI_DECISIONS_MODEL.into()),
-        key_env: Some(key_env.unwrap_or_else(|| GEMINI_KEY_ENV.into())),
+    let gemini = |endpoint: Option<String>, model: Option<String>, key_env: Option<String>| {
+        Resolved::Remote {
+            name: "gemini-decisions",
+            wire: DecisionsWire::Gemini,
+            endpoint: endpoint.unwrap_or_else(|| GEMINI_DECISIONS_ENDPOINT.into()),
+            model: model.unwrap_or_else(|| GEMINI_DECISIONS_MODEL.into()),
+            key_env: Some(key_env.unwrap_or_else(|| GEMINI_KEY_ENV.into())),
+        }
     };
-    let jev = |endpoint: Option<String>, model: Option<String>, key_env: Option<String>| Resolved::Remote {
-        name: "jev",
-        wire: DecisionsWire::Jev,
-        endpoint: endpoint.unwrap_or_else(|| JEV_DECISIONS_ENDPOINT.into()),
-        model: model.unwrap_or_else(|| JEV_DECISIONS_MODEL.into()),
-        key_env: Some(key_env.unwrap_or_else(|| JEV_KEY_ENV.into())),
+    let jev = |endpoint: Option<String>, model: Option<String>, key_env: Option<String>| {
+        Resolved::Remote {
+            name: "jev",
+            wire: DecisionsWire::Jev,
+            endpoint: endpoint.unwrap_or_else(|| JEV_DECISIONS_ENDPOINT.into()),
+            model: model.unwrap_or_else(|| JEV_DECISIONS_MODEL.into()),
+            key_env: Some(key_env.unwrap_or_else(|| JEV_KEY_ENV.into())),
+        }
     };
     match d.provider.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => {
             if let Some(custom_env) = d_key_env.as_deref()
                 && env_key(env, custom_env).is_some()
             {
-                let looks_jev = d_endpoint
+                let looks_jev = d_endpoint.as_deref().is_some_and(|e| {
+                    let e = e.to_ascii_lowercase();
+                    e.contains("systemone") || e.contains("typesafe") || e.contains("jev")
+                }) || d_model
                     .as_deref()
-                    .is_some_and(|e| {
-                        let e = e.to_ascii_lowercase();
-                        e.contains("systemone") || e.contains("typesafe") || e.contains("jev")
-                    })
-                    || d_model.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("jev"));
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("jev"));
                 if looks_jev {
                     jev(d_endpoint, d_model, d_key_env)
                 } else {
@@ -864,9 +1107,19 @@ fn resolve(cfg: &EngramConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved
                 return Resolved::Local;
             };
             let gemini_shape = endpoint.to_ascii_lowercase().contains("decisions")
-                || d_model.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("gemini"));
-            let wire = if gemini_shape { DecisionsWire::Gemini } else { DecisionsWire::Jev };
-            let default_model = if gemini_shape { GEMINI_DECISIONS_MODEL } else { JEV_DECISIONS_MODEL };
+                || d_model
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("gemini"));
+            let wire = if gemini_shape {
+                DecisionsWire::Gemini
+            } else {
+                DecisionsWire::Jev
+            };
+            let default_model = if gemini_shape {
+                GEMINI_DECISIONS_MODEL
+            } else {
+                JEV_DECISIONS_MODEL
+            };
             Resolved::Remote {
                 name: "custom",
                 wire,
@@ -898,18 +1151,30 @@ pub fn build_decision_engine_with_env(
 ) -> Arc<dyn DecisionEngine> {
     let thresholds = DecisionThresholds::from_config(&cfg.decisions);
     let local = LocalDecisionsEngine::new(thresholds);
-    let Resolved::Remote { name, wire, endpoint, model, key_env } = resolve(cfg, env) else {
+    let Resolved::Remote {
+        name,
+        wire,
+        endpoint,
+        model,
+        key_env,
+    } = resolve(cfg, env)
+    else {
         return Arc::new(local);
     };
     let api_key = key_env.as_deref().and_then(|k| env_key(env, k));
     if api_key.is_none() && name != "custom" {
-        warn!("{name} Decisions needs an API key in ${}; using local rules", key_env.as_deref().unwrap_or("?"));
+        warn!(
+            "{name} Decisions needs an API key in ${}; using local rules",
+            key_env.as_deref().unwrap_or("?")
+        );
         return Arc::new(local);
     }
-    let built = RemoteDecisionsEngine::new(name, wire, &endpoint, &model, api_key, thresholds).map(|mut engine| {
-        engine.key_env = key_env;
-        Arc::new(engine) as Arc<dyn DecisionEngine>
-    });
+    let built = RemoteDecisionsEngine::new(name, wire, &endpoint, &model, api_key, thresholds).map(
+        |mut engine| {
+            engine.key_env = key_env;
+            Arc::new(engine) as Arc<dyn DecisionEngine>
+        },
+    );
     match built {
         Ok(remote) => Arc::new(FallbackDecisionEngine::new(remote, local)),
         Err(e) => {
@@ -941,16 +1206,31 @@ mod tests {
         reply: Value,
     }
 
-    async fn handle(State(mock): State<Mock>, headers: HeaderMap, uri: Uri, axum::Json(body): axum::Json<Value>) -> (StatusCode, axum::Json<Value>) {
+    async fn handle(
+        State(mock): State<Mock>,
+        headers: HeaderMap,
+        uri: Uri,
+        axum::Json(body): axum::Json<Value>,
+    ) -> (StatusCode, axum::Json<Value>) {
         mock.seen.lock().unwrap().push(Seen { headers, uri, body });
         (mock.status, axum::Json(mock.reply.clone()))
     }
 
     /// A local Decisions endpoint that records requests and returns `reply` with `status`.
-    async fn mock_server(path: &str, status: StatusCode, reply: Value) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    async fn mock_server(
+        path: &str,
+        status: StatusCode,
+        reply: Value,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let mock = Mock { seen: seen.clone(), status, reply };
-        let app = axum::Router::new().route(path, axum::routing::post(handle)).with_state(mock);
+        let mock = Mock {
+            seen: seen.clone(),
+            status,
+            reply,
+        };
+        let app = axum::Router::new()
+            .route(path, axum::routing::post(handle))
+            .with_state(mock);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1001,7 +1281,10 @@ mod tests {
                 neighbor("01FAR", "Sourdough schedule", 0.40),
                 neighbor("01SELF", "itself", 0.99),
             ],
-            image: Some(DecisionImage { mime_type: "image/png".into(), base64: "iVBORw0KGgo=".into() }),
+            image: Some(DecisionImage {
+                mime_type: "image/png".into(),
+                base64: "iVBORw0KGgo=".into(),
+            }),
         }
     }
 
@@ -1023,28 +1306,70 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_engine_sends_multimodal_choice_and_noul_questions_and_applies_thresholds() {
-        let (endpoint, seen) = mock_server("/v1beta/decisions", StatusCode::OK, gemini_reply()).await;
-        let engine = RemoteDecisionsEngine::gemini(&endpoint, GEMINI_DECISIONS_MODEL, Some("sk-test-123".into()), DecisionThresholds::default()).unwrap();
+        let (endpoint, seen) =
+            mock_server("/v1beta/decisions", StatusCode::OK, gemini_reply()).await;
+        let engine = RemoteDecisionsEngine::gemini(
+            &endpoint,
+            GEMINI_DECISIONS_MODEL,
+            Some("sk-test-123".into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let out = engine.analyze(&input()).await.unwrap();
 
         let req = seen.lock().unwrap().remove(0);
         assert_eq!(req.headers.get("x-goog-api-key").unwrap(), "sk-test-123");
         assert!(req.headers.get("authorization").is_none());
-        assert!(req.uri.query().is_none(), "key must never go in the URL: {}", req.uri);
+        assert!(
+            req.uri.query().is_none(),
+            "key must never go in the URL: {}",
+            req.uri
+        );
         assert_eq!(req.body["model"], "gemini-decision-1");
         let parts = req.body["input"].as_array().expect("multimodal parts");
-        assert!(parts[0]["text"].as_str().unwrap().contains("storytelling arc"));
-        assert_eq!(parts[1]["inline_data"], json!({ "mime_type": "image/png", "data": "iVBORw0KGgo=" }));
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("storytelling arc")
+        );
+        assert_eq!(
+            parts[1]["inline_data"],
+            json!({ "mime_type": "image/png", "data": "iVBORw0KGgo=" })
+        );
         let q = &req.body["questions"];
         assert_eq!(q["space"]["type"], "choice");
         assert!(q["space"]["criteria"].get("inbox").is_none());
-        assert!(q["space"]["criteria"]["instagram-content"].as_str().unwrap().starts_with("Instagram Content:"));
-        assert_eq!(q["group"]["criteria"].as_object().unwrap().len(), 3, "{}", q["group"]);
+        assert!(
+            q["space"]["criteria"]["instagram-content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Instagram Content:")
+        );
+        assert_eq!(
+            q["group"]["criteria"].as_object().unwrap().len(),
+            3,
+            "{}",
+            q["group"]
+        );
         assert!(q["group"]["criteria"].get("none").is_some());
-        assert_eq!(q["image_category"]["criteria"].as_object().unwrap().len(), IMAGE_CATEGORIES.len());
+        assert_eq!(
+            q["image_category"]["criteria"].as_object().unwrap().len(),
+            IMAGE_CATEGORIES.len()
+        );
         assert_eq!(q["is_inspiration"]["type"], "noul");
-        assert!(q["connect_space:instagram-content"]["prompt"].as_str().unwrap().contains("'Instagram Content' area"));
-        assert!(q["connect_cap:01NEAR"]["prompt"].as_str().unwrap().contains("'Hooks that hold attention'"));
+        assert!(
+            q["connect_space:instagram-content"]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("'Instagram Content' area")
+        );
+        assert!(
+            q["connect_cap:01NEAR"]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("'Hooks that hold attention'")
+        );
         assert!(q.get("connect_cap:01SELF").is_none());
 
         assert_eq!(out.provider, "gemini-decisions");
@@ -1052,11 +1377,27 @@ mod tests {
         assert_eq!(out.group, Some(("reading/storytelling".into(), 0.88)));
         assert_eq!(out.media_category, Some(("ui-design".into(), 0.91)));
         assert_eq!(out.tags, vec!["inspiration".to_string()]);
-        let targets: Vec<(&str, LinkTargetKind)> = out.links.iter().map(|l| (l.target.as_str(), l.target_kind)).collect();
+        let targets: Vec<(&str, LinkTargetKind)> = out
+            .links
+            .iter()
+            .map(|l| (l.target.as_str(), l.target_kind))
+            .collect();
         // The chosen space itself, sub-threshold spaces and captures are not linked.
-        assert_eq!(targets, vec![("instagram-content", LinkTargetKind::Space), ("01NEAR", LinkTargetKind::Capture)]);
-        assert_eq!(out.links[0].reason.as_deref(), Some("Connected to Instagram Content"));
-        assert_eq!(out.links[1].reason.as_deref(), Some("Related to Hooks that hold attention"));
+        assert_eq!(
+            targets,
+            vec![
+                ("instagram-content", LinkTargetKind::Space),
+                ("01NEAR", LinkTargetKind::Capture)
+            ]
+        );
+        assert_eq!(
+            out.links[0].reason.as_deref(),
+            Some("Connected to Instagram Content")
+        );
+        assert_eq!(
+            out.links[1].reason.as_deref(),
+            Some("Related to Hooks that hold attention")
+        );
         assert!(out.links.iter().all(|l| l.source == LinkSource::Auto));
         assert!((out.links[0].weight - 0.86).abs() < 1e-6);
     }
@@ -1070,7 +1411,13 @@ mod tests {
             { "id": "is_reference", "value": true }
         ]});
         let (endpoint, _) = mock_server("/d", StatusCode::OK, reply).await;
-        let engine = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("k".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::gemini(
+            &endpoint,
+            "gemini-decision-1",
+            Some("k".into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         assert_eq!(out.space.as_ref().map(|s| s.0.as_str()), Some("reading"));
         assert_eq!(out.group, None, "group must belong to the chosen space");
@@ -1079,7 +1426,13 @@ mod tests {
 
         let reply = json!({ "answers": { "space": { "choice": "reading", "confidence": 0.5 }, "group": { "choice": "inbox/x", "confidence": 0.9 } } });
         let (endpoint, _) = mock_server("/d", StatusCode::OK, reply).await;
-        let engine = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("k".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::gemini(
+            &endpoint,
+            "gemini-decision-1",
+            Some("k".into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         assert_eq!((out.space, out.group), (None, None));
     }
@@ -1095,17 +1448,34 @@ mod tests {
             { "id": "connect_cap:01NEAR", "probabilities": { "yes": 0.9, "no": 0.1 } }
         ]});
         let (endpoint, seen) = mock_server("/v1/systemone", StatusCode::OK, reply).await;
-        let engine = RemoteDecisionsEngine::jev(&endpoint, JEV_DECISIONS_MODEL, Some("jev-key".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::jev(
+            &endpoint,
+            JEV_DECISIONS_MODEL,
+            Some("jev-key".into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         let req = seen.lock().unwrap().remove(0);
         assert_eq!(req.headers.get("authorization").unwrap(), "Bearer jev-key");
         assert_eq!(req.body["model"], "typesafe/jev-router");
         assert_eq!(req.body["state"]["current_space"], "inbox");
         assert!(req.body.get("input").is_none(), "Jev is text-only");
-        let ids: Vec<&str> = req.body["questions"].as_array().unwrap().iter().map(|q| q["id"].as_str().unwrap()).collect();
-        assert!(ids.starts_with(&["space", "group", "image_category", "is_inspiration"]), "{ids:?}");
+        let ids: Vec<&str> = req.body["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| q["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids.starts_with(&["space", "group", "image_category", "is_inspiration"]),
+            "{ids:?}"
+        );
         assert!(ids.contains(&"connect_cap:01NEAR"));
-        assert_eq!(req.body["questions"][0]["options"][0]["value"], "video-editing");
+        assert_eq!(
+            req.body["questions"][0]["options"][0]["value"],
+            "video-editing"
+        );
 
         assert_eq!(out.provider, "jev");
         assert_eq!(out.space, Some(("building".into(), 0.9)));
@@ -1115,36 +1485,73 @@ mod tests {
         assert_eq!(out.links.len(), 2);
 
         // Map-shaped answers parse the same way.
-        let map = json!({ "space": { "value": "building", "confidence": 0.9 }, "is_actionable": 0.95 });
-        let parsed = outcome_from_answers("jev", &input(), &map, DecisionThresholds::default(), true);
+        let map =
+            json!({ "space": { "value": "building", "confidence": 0.9 }, "is_actionable": 0.95 });
+        let parsed =
+            outcome_from_answers("jev", &input(), &map, DecisionThresholds::default(), true);
         assert_eq!(parsed.space, Some(("building".into(), 0.9)));
         assert_eq!(parsed.tags, vec!["actionable".to_string()]);
     }
 
     #[tokio::test]
     async fn remote_failures_fall_back_to_local_rules_without_leaking_the_key() {
-        let (endpoint, _) = mock_server("/d", StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "boom sk-secret-9" })).await;
-        let remote = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("sk-secret-9".into()), DecisionThresholds::default()).unwrap();
+        let (endpoint, _) = mock_server(
+            "/d",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "boom sk-secret-9" }),
+        )
+        .await;
+        let remote = RemoteDecisionsEngine::gemini(
+            &endpoint,
+            "gemini-decision-1",
+            Some("sk-secret-9".into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let err = remote.analyze(&input()).await.unwrap_err().to_string();
         assert!(err.contains("500") && !err.contains("sk-secret-9"), "{err}");
 
         let mut local_input = input();
         local_input.intent = "inspiration for #video-editing".into();
-        let fallback = FallbackDecisionEngine::new(Arc::new(remote), LocalDecisionsEngine::new(DecisionThresholds::default()));
+        let fallback = FallbackDecisionEngine::new(
+            Arc::new(remote),
+            LocalDecisionsEngine::new(DecisionThresholds::default()),
+        );
         assert_eq!(fallback.provider_name(), "gemini-decisions");
         let out = fallback.analyze(&local_input).await.unwrap();
         assert_eq!(out.provider, "local");
         assert_eq!(out.space, Some(("video-editing".into(), 1.0)));
         assert!(out.tags.contains(&"inspiration".to_string()));
         // Only the embedding neighbor above the link threshold, never the capture itself.
-        assert_eq!(out.links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), vec!["01NEAR"]);
-        assert_eq!(out.links[0].reason.as_deref(), Some("similar idea in reading"));
+        assert_eq!(
+            out.links
+                .iter()
+                .map(|l| l.target.as_str())
+                .collect::<Vec<_>>(),
+            vec!["01NEAR"]
+        );
+        assert_eq!(
+            out.links[0].reason.as_deref(),
+            Some("similar idea in reading")
+        );
 
         // Unreachable port (9 = discard) fails fast and falls back too.
-        let dead = RemoteDecisionsEngine::jev("http://127.0.0.1:9/v1", "m", Some("k".into()), DecisionThresholds::default()).unwrap();
+        let dead = RemoteDecisionsEngine::jev(
+            "http://127.0.0.1:9/v1",
+            "m",
+            Some("k".into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         assert!(dead.analyze(&input()).await.is_err());
-        let fallback = FallbackDecisionEngine::new(Arc::new(dead), LocalDecisionsEngine::new(DecisionThresholds::default()));
-        assert_eq!(fallback.analyze(&local_input).await.unwrap().provider, "local");
+        let fallback = FallbackDecisionEngine::new(
+            Arc::new(dead),
+            LocalDecisionsEngine::new(DecisionThresholds::default()),
+        );
+        assert_eq!(
+            fallback.analyze(&local_input).await.unwrap().provider,
+            "local"
+        );
     }
 
     #[test]
@@ -1152,17 +1559,32 @@ mod tests {
         let engine = LocalDecisionsEngine::new(DecisionThresholds::default());
         let mut inp = input();
         inp.image = None;
-        inp.content = "Sign in\nContinue with Google\nSettings  Profile  Search\nGet started".into();
-        assert_eq!(engine.analyze_sync(&inp).media_category.map(|m| m.0), Some("ui-design".into()));
+        inp.content =
+            "Sign in\nContinue with Google\nSettings  Profile  Search\nGet started".into();
+        assert_eq!(
+            engine.analyze_sync(&inp).media_category.map(|m| m.0),
+            Some("ui-design".into())
+        );
         inp.content = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n    return;\n}".into();
-        assert_eq!(engine.analyze_sync(&inp).media_category.map(|m| m.0), Some("code".into()));
+        assert_eq!(
+            engine.analyze_sync(&inp).media_category.map(|m| m.0),
+            Some("code".into())
+        );
         inp.content = "A nice afternoon".into();
         assert_eq!(engine.analyze_sync(&inp).media_category, None);
         inp.content = "Let me return to class and import my reading notes.".into();
-        assert_eq!(engine.analyze_sync(&inp).media_category, None, "ordinary prose must not match code clues");
+        assert_eq!(
+            engine.analyze_sync(&inp).media_category,
+            None,
+            "ordinary prose must not match code clues"
+        );
         inp.capture_type = CaptureType::Note;
         inp.content = "fn main() { let x = 1; return; }".into();
-        assert_eq!(engine.analyze_sync(&inp).media_category, None, "only images get a category");
+        assert_eq!(
+            engine.analyze_sync(&inp).media_category,
+            None,
+            "only images get a category"
+        );
     }
 
     #[test]
@@ -1176,12 +1598,17 @@ mod tests {
         assert_eq!(noul_answer(&answers, "b"), Some(1.0));
         assert_eq!(noul_answer(&answers, "c"), Some(0.0));
         assert_eq!(noul_answer(&answers, "d"), None);
-        assert_eq!(choice_answer(&json!({ "s": { "choice": "x" } }), "s"), Some(("x".into(), 0.0)));
+        assert_eq!(
+            choice_answer(&json!({ "s": { "choice": "x" } }), "s"),
+            Some(("x".into(), 0.0))
+        );
     }
 
     #[test]
     fn endpoints_must_be_http_or_https() {
-        assert!(validate_endpoint("https://generativelanguage.googleapis.com/v1beta/decisions").is_ok());
+        assert!(
+            validate_endpoint("https://generativelanguage.googleapis.com/v1beta/decisions").is_ok()
+        );
         assert!(validate_endpoint("http://127.0.0.1:8080/decide").is_ok());
         for bad in [
             "file:///etc/passwd",
@@ -1199,7 +1626,10 @@ mod tests {
         let mut cfg = engram_core::init_vault(tempfile::TempDir::new().unwrap().path()).unwrap();
         cfg.decisions.provider = "custom".into();
         cfg.decisions.endpoint = Some("file:///tmp/decisions".into());
-        assert_eq!(build_decision_engine_with_env(&cfg, &|_| Some("k".into())).provider_name(), "local");
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &|_| Some("k".into())).provider_name(),
+            "local"
+        );
     }
 
     #[test]
@@ -1212,37 +1642,80 @@ mod tests {
         let both = |k: &str| matches!(k, GEMINI_KEY_ENV | JEV_KEY_ENV).then(|| "x".to_string());
         let jev_only = |k: &str| (k == JEV_KEY_ENV).then(|| "j".to_string());
         let blank = |_: &str| Some("   ".to_string());
-        assert_eq!(build_decision_engine_with_env(&cfg, &none).provider_name(), "local");
-        assert_eq!(build_decision_engine_with_env(&cfg, &blank).provider_name(), "local");
-        assert_eq!(build_decision_engine_with_env(&cfg, &gemini_only).provider_name(), "gemini-decisions");
-        assert_eq!(build_decision_engine_with_env(&cfg, &both).provider_name(), "gemini-decisions");
-        assert_eq!(build_decision_engine_with_env(&cfg, &jev_only).provider_name(), "jev");
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &none).provider_name(),
+            "local"
+        );
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &blank).provider_name(),
+            "local"
+        );
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &gemini_only).provider_name(),
+            "gemini-decisions"
+        );
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &both).provider_name(),
+            "gemini-decisions"
+        );
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &jev_only).provider_name(),
+            "jev"
+        );
         assert!(build_decision_engine_with_env(&cfg, &gemini_only).is_remote());
 
         // Explicit providers without their key fall back to local; custom needs no key.
         cfg.decisions.provider = "gemini-decisions".into();
-        assert_eq!(build_decision_engine_with_env(&cfg, &none).provider_name(), "local");
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &none).provider_name(),
+            "local"
+        );
         cfg.decisions.provider = "local".into();
-        assert_eq!(build_decision_engine_with_env(&cfg, &both).provider_name(), "local");
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &both).provider_name(),
+            "local"
+        );
         cfg.decisions.provider = "custom".into();
         cfg.decisions.endpoint = Some("https://proxy.engram.example/v1/decisions".into());
-        assert_eq!(build_decision_engine_with_env(&cfg, &none).provider_name(), "custom");
+        assert_eq!(
+            build_decision_engine_with_env(&cfg, &none).provider_name(),
+            "custom"
+        );
         match resolve(&cfg, &none) {
-            Resolved::Remote { wire, model, .. } => assert_eq!((wire, model.as_str()), (DecisionsWire::Gemini, GEMINI_DECISIONS_MODEL)),
+            Resolved::Remote { wire, model, .. } => assert_eq!(
+                (wire, model.as_str()),
+                (DecisionsWire::Gemini, GEMINI_DECISIONS_MODEL)
+            ),
             other => panic!("{other:?}"),
         }
         cfg.decisions.endpoint = Some("https://proxy.engram.example/route".into());
-        assert!(matches!(resolve(&cfg, &none), Resolved::Remote { wire: DecisionsWire::Jev, .. }));
+        assert!(matches!(
+            resolve(&cfg, &none),
+            Resolved::Remote {
+                wire: DecisionsWire::Jev,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
     async fn custom_engine_without_key_sends_no_auth_header() {
         let (endpoint, seen) = mock_server("/v1/decisions", StatusCode::OK, gemini_reply()).await;
-        let engine = RemoteDecisionsEngine::custom(DecisionsWire::Gemini, &endpoint, "gemini-decision-1", None, DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::custom(
+            DecisionsWire::Gemini,
+            &endpoint,
+            "gemini-decision-1",
+            None,
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         assert_eq!(out.provider, "custom");
         let req = seen.lock().unwrap().remove(0);
-        assert!(req.headers.get("x-goog-api-key").is_none() && req.headers.get("authorization").is_none());
+        assert!(
+            req.headers.get("x-goog-api-key").is_none()
+                && req.headers.get("authorization").is_none()
+        );
     }
 
     #[tokio::test]
@@ -1283,11 +1756,20 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}/v1beta/decisions");
-        let engine = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("sk-secret-redirect".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::gemini(
+            &endpoint,
+            "gemini-decision-1",
+            Some("sk-secret-redirect".into()),
+            DecisionThresholds::default(),
+        )
+        .unwrap();
         let err = engine.analyze(&input()).await.unwrap_err().to_string();
         assert!(err.contains("307"), "{err}");
         assert!(!err.contains("sk-secret-redirect"), "{err}");
-        assert!(target_seen.lock().unwrap().is_empty(), "redirect target must never receive request or key");
+        assert!(
+            target_seen.lock().unwrap().is_empty(),
+            "redirect target must never receive request or key"
+        );
     }
 
     #[tokio::test]
@@ -1311,7 +1793,10 @@ mod tests {
         assert!(err.contains("gemini-decisions"), "{err}");
         assert!(err.contains("502"), "{err}");
         assert!(!err.contains(key), "key leaked into error: {err}");
-        assert!(!err.contains("private capture text"), "capture text leaked into error: {err}");
+        assert!(
+            !err.contains("private capture text"),
+            "capture text leaked into error: {err}"
+        );
     }
 
     #[test]
@@ -1320,13 +1805,22 @@ mod tests {
         inp.current_space = "building".into();
         inp.can_route_space = false;
         let qs = build_questions(&inp, false);
-        assert!(qs.iter().all(|q| q.id != "space"), "must not ask space when capture cannot move");
-        assert!(qs.iter().all(|q| q.id != "connect_space:building"), "must not ask self-space link");
+        assert!(
+            qs.iter().all(|q| q.id != "space"),
+            "must not ask space when capture cannot move"
+        );
+        assert!(
+            qs.iter().all(|q| q.id != "connect_space:building"),
+            "must not ask self-space link"
+        );
         let group_q = qs.iter().find(|q| q.id == "group").expect("group question");
         match &group_q.kind {
             QuestionKind::Choice(opts) => {
                 assert!(opts.iter().any(|(v, _)| v == "building/agents"), "{opts:?}");
-                assert!(opts.iter().all(|(v, _)| !v.starts_with("reading/")), "{opts:?}");
+                assert!(
+                    opts.iter().all(|(v, _)| !v.starts_with("reading/")),
+                    "{opts:?}"
+                );
             }
             _ => panic!("expected choice"),
         }
@@ -1339,7 +1833,13 @@ mod tests {
             "connect_space:reading": { "probability": 0.88 },
             "connect_space:building": { "probability": 0.99 }
         });
-        let out = outcome_from_answers("gemini-decisions", &inp, &answers, DecisionThresholds::default(), false);
+        let out = outcome_from_answers(
+            "gemini-decisions",
+            &inp,
+            &answers,
+            DecisionThresholds::default(),
+            false,
+        );
         assert_eq!(out.space, None);
         assert_eq!(out.group, Some(("building/agents".into(), 0.91)));
         let targets: Vec<&str> = out.links.iter().map(|l| l.target.as_str()).collect();
@@ -1355,7 +1855,13 @@ mod tests {
                 { "id": "is_inspiration", "probability": null, "score": 0.85 }
             ]
         });
-        let out = outcome_from_answers("jev", &input(), answers_of(&body), DecisionThresholds::default(), false);
+        let out = outcome_from_answers(
+            "jev",
+            &input(),
+            answers_of(&body),
+            DecisionThresholds::default(),
+            false,
+        );
         assert_eq!(out.space, Some(("reading".into(), 0.91)));
         assert_eq!(out.tags, vec!["inspiration".to_string()]);
     }
@@ -1385,7 +1891,13 @@ mod tests {
         cfg.decisions.provider = "custom".into();
         cfg.decisions.endpoint = Some("https://proxy.example/v1/DECISIONS".into());
         cfg.decisions.model = Some("  ".into());
-        assert!(matches!(resolve(&cfg, &|_| None), Resolved::Remote { wire: DecisionsWire::Gemini, .. }));
+        assert!(matches!(
+            resolve(&cfg, &|_| None),
+            Resolved::Remote {
+                wire: DecisionsWire::Gemini,
+                ..
+            }
+        ));
     }
 
     #[test]

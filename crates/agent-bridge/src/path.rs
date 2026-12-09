@@ -35,7 +35,9 @@ pub async fn login_shell_path(timeout: Duration) -> Option<String> {
     // `printenv PATH` emits the colon-separated env var across sh, bash, zsh and fish.
     let cmd = format!("printf {PATH_START_SENTINEL}; printenv PATH; printf {PATH_END_SENTINEL}");
     let current_path = std::env::var_os("PATH").unwrap_or_default();
-    let out = run_bounded(&shell, &["-lc", &cmd], &current_path, timeout).await.ok()?;
+    let out = run_bounded(&shell, &["-lc", &cmd], &current_path, timeout)
+        .await
+        .ok()?;
     if !out.success {
         return None;
     }
@@ -60,9 +62,14 @@ pub fn well_known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 
 /// Login-shell entries first, then [`well_known_dirs`], then the current `PATH`. Empty and
 /// repeated entries are dropped; the first occurrence keeps its place.
-pub fn merge_search_dirs(login_path: Option<&str>, current_path: Option<&str>, home: Option<&Path>) -> Vec<PathBuf> {
+pub fn merge_search_dirs(
+    login_path: Option<&str>,
+    current_path: Option<&str>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
     let split = |p: Option<&str>| -> Vec<PathBuf> {
-        p.map(|p| std::env::split_paths(p).collect()).unwrap_or_default()
+        p.map(|p| std::env::split_paths(p).collect())
+            .unwrap_or_default()
     };
     let mut out: Vec<PathBuf> = Vec::new();
     for dir in split(login_path)
@@ -82,7 +89,11 @@ pub fn merge_search_dirs(login_path: Option<&str>, current_path: Option<&str>, h
 pub async fn resolve_search_dirs() -> Vec<PathBuf> {
     let login = login_shell_path(LOGIN_SHELL_TIMEOUT).await;
     let current = std::env::var("PATH").ok();
-    merge_search_dirs(login.as_deref(), current.as_deref(), dirs::home_dir().as_deref())
+    merge_search_dirs(
+        login.as_deref(),
+        current.as_deref(),
+        dirs::home_dir().as_deref(),
+    )
 }
 
 /// The first executable regular file called `name` in `dirs`.
@@ -90,7 +101,9 @@ pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     if name.is_empty() || name.contains('/') {
         return None;
     }
-    dirs.iter().map(|d| d.join(name)).find(|p| is_executable_file(p))
+    dirs.iter()
+        .map(|d| d.join(name))
+        .find(|p| is_executable_file(p))
 }
 
 /// `PATH` for a spawned harness: the search dirs plus the system dirs.
@@ -102,8 +115,11 @@ pub fn child_path_env(dirs: &[PathBuf]) -> OsString {
             all.push(sys);
         }
     }
-    std::env::join_paths(all.iter().filter(|d| !d.as_os_str().to_string_lossy().contains(':')))
-        .unwrap_or_default()
+    std::env::join_paths(
+        all.iter()
+            .filter(|d| !d.as_os_str().to_string_lossy().contains(':')),
+    )
+    .unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -155,13 +171,23 @@ mod tests {
     #[test]
     fn merge_without_login_shell_still_has_well_known_and_current() {
         let dirs = merge_search_dirs(None, Some(".:relative/bin:/cur/bin"), None);
-        assert_eq!(dirs, vec![PathBuf::from("/opt/homebrew/bin"), "/usr/local/bin".into(), "/cur/bin".into()]);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                "/usr/local/bin".into(),
+                "/cur/bin".into()
+            ]
+        );
     }
 
     #[test]
     fn sentinel_extracts_path_between_banners_and_logout_noise() {
         let raw = "Welcome banner\n__ENGRAM_PATH_START__/opt/homebrew/bin:/usr/bin\n__ENGRAM_PATH_END__logout msg\n";
-        assert_eq!(extract_sentinel_path(raw).as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(
+            extract_sentinel_path(raw).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
         assert_eq!(extract_sentinel_path("no sentinels here"), None);
     }
 
@@ -173,18 +199,27 @@ mod tests {
         std::fs::create_dir(a.path().join("dir-tool")).unwrap();
         write_file(&b.path().join("tool"), 0o755);
         let dirs = vec![a.path().to_path_buf(), b.path().to_path_buf()];
-        assert_eq!(find_binary_in_dirs("tool", &dirs), Some(b.path().join("tool")));
+        assert_eq!(
+            find_binary_in_dirs("tool", &dirs),
+            Some(b.path().join("tool"))
+        );
         assert_eq!(find_binary_in_dirs("dir-tool", &dirs), None);
         assert_eq!(find_binary_in_dirs("missing", &dirs), None);
         assert_eq!(find_binary_in_dirs("../tool", &dirs), None);
 
         write_file(&a.path().join("tool"), 0o700);
-        assert_eq!(find_binary_in_dirs("tool", &dirs), Some(a.path().join("tool")));
+        assert_eq!(
+            find_binary_in_dirs("tool", &dirs),
+            Some(a.path().join("tool"))
+        );
     }
 
     #[test]
     fn child_path_appends_system_dirs_once() {
         let env = child_path_env(&[PathBuf::from("/x/bin"), PathBuf::from("/usr/bin")]);
-        assert_eq!(env.to_string_lossy(), "/x/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        assert_eq!(
+            env.to_string_lossy(),
+            "/x/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
     }
 }

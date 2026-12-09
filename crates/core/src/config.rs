@@ -1,4 +1,4 @@
-use crate::fs_util::{atomic_write, FileLock, SymlinkPolicy};
+use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
 use anyhow::{Context, Result};
 use engram_crypto::VaultKey;
 use engram_protocol::{
@@ -224,9 +224,15 @@ mod tests {
         let raw = fs::read_to_string(&paths.config_file).unwrap();
         assert!(raw.contains("[agent_bridge]"), "{raw}");
         assert!(raw.contains("ask_timeout_secs = 120"));
-        assert!(!raw.contains("default_harness"), "unset options are omitted");
+        assert!(
+            !raw.contains("default_harness"),
+            "unset options are omitted"
+        );
         assert!(!raw.contains("[classifier]"), "{raw}");
-        assert_eq!(load_config(&paths).unwrap().agent_bridge, AgentBridgeConfig::default());
+        assert_eq!(
+            load_config(&paths).unwrap().agent_bridge,
+            AgentBridgeConfig::default()
+        );
 
         // Existing `engram.toml` files with unknown/removed tables still deserialize cleanly.
         let older: String = raw.split("[agent_bridge]").next().unwrap().to_string();
@@ -245,11 +251,17 @@ mod tests {
 
         fs::write(
             &paths.config_file,
-            format!("{}\n[agent_bridge]\ndefault_harness = \"codex\"\n", fs::read_to_string(&paths.config_file).unwrap()),
+            format!(
+                "{}\n[agent_bridge]\ndefault_harness = \"codex\"\n",
+                fs::read_to_string(&paths.config_file).unwrap()
+            ),
         )
         .unwrap();
         let partial = load_config(&paths).unwrap();
-        assert_eq!(partial.agent_bridge.default_harness.as_deref(), Some("codex"));
+        assert_eq!(
+            partial.agent_bridge.default_harness.as_deref(),
+            Some("codex")
+        );
         assert_eq!(partial.agent_bridge.probe_timeout_secs, 5);
     }
 
@@ -267,7 +279,8 @@ mod tests {
         });
 
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            rx.recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
             "second locker must block while first holds config.lock"
         );
         drop(guard);

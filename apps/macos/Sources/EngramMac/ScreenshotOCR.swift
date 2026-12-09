@@ -29,8 +29,8 @@ enum ScreenshotOCR {
 
     private static func recognize(_ data: Data, with request: RecognitionRequest) -> String? {
         guard !request.isCancelled,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else { return nil }
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         guard request.beginPerform() else { return nil }
@@ -53,7 +53,8 @@ enum ScreenshotOCR {
         var rows: [[(box: CGRect, text: String)]] = []
         for item in byTop {
             if let last = rows.last?.first,
-               abs(last.box.midY - item.box.midY) < min(last.box.height, item.box.height) / 2 {
+                abs(last.box.midY - item.box.midY) < min(last.box.height, item.box.height) / 2
+            {
                 rows[rows.count - 1].append(item)
             } else {
                 rows.append([item])

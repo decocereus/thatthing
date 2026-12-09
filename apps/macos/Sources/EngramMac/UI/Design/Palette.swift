@@ -67,11 +67,12 @@ enum Palette {
     }
 
     static func dynamic(dark: (UInt32, CGFloat), light: (UInt32, CGFloat)) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor(hex: dark.0, alpha: dark.1)
-                : NSColor(hex: light.0, alpha: light.1)
-        })
+        Color(
+            nsColor: NSColor(name: nil) { appearance in
+                isDark(appearance)
+                    ? NSColor(hex: dark.0, alpha: dark.1)
+                    : NSColor(hex: light.0, alpha: light.1)
+            })
     }
 
     static func dynamicNS(dark: UInt32, light: UInt32) -> NSColor {
@@ -111,7 +112,9 @@ enum Motion {
 
 extension View {
     /// Depth: a 1px inset ring plus one soft, low shadow. Never a shadow without the ring.
-    func raisedSurface(_ fill: Color = Palette.panel, radius: CGFloat = Radius.card, ring: Color = Palette.line2, shadow: Bool = true) -> some View {
+    func raisedSurface(_ fill: Color = Palette.panel, radius: CGFloat = Radius.card, ring: Color = Palette.line2, shadow: Bool = true)
+        -> some View
+    {
         background {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(fill)
@@ -140,8 +143,8 @@ extension View {
     }
 }
 
-private extension Edge {
-    var alignment: Alignment {
+extension Edge {
+    fileprivate var alignment: Alignment {
         switch self {
         case .top: .top
         case .bottom: .bottom

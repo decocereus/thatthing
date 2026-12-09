@@ -14,8 +14,8 @@ async fn main() -> Result<()> {
 
     let bind = std::env::var("ENGRAM_SERVER_BIND").unwrap_or_else(|_| "127.0.0.1:47890".into());
     let addr: SocketAddr = bind.parse()?;
-    let public_base_url = std::env::var("ENGRAM_PUBLIC_URL")
-        .unwrap_or_else(|_| format!("http://{}", addr));
+    let public_base_url =
+        std::env::var("ENGRAM_PUBLIC_URL").unwrap_or_else(|_| format!("http://{}", addr));
     let data_dir = std::env::var("ENGRAM_SERVER_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(".engram-server-data"));

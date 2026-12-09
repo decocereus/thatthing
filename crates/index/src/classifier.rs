@@ -54,7 +54,9 @@ fn has_hashtag(text: &str, slug: &str) -> bool {
 
 impl LocalClassifier {
     pub fn new(confidence_threshold: f32) -> Self {
-        Self { confidence_threshold }
+        Self {
+            confidence_threshold,
+        }
     }
 
     pub fn classify_sync(&self, input: &ClassifyInput) -> Classification {
@@ -75,10 +77,16 @@ impl LocalClassifier {
         let intent_words = tokenize_ascii_words(&intent_lower);
 
         let mut tags = Vec::new();
-        if ["inspo", "inspiration", "reference"].iter().any(|w| words.contains(w)) {
+        if ["inspo", "inspiration", "reference"]
+            .iter()
+            .any(|w| words.contains(w))
+        {
             tags.push("inspiration".to_string());
         }
-        if ["todo", "try", "build", "implement"].iter().any(|w| words.contains(w)) {
+        if ["todo", "try", "build", "implement"]
+            .iter()
+            .any(|w| words.contains(w))
+        {
             tags.push("actionable".to_string());
         }
         if matches!(input.capture_type, CaptureType::Video) {
@@ -121,20 +129,70 @@ impl LocalClassifier {
 
             let extra_synonyms: &[&str] = match sp.slug.as_str() {
                 "reading" => &[
-                    "article", "essay", "storytelling", "masterclass", "thread", "learn",
-                    "learning", "book", "guide", "psychology", "writing", "newsletter", "read",
+                    "article",
+                    "essay",
+                    "storytelling",
+                    "masterclass",
+                    "thread",
+                    "learn",
+                    "learning",
+                    "book",
+                    "guide",
+                    "psychology",
+                    "writing",
+                    "newsletter",
+                    "read",
                 ],
                 "video-editing" => &[
-                    "video", "edit", "editing", "viral", "cuts", "pacing", "hooks", "retention",
-                    "thumbnail", "reel", "short", "montage", "sound", "b-roll", "filmmaking",
+                    "video",
+                    "edit",
+                    "editing",
+                    "viral",
+                    "cuts",
+                    "pacing",
+                    "hooks",
+                    "retention",
+                    "thumbnail",
+                    "reel",
+                    "short",
+                    "montage",
+                    "sound",
+                    "b-roll",
+                    "filmmaking",
                 ],
                 "agency" => &[
-                    "agency", "client", "clients", "sales", "selling", "outreach", "lead",
-                    "leads", "revenue", "pricing", "offer", "closing", "marketing", "growth",
+                    "agency",
+                    "client",
+                    "clients",
+                    "sales",
+                    "selling",
+                    "outreach",
+                    "lead",
+                    "leads",
+                    "revenue",
+                    "pricing",
+                    "offer",
+                    "closing",
+                    "marketing",
+                    "growth",
                 ],
                 "building" => &[
-                    "code", "coding", "rust", "typescript", "swift", "agent", "agents", "mcp",
-                    "llm", "api", "sdk", "github", "repo", "harness", "architecture", "ship",
+                    "code",
+                    "coding",
+                    "rust",
+                    "typescript",
+                    "swift",
+                    "agent",
+                    "agents",
+                    "mcp",
+                    "llm",
+                    "api",
+                    "sdk",
+                    "github",
+                    "repo",
+                    "harness",
+                    "architecture",
+                    "ship",
                 ],
                 _ => &[],
             };

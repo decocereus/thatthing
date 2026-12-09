@@ -14,27 +14,71 @@ pub struct HarnessDescriptor {
 
 /// Single source of truth connecting MCP harness slugs and AgentBridge IDs across crates and apps.
 pub const HARNESS_DESCRIPTORS: &[HarnessDescriptor] = &[
-    HarnessDescriptor { display_name: "Claude Desktop", mcp_slug: Some("claude-desktop"), bridge_id: None },
-    HarnessDescriptor { display_name: "Claude Code", mcp_slug: Some("claude-code"), bridge_id: Some("claude") },
-    HarnessDescriptor { display_name: "Cursor", mcp_slug: Some("cursor"), bridge_id: None },
-    HarnessDescriptor { display_name: "Codex", mcp_slug: Some("codex"), bridge_id: Some("codex") },
-    HarnessDescriptor { display_name: "Windsurf", mcp_slug: Some("windsurf"), bridge_id: None },
-    HarnessDescriptor { display_name: "OpenCode", mcp_slug: Some("opencode"), bridge_id: Some("opencode") },
-    HarnessDescriptor { display_name: "Antigravity", mcp_slug: Some("antigravity"), bridge_id: Some("antigravity-acp") },
-    HarnessDescriptor { display_name: "Claude Code (ACP)", mcp_slug: None, bridge_id: Some("claude-agent-acp") },
-    HarnessDescriptor { display_name: "Codex (ACP)", mcp_slug: None, bridge_id: Some("codex-acp") },
-    HarnessDescriptor { display_name: "T3 Code", mcp_slug: None, bridge_id: Some("t3-code") },
+    HarnessDescriptor {
+        display_name: "Claude Desktop",
+        mcp_slug: Some("claude-desktop"),
+        bridge_id: None,
+    },
+    HarnessDescriptor {
+        display_name: "Claude Code",
+        mcp_slug: Some("claude-code"),
+        bridge_id: Some("claude"),
+    },
+    HarnessDescriptor {
+        display_name: "Cursor",
+        mcp_slug: Some("cursor"),
+        bridge_id: None,
+    },
+    HarnessDescriptor {
+        display_name: "Codex",
+        mcp_slug: Some("codex"),
+        bridge_id: Some("codex"),
+    },
+    HarnessDescriptor {
+        display_name: "Windsurf",
+        mcp_slug: Some("windsurf"),
+        bridge_id: None,
+    },
+    HarnessDescriptor {
+        display_name: "OpenCode",
+        mcp_slug: Some("opencode"),
+        bridge_id: Some("opencode"),
+    },
+    HarnessDescriptor {
+        display_name: "Antigravity",
+        mcp_slug: Some("antigravity"),
+        bridge_id: Some("antigravity-acp"),
+    },
+    HarnessDescriptor {
+        display_name: "Claude Code (ACP)",
+        mcp_slug: None,
+        bridge_id: Some("claude-agent-acp"),
+    },
+    HarnessDescriptor {
+        display_name: "Codex (ACP)",
+        mcp_slug: None,
+        bridge_id: Some("codex-acp"),
+    },
+    HarnessDescriptor {
+        display_name: "T3 Code",
+        mcp_slug: None,
+        bridge_id: Some("t3-code"),
+    },
 ];
 
 impl HarnessDescriptor {
     pub fn by_mcp_slug(slug: &str) -> Option<&'static Self> {
         let s = slug.trim();
-        HARNESS_DESCRIPTORS.iter().find(|d| d.mcp_slug.is_some_and(|m| m.eq_ignore_ascii_case(s)))
+        HARNESS_DESCRIPTORS
+            .iter()
+            .find(|d| d.mcp_slug.is_some_and(|m| m.eq_ignore_ascii_case(s)))
     }
 
     pub fn by_bridge_id(id: &str) -> Option<&'static Self> {
         let s = id.trim();
-        HARNESS_DESCRIPTORS.iter().find(|d| d.bridge_id.is_some_and(|b| b.eq_ignore_ascii_case(s)))
+        HARNESS_DESCRIPTORS
+            .iter()
+            .find(|d| d.bridge_id.is_some_and(|b| b.eq_ignore_ascii_case(s)))
     }
 
     /// Look up by either MCP slug or AgentBridge ID.
@@ -478,7 +522,9 @@ fn default_status_active() -> String {
 }
 
 /// What a [`CaptureLink`] points at.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkTargetKind {
     #[default]
@@ -504,7 +550,9 @@ impl LinkTargetKind {
 }
 
 /// Who made a link. Higher ranks win: `user` > `agent` > `auto`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkSource {
     /// Found by Engram (embedding similarity). Never overwrites `agent` or `user` links.
@@ -1307,12 +1355,24 @@ where
 pub struct DecisionsSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub endpoint: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model: Option<Option<String>>,
     /// Name of the environment variable holding the key, never the key itself.
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub api_key_env: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence_threshold: Option<f32>,
@@ -1325,9 +1385,17 @@ pub struct DecisionsSettingsPatch {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentBridgeSettingsPatch {
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_harness: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub t3_code_mcp_url: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_timeout_secs: Option<u64>,
@@ -1343,7 +1411,11 @@ pub struct VideoTranscriptionSettingsPatch {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model_path: Option<Option<String>>,
 }
 
@@ -1489,11 +1561,20 @@ pub enum LinksMode {
 /// Missing fields stay unchanged; `null` or `""` clears `group` and `media_category`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapturePatchRequest {
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub title: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
-    #[serde(default, rename = "type", alias = "capture_type", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "type",
+        alias = "capture_type",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub capture_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
@@ -1507,9 +1588,17 @@ pub struct CapturePatchRequest {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_text: Option<String>,
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub group: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub media_category: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<CaptureLinkInput>>,
@@ -1523,31 +1612,52 @@ mod tests {
 
     #[test]
     fn settings_patches_tell_missing_from_null_and_reject_unknown_fields() {
-        let p: DecisionsSettingsPatch = serde_json::from_str(r#"{"endpoint":null,"model":"m"}"#).unwrap();
+        let p: DecisionsSettingsPatch =
+            serde_json::from_str(r#"{"endpoint":null,"model":"m"}"#).unwrap();
         assert_eq!(p.endpoint, Some(None));
         assert_eq!(p.model, Some(Some("m".into())));
         assert_eq!(p.api_key_env, None);
-        assert!(serde_json::from_str::<DecisionsSettingsPatch>(r#"{"api_key":"sk-live"}"#).is_err());
-        let b: AgentBridgeSettingsPatch = serde_json::from_str(r#"{"t3_code_mcp_url":null}"#).unwrap();
+        assert!(
+            serde_json::from_str::<DecisionsSettingsPatch>(r#"{"api_key":"sk-live"}"#).is_err()
+        );
+        let b: AgentBridgeSettingsPatch =
+            serde_json::from_str(r#"{"t3_code_mcp_url":null}"#).unwrap();
         assert_eq!(b.t3_code_mcp_url, Some(None));
         assert_eq!(b.default_harness, None);
         let v: VideoTranscriptionSettingsPatch =
-            serde_json::from_str(r#"{"enabled":true,"provider":"cohere-mlx","model_path":null}"#).unwrap();
+            serde_json::from_str(r#"{"enabled":true,"provider":"cohere-mlx","model_path":null}"#)
+                .unwrap();
         assert_eq!(v.enabled, Some(true));
         assert_eq!(v.provider.as_deref(), Some("cohere-mlx"));
         assert_eq!(v.model_path, Some(None));
-        assert!(serde_json::from_str::<VideoTranscriptionSettingsPatch>(r#"{"unknown":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<VideoTranscriptionSettingsPatch>(r#"{"unknown":1}"#).is_err()
+        );
     }
 
     #[test]
     fn harness_id_registry_and_capture_patch_deserialize_cleanly() {
-        assert_eq!(serde_json::to_string(&HarnessId::ClaudeCode).unwrap(), "\"claude-code\"");
-        assert_eq!(serde_json::to_string(&HarnessId::Custom("hermes".into())).unwrap(), "\"hermes\"");
+        assert_eq!(
+            serde_json::to_string(&HarnessId::ClaudeCode).unwrap(),
+            "\"claude-code\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HarnessId::Custom("hermes".into())).unwrap(),
+            "\"hermes\""
+        );
         let parsed: HarnessId = serde_json::from_str("\"hermes\"").unwrap();
         assert_eq!(parsed, HarnessId::Custom("hermes".into()));
         assert_eq!(HarnessId::ClaudeCode.bridge_id(), Some("claude"));
-        assert_eq!(HarnessId::from_bridge_id("claude"), Some(HarnessId::ClaudeCode));
-        assert_eq!(HarnessDescriptor::by_bridge_id("t3-code").unwrap().display_name, "T3 Code");
+        assert_eq!(
+            HarnessId::from_bridge_id("claude"),
+            Some(HarnessId::ClaudeCode)
+        );
+        assert_eq!(
+            HarnessDescriptor::by_bridge_id("t3-code")
+                .unwrap()
+                .display_name,
+            "T3 Code"
+        );
 
         let s: SyncConfig = serde_json::from_str(r#"{}"#).unwrap();
         assert_eq!(s.poll_interval_secs, 15);

@@ -27,7 +27,8 @@ final class MenuBarToast {
         let screen = NSScreen.screens.first { anchor.map($0.frame.intersects) ?? false } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? .zero
         let right = anchor.map { min(visible.maxX - 8, $0.maxX + 12) } ?? visible.maxX - 8
-        panel.setFrame(NSRect(x: right - size.width, y: visible.maxY - size.height - 2, width: size.width, height: size.height), display: false)
+        panel.setFrame(
+            NSRect(x: right - size.width, y: visible.maxY - size.height - 2, width: size.width, height: size.height), display: false)
         panel.orderFrontRegardless()
         state.shown = true
         // The count rolls up by one shortly after the toast lands.

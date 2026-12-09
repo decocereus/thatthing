@@ -6,10 +6,12 @@ extension DaemonClient {
 
     /// `root` is "brain", "space:<slug>" or "group:<slug>/<path>".
     func fetchBrainGraph(root: String = "brain", maxPoints: Int = 1500) async throws -> BrainGraph {
-        try await get("api/v1/brain/graph", query: [
-            URLQueryItem(name: "root", value: root),
-            URLQueryItem(name: "max_points", value: String(maxPoints)),
-        ])
+        try await get(
+            "api/v1/brain/graph",
+            query: [
+                URLQueryItem(name: "root", value: root),
+                URLQueryItem(name: "max_points", value: String(maxPoints)),
+            ])
     }
 
     /// Clusters an area's ungrouped saves into groups. `harness` names them; nil lets the daemon pick.
@@ -18,9 +20,10 @@ extension DaemonClient {
             let dryRun: Bool
             let harness: String?
         }
-        let response: AutoGroupResponse = try decode(await send(
-            "POST", "api/v1/spaces/\(Self.pathSegment(slug))/auto-group", body: Body(dryRun: dryRun, harness: harness), timeout: 120
-        ))
+        let response: AutoGroupResponse = try decode(
+            await send(
+                "POST", "api/v1/spaces/\(Self.pathSegment(slug))/auto-group", body: Body(dryRun: dryRun, harness: harness), timeout: 120
+            ))
         if !dryRun { await didMutate() }
         return response
     }
@@ -40,12 +43,14 @@ extension DaemonClient {
             let captureType: String?
             let ocrText: String?
         }
-        return try decode(await send(
-            "POST", "api/v1/classify/preview",
-            body: Body(content: content, intent: intent, title: title, sourceUrl: sourceURL,
-                       captureType: captureType, ocrText: ocrText),
-            timeout: 4
-        ))
+        return try decode(
+            await send(
+                "POST", "api/v1/classify/preview",
+                body: Body(
+                    content: content, intent: intent, title: title, sourceUrl: sourceURL,
+                    captureType: captureType, ocrText: ocrText),
+                timeout: 4
+            ))
     }
 
     /// Local opens and agent reads, most recent first.
@@ -78,7 +83,10 @@ extension DaemonClient {
     }
 
     func addLink(from id: String, to target: String) async throws {
-        struct Body: Encodable { let target: String; let source = "user" }
+        struct Body: Encodable {
+            let target: String
+            let source = "user"
+        }
         _ = try await send("POST", "api/v1/captures/\(Self.pathSegment(id))/links", body: Body(target: target))
         await didMutate()
     }
@@ -157,10 +165,11 @@ extension DaemonClient {
             let checkExpected: Bool
             let expectedUpdatedAt: String?
         }
-        let response: ProfileResponse = try decode(await send(
-            "PUT", "api/v1/profile",
-            body: Body(content: content, checkExpected: checkExpected, expectedUpdatedAt: expectedUpdatedAt)
-        ))
+        let response: ProfileResponse = try decode(
+            await send(
+                "PUT", "api/v1/profile",
+                body: Body(content: content, checkExpected: checkExpected, expectedUpdatedAt: expectedUpdatedAt)
+            ))
         await didMutate()
         return response
     }
@@ -172,11 +181,12 @@ extension DaemonClient {
             let vaultId: String?
             let passphrase: String
         }
-        let response: SyncRegisterResponse = try decode(await send(
-            "POST", "api/v1/sync/register",
-            body: Body(serverUrl: serverURL, vaultId: vaultID, passphrase: passphrase),
-            timeout: 60
-        ))
+        let response: SyncRegisterResponse = try decode(
+            await send(
+                "POST", "api/v1/sync/register",
+                body: Body(serverUrl: serverURL, vaultId: vaultID, passphrase: passphrase),
+                timeout: 60
+            ))
         await didMutate()
         return response
     }
@@ -187,11 +197,12 @@ extension DaemonClient {
             let instruction: String
             let harness: String?
         }
-        let response: HandoffResponse = try decode(await send(
-            "POST", "api/v1/handoff",
-            body: Body(captureIds: captureIDs, instruction: instruction, harness: harness),
-            timeout: 60
-        ))
+        let response: HandoffResponse = try decode(
+            await send(
+                "POST", "api/v1/handoff",
+                body: Body(captureIds: captureIDs, instruction: instruction, harness: harness),
+                timeout: 60
+            ))
         await didMutate()
         return response
     }

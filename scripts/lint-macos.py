@@ -137,7 +137,14 @@ def check_context_grabber(violations: list[Violation]) -> None:
     # 1. ContextGrabber.capture(...) must never read clipboard / NSPasteboard.
     m = re.search(r"\bstatic\s+func\s+capture\s*\([^)]*\)[^{]*\{", code)
     if not m:
-        violations.append(Violation("context_grabber_missing_capture", path, 1, "Could not locate ContextGrabber.capture(...)"))
+        violations.append(
+            Violation(
+                "context_grabber_missing_capture",
+                path,
+                1,
+                "Could not locate ContextGrabber.capture(...)",
+            )
+        )
     else:
         body = extract_braced_block(code, m.end() - 1)
         for forbidden in ("NSPasteboard", "clipboardImagePNG"):
@@ -200,7 +207,9 @@ def check_capture_cards_removable(violations: list[Violation]) -> None:
     raw = path.read_text(encoding="utf-8")
     code = strip_comments(raw)
 
-    card_pattern = re.compile(r"\bstruct\s+((?:Link|Image|Highlight)CardView)\s*:\s*View\s*\{")
+    card_pattern = re.compile(
+        r"\bstruct\s+((?:Link|Image|Highlight)CardView)\s*:\s*View\s*\{"
+    )
     found_cards: set[str] = set()
     for m in card_pattern.finditer(code):
         name = m.group(1)
@@ -292,11 +301,16 @@ def check_test_isolation(violations: list[Violation]) -> None:
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
         for pattern, msg in (
-            (r"~/Engram\b", "Tests must never reference the user's real ~/Engram vault."),
+            (
+                r"~/Engram\b",
+                "Tests must never reference the user's real ~/Engram vault.",
+            ),
             (r"\b(?:pkill|killall)\b", "Tests must never call pkill or killall."),
         ):
             for m in re.finditer(pattern, code):
-                violations.append(Violation("test_isolation", path, line_number(code, m.start()), msg))
+                violations.append(
+                    Violation("test_isolation", path, line_number(code, m.start()), msg)
+                )
 
 
 def main() -> int:
@@ -310,7 +324,10 @@ def main() -> int:
     if violations:
         for v in violations:
             print(v.format(), file=sys.stderr)
-        print(f"\n[lint-macos] FAILED with {len(violations)} invariant violation(s).", file=sys.stderr)
+        print(
+            f"\n[lint-macos] FAILED with {len(violations)} invariant violation(s).",
+            file=sys.stderr,
+        )
         return 1
 
     print("[lint-macos] OK (all macOS invariants passed)")

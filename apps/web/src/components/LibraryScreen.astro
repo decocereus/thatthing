@@ -1,19 +1,27 @@
 ---
-import { articles, libraryKinds, openSave, selectedKind } from "../domain/Saves.ts"
-import AppWindow from "./AppWindow.astro"
-import Icon from "./Icon.astro"
+import { articles, libraryKinds, openSave, selectedKind } from "../domain/Saves.ts";
+import AppWindow from "./AppWindow.astro";
+import Icon from "./Icon.astro";
 // Library: saves by kind, with one open beside the list.
 ---
+
 <AppWindow tab="Library">
   <div class="tabs">
-    {libraryKinds.map((kind) => <span class:list={["t", kind.name === selectedKind && "on"]}>{kind.name} <em>{kind.count}</em></span>)}
+    {libraryKinds.map((kind) => (
+      <span class:list={["t", kind.name === selectedKind && "on"]}>
+        {kind.name} <em>{kind.count}</em>
+      </span>
+    ))}
   </div>
   <div class="split">
     <div class="lst">
       {articles.map((article, index) => (
         <div class:list={["li", index === 0 && "on"]}>
           <Icon name="article" tone="mu" />
-          <div class="li-t"><b>{article.title}</b><div class="s">{article.detail}</div></div>
+          <div class="li-t">
+            <b>{article.title}</b>
+            <div class="s">{article.detail}</div>
+          </div>
           <span class="chip">{article.area}</span>
         </div>
       ))}
@@ -21,19 +29,38 @@ import Icon from "./Icon.astro"
     <div class="det">
       <span class="lbl">{openSave.kind}</span>
       <div class="h det-h">{openSave.title}</div>
-      <div class="row det-c"><span class="chip">{openSave.area}</span><span class="chip">{openSave.savedAt}</span></div>
+      <div class="row det-c">
+        <span class="chip">{openSave.area}</span>
+        <span class="chip">{openSave.savedAt}</span>
+      </div>
       <div class="blk">
-        <div class="lbl"><span>Why you saved it</span><Icon name="edit" /></div>
+        <div class="lbl">
+          <span>Why you saved it</span>
+          <Icon name="edit" />
+        </div>
         <div class="why">{openSave.why}</div>
       </div>
       <div class="blk">
-        <div class="lbl"><span>Connected to</span><Icon name="plus" /></div>
-        {openSave.connections.map((name) => <div class="cn"><Icon name="note" tone="mu" /><span class="n">{name}</span></div>)}
+        <div class="lbl">
+          <span>Connected to</span>
+          <Icon name="plus" />
+        </div>
+        {openSave.connections.map((name) => (
+          <div class="cn">
+            <Icon name="note" tone="mu" />
+            <span class="n">{name}</span>
+          </div>
+        ))}
       </div>
       <div class="blk">
-        <div class="lbl"><span>Agent activity</span></div>
+        <div class="lbl">
+          <span>Agent activity</span>
+        </div>
         {openSave.activity.map((entry) => (
-          <div class:list={["tl", entry.byAgent ? "acc" : "mu"]}><i class:list={["dot", entry.byAgent && "acc"]}></i><span>{entry.text}</span></div>
+          <div class:list={["tl", entry.byAgent ? "acc" : "mu"]}>
+            <i class:list={["dot", entry.byAgent && "acc"]}></i>
+            <span>{entry.text}</span>
+          </div>
         ))}
       </div>
     </div>

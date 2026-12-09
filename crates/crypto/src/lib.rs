@@ -1,10 +1,10 @@
 use argon2::{Algorithm, Argon2, Params, Version};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use chacha20poly1305::{
-    aead::{Aead, AeadInPlace, KeyInit},
     XChaCha20Poly1305, XNonce,
+    aead::{Aead, AeadInPlace, KeyInit},
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{RngCore, rngs::OsRng};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -49,8 +49,8 @@ impl VaultKey {
         }
 
         // Balanced interactive Argon2id parameters (64 MiB, 3 iterations, 1 lane).
-        let params =
-            Params::new(64 * 1024, 3, 1, Some(KEY_LEN)).map_err(|e| CryptoError::Kdf(e.to_string()))?;
+        let params = Params::new(64 * 1024, 3, 1, Some(KEY_LEN))
+            .map_err(|e| CryptoError::Kdf(e.to_string()))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
         let mut key = [0u8; KEY_LEN];
@@ -142,14 +142,29 @@ mod tests {
         assert_eq!(key.decrypt(&empty, aad).unwrap(), b"");
 
         // Wrong AAD, wrong passphrase, tampered tag, and malformed envelopes must fail.
-        assert!(matches!(key.decrypt(&enc, b"vault-1:captures/other.md"), Err(CryptoError::Decrypt)));
+        assert!(matches!(
+            key.decrypt(&enc, b"vault-1:captures/other.md"),
+            Err(CryptoError::Decrypt)
+        ));
         let wrong_key = VaultKey::derive_from_passphrase("wrong-passphrase", &salt).unwrap();
-        assert!(matches!(wrong_key.decrypt(&enc, aad), Err(CryptoError::Decrypt)));
+        assert!(matches!(
+            wrong_key.decrypt(&enc, aad),
+            Err(CryptoError::Decrypt)
+        ));
         let last = enc.len() - 1;
         enc[last] ^= 0x01;
         assert!(matches!(key.decrypt(&enc, aad), Err(CryptoError::Decrypt)));
-        assert!(matches!(key.decrypt(b"BAD1short", aad), Err(CryptoError::InvalidEnvelope)));
-        assert!(matches!(VaultKey::derive_from_passphrase("pw", "!!!"), Err(CryptoError::InvalidSalt(_))));
-        assert!(matches!(VaultKey::derive_from_passphrase("pw", "c2hvcnQ="), Err(CryptoError::InvalidSalt(_))));
+        assert!(matches!(
+            key.decrypt(b"BAD1short", aad),
+            Err(CryptoError::InvalidEnvelope)
+        ));
+        assert!(matches!(
+            VaultKey::derive_from_passphrase("pw", "!!!"),
+            Err(CryptoError::InvalidSalt(_))
+        ));
+        assert!(matches!(
+            VaultKey::derive_from_passphrase("pw", "c2hvcnQ="),
+            Err(CryptoError::InvalidSalt(_))
+        ));
     }
 }

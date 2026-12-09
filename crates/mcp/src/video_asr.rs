@@ -10,11 +10,11 @@
 //!   capped stdout/stderr, and receives only Engram-extracted local 16 kHz mono WAV audio.
 
 use crate::video::{
+    AsrSearchRoots, FFMPEG_FORMAT_WHITELIST, MAX_SUBTITLE_FILE_BYTES, VideoToolConfig,
     find_executable, parse_vtt_or_srt, read_bounded_file, run_command_bounded_with_env,
-    sanitize_stderr, AsrSearchRoots, VideoToolConfig, FFMPEG_FORMAT_WHITELIST,
-    MAX_SUBTITLE_FILE_BYTES,
+    sanitize_stderr,
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use engram_index::CaptionSegment;
 use engram_protocol::{
     DetectedAsrModel, VideoModelDownloadState, VideoTranscriptionConfig, VideoTranscriptionStatus,
@@ -213,7 +213,9 @@ fn default_search_roots() -> AsrSearchRoots {
         }
         let hex_models_dirs = vec![
             home.join("Library/Application Support/hex/models"),
-            home.join("Library/Containers/com.kitlangton.Hex/Data/Library/Application Support/hex/models"),
+            home.join(
+                "Library/Containers/com.kitlangton.Hex/Data/Library/Application Support/hex/models",
+            ),
         ];
         let whisper_model_dirs = vec![
             home.join("Library/Application Support/Dex Editor/models"),
@@ -303,7 +305,8 @@ fn venv_has_cohere_asr_v2(python_bin: &Path) -> bool {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("python"))
         {
-            let mod_path = p.join("site-packages/mlx_audio/stt/models/cohere_asr_v2/cohere_asr_v2.py");
+            let mod_path =
+                p.join("site-packages/mlx_audio/stt/models/cohere_asr_v2/cohere_asr_v2.py");
             if mod_path.is_file() {
                 return true;
             }
@@ -462,14 +465,22 @@ pub fn detect_local_asr_status(
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
     // 0. Explicit custom model_path first when configured.
-    if let Some(raw_custom) = cfg.model_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_custom) = cfg
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let custom = engram_core::config::expand_tilde(raw_custom);
         if let Some(bytes) = inspect_cohere_mlx_dir(&custom) {
             if seen_paths.insert(custom.clone()) {
                 detected.push(DetectedAsrModel {
                     engine: "cohere-mlx".into(),
                     name: friendly_cohere_name(
-                        custom.file_name().and_then(|n| n.to_str()).unwrap_or("cohere"),
+                        custom
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("cohere"),
                     ),
                     path: custom.to_string_lossy().into_owned(),
                     source: "Custom".into(),
@@ -489,7 +500,10 @@ pub fn detect_local_asr_status(
             detected.push(DetectedAsrModel {
                 engine: "whisper-cli".into(),
                 name: friendly_whisper_name(
-                    custom.file_name().and_then(|n| n.to_str()).unwrap_or("whisper.bin"),
+                    custom
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("whisper.bin"),
                 ),
                 path: custom.to_string_lossy().into_owned(),
                 source: "Custom".into(),
@@ -677,7 +691,10 @@ fn normalize_cohere_lang(raw: &str) -> Option<&'static str> {
 
 /// Format sentence-level ASR cues as `[mm:ss] <sentence>` (or `[h:mm:ss] <sentence>`), capped at
 /// `max_chars`. Preserves per-sentence timestamps so agents can seek straight to any moment.
-pub fn format_asr_transcript_checked(segments: &[CaptionSegment], max_chars: usize) -> (String, bool) {
+pub fn format_asr_transcript_checked(
+    segments: &[CaptionSegment],
+    max_chars: usize,
+) -> (String, bool) {
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut truncated = false;
@@ -733,8 +750,9 @@ pub async fn transcribe_media_locally(
     let model = pick_ready_model(cfg, &status.detected_models).ok_or_else(|| {
         anyhow!("no local speech-to-text model and runtime are ready on this Mac; open Settings -> Vault -> Video transcription to set up Cohere Transcribe 2")
     })?;
-    let ffmpeg = find_executable("ffmpeg", tool_cfg)
-        .ok_or_else(|| anyhow!("ffmpeg is required to extract 16 kHz mono audio for local transcription"))?;
+    let ffmpeg = find_executable("ffmpeg", tool_cfg).ok_or_else(|| {
+        anyhow!("ffmpeg is required to extract 16 kHz mono audio for local transcription")
+    })?;
 
     let tmp = tempfile::Builder::new()
         .prefix("engram-asr-")
@@ -774,12 +792,26 @@ pub async fn transcribe_media_locally(
         "cohere-mlx" => {
             let runtime = detect_cohere_runtime(tool_cfg)
                 .ok_or_else(|| anyhow!("mlx-audio Cohere Transcribe 2 runtime not found"))?;
-            run_cohere_mlx(&runtime, Path::new(&model.path), &wav_path, &out_prefix, preferred_lang).await?;
+            run_cohere_mlx(
+                &runtime,
+                Path::new(&model.path),
+                &wav_path,
+                &out_prefix,
+                preferred_lang,
+            )
+            .await?;
         }
         "whisper-cli" => {
             let whisper = find_executable("whisper-cli", tool_cfg)
                 .ok_or_else(|| anyhow!("whisper-cli not found"))?;
-            run_whisper_cli(&whisper, Path::new(&model.path), &wav_path, &out_prefix, preferred_lang).await?;
+            run_whisper_cli(
+                &whisper,
+                Path::new(&model.path),
+                &wav_path,
+                &out_prefix,
+                preferred_lang,
+            )
+            .await?;
         }
         other => bail!("unsupported local ASR engine `{other}`"),
     }
@@ -833,7 +865,8 @@ async fn run_cohere_mlx(
         args.extend(extra_args);
         run_command_bounded_with_env(py, &args, &envs, LOCAL_ASR_TIMEOUT).await?
     } else {
-        run_command_bounded_with_env(&runtime.cli_path, &extra_args, &envs, LOCAL_ASR_TIMEOUT).await?
+        run_command_bounded_with_env(&runtime.cli_path, &extra_args, &envs, LOCAL_ASR_TIMEOUT)
+            .await?
     };
 
     if !out.success {
@@ -882,7 +915,11 @@ fn cohere_batch_size() -> usize {
             && out.status.success()
             && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
         {
-            return if bytes >= 16 * 1024 * 1024 * 1024 { 32 } else { 8 };
+            return if bytes >= 16 * 1024 * 1024 * 1024 {
+                32
+            } else {
+                8
+            };
         }
     }
     8
@@ -909,8 +946,9 @@ where
     // 1. Ensure mlx-audio>=0.6.10 runtime is installed (without touching user uv.toml).
     let mut runtime = detect_cohere_runtime(tool_cfg);
     if runtime.is_none() {
-        let uv = find_executable("uv", tool_cfg)
-            .ok_or_else(|| anyhow!("uv is required to install mlx-audio (run `brew install uv`)"))?;
+        let uv = find_executable("uv", tool_cfg).ok_or_else(|| {
+            anyhow!("uv is required to install mlx-audio (run `brew install uv`)")
+        })?;
         on_stage("Installing MLX speech runtime (mlx-audio)…");
         let uv_args = vec![
             "--no-config".to_string(),
@@ -933,8 +971,9 @@ where
         runtime = detect_cohere_runtime(tool_cfg);
     }
 
-    let runtime = runtime
-        .ok_or_else(|| anyhow!("mlx-audio was installed but Cohere Transcribe 2 support was not detected"))?;
+    let runtime = runtime.ok_or_else(|| {
+        anyhow!("mlx-audio was installed but Cohere Transcribe 2 support was not detected")
+    })?;
 
     // 2. Check if the snapshot is already cached (reuse immediately without re-downloading).
     let status = detect_local_asr_status(
@@ -983,7 +1022,9 @@ where
         .into_iter()
         .find(|m| m.engine == "cohere-mlx")
         .map(|m| PathBuf::from(m.path))
-        .ok_or_else(|| anyhow!("model download completed but snapshot was not found in HuggingFace cache"))
+        .ok_or_else(|| {
+            anyhow!("model download completed but snapshot was not found in HuggingFace cache")
+        })
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {

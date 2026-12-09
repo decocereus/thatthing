@@ -20,9 +20,9 @@ struct HotkeyShortcut: Equatable {
     static var savedCapture: HotkeyShortcut {
         get {
             guard let raw = UserDefaults.standard.array(forKey: defaultsKey) as? [Int],
-                  raw.count == 2,
-                  let code = UInt32(exactly: raw[0]),
-                  let mods = UInt32(exactly: raw[1])
+                raw.count == 2,
+                let code = UInt32(exactly: raw[0]),
+                let mods = UInt32(exactly: raw[1])
             else { return .capture }
             return HotkeyShortcut(keyCode: code, modifiers: mods)
         }
@@ -72,7 +72,9 @@ struct HotkeyShortcut: Equatable {
             var dead: UInt32 = 0
             var chars = [UniChar](repeating: 0, count: 4)
             var length = 0
-            UCKeyTranslate(ptr, keyCode, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &length, &chars)
+            UCKeyTranslate(
+                ptr, keyCode, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4,
+                &length, &chars)
             return String(utf16CodeUnits: chars, count: length).uppercased()
         }
     }
@@ -81,7 +83,7 @@ struct HotkeyShortcut: Equatable {
 /// Registers any number of global hotkeys behind one Carbon event handler.
 /// Each hotkey gets its own `EventHotKeyID`, and the handler routes by that id.
 final class GlobalHotkeyCenter {
-    private static let signature = OSType(0x454E_4752) // 'ENGR'
+    private static let signature = OSType(0x454E_4752)  // 'ENGR'
 
     private var handlers: [UInt32: () -> Void] = [:]
     private var ids: [String: UInt32] = [:]

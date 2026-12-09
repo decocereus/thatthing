@@ -12,7 +12,10 @@ mod probe;
 mod proc;
 
 pub use acp::McpEndpoint;
-pub use ask::{AcpDriver, AskBackend, AskFailure, AskInvocation, ClaudeCliDriver, CodexCliDriver, build_ask_prompt};
+pub use ask::{
+    AcpDriver, AskBackend, AskFailure, AskInvocation, ClaudeCliDriver, CodexCliDriver,
+    build_ask_prompt,
+};
 pub use handoff::{
     T3McpClient, build_handoff_prompt, launch_command_with_binary, validate_http_url,
     validate_mcp_url,
@@ -20,8 +23,8 @@ pub use handoff::{
 pub use probe::{HARNESSES, T3_CODE_ID};
 
 use engram_protocol::{
-    AgentBridgeConfig, AskEvent, CaptureItem, HandoffRequest, HandoffResponse, HarnessAuthState, HarnessProtocol,
-    HarnessStatus,
+    AgentBridgeConfig, AskEvent, CaptureItem, HandoffRequest, HandoffResponse, HarnessAuthState,
+    HarnessProtocol, HarnessStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,7 +45,10 @@ pub enum BridgeError {
     #[error("{0} is not installed")]
     NotInstalled(String),
     #[error("{harness} cannot {action}")]
-    Unsupported { harness: String, action: &'static str },
+    Unsupported {
+        harness: String,
+        action: &'static str,
+    },
     #[error("no installed harness can {0}; install Claude Code, Codex or OpenCode")]
     NoHarness(&'static str),
     #[error("T3 Code is not configured; set agent_bridge.t3_code_mcp_url or {T3_MCP_URL_ENV}")]
@@ -70,16 +76,28 @@ pub struct BridgeOptions {
 impl BridgeOptions {
     /// Options with nothing read from the environment (deterministic, for tests).
     pub fn new(config: AgentBridgeConfig, vault_root: impl Into<PathBuf>) -> Self {
-        Self { config, vault_root: vault_root.into(), mcp: None, search_dirs: None, t3_url_fallback: None }
+        Self {
+            config,
+            vault_root: vault_root.into(),
+            mcp: None,
+            search_dirs: None,
+            t3_url_fallback: None,
+        }
     }
 
     /// [`BridgeOptions::new`] plus [`T3_MCP_URL_ENV`] and [`SEARCH_PATH_ENV`].
     pub fn from_env(config: AgentBridgeConfig, vault_root: impl Into<PathBuf>) -> Self {
         let mut opts = Self::new(config, vault_root);
-        opts.t3_url_fallback = std::env::var(T3_MCP_URL_ENV).ok().filter(|s| !s.trim().is_empty());
+        opts.t3_url_fallback = std::env::var(T3_MCP_URL_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         opts.search_dirs = std::env::var_os(SEARCH_PATH_ENV)
             .filter(|s| !s.is_empty())
-            .map(|s| std::env::split_paths(&s).filter(|d| !d.as_os_str().is_empty()).collect());
+            .map(|s| {
+                std::env::split_paths(&s)
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .collect()
+            });
         opts
     }
 }
@@ -123,7 +141,10 @@ impl AgentBridge {
     }
 
     pub fn config(&self) -> AgentBridgeConfig {
-        self.config.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Use new `[agent_bridge]` settings (e.g. after `engram.toml` changed). Drops the cached
@@ -144,7 +165,10 @@ impl AgentBridge {
 
     /// The T3 Code MCP URL: `engram.toml` first, then the environment.
     pub fn t3_url(&self) -> Option<String> {
-        self.config().t3_code_mcp_url.filter(|s| !s.trim().is_empty()).or_else(|| self.t3_url_fallback.clone())
+        self.config()
+            .t3_code_mcp_url
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.t3_url_fallback.clone())
     }
 
     fn probe_timeout(&self) -> Duration {
@@ -206,12 +230,21 @@ impl AgentBridge {
 
     /// The harness to Ask with: `requested`, else `default_harness` if installed, else the first
     /// installed and signed-in harness, else the first installed one.
-    pub async fn select_ask_harness(&self, requested: Option<&str>) -> Result<HarnessStatus, BridgeError> {
+    pub async fn select_ask_harness(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<HarnessStatus, BridgeError> {
         let statuses = self.status().await;
         if let Some(id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-            let h = statuses.iter().find(|h| h.id == id).ok_or_else(|| BridgeError::UnknownHarness(id.into()))?;
+            let h = statuses
+                .iter()
+                .find(|h| h.id == id)
+                .ok_or_else(|| BridgeError::UnknownHarness(id.into()))?;
             if !h.supports_ask {
-                return Err(BridgeError::Unsupported { harness: h.name.clone(), action: "answer questions" });
+                return Err(BridgeError::Unsupported {
+                    harness: h.name.clone(),
+                    action: "answer questions",
+                });
             }
             if !h.installed {
                 return Err(BridgeError::NotInstalled(h.name.clone()));
@@ -224,7 +257,12 @@ impl AgentBridge {
             .iter()
             .filter(usable)
             .find(|h| default.as_deref() == Some(h.id.as_str()))
-            .or_else(|| statuses.iter().filter(usable).find(|h| h.auth_state == HarnessAuthState::Authenticated))
+            .or_else(|| {
+                statuses
+                    .iter()
+                    .filter(usable)
+                    .find(|h| h.auth_state == HarnessAuthState::Authenticated)
+            })
             .or_else(|| statuses.iter().find(usable))
             .cloned()
             .ok_or(BridgeError::NoHarness("answer questions"))
@@ -232,23 +270,39 @@ impl AgentBridge {
 
     /// Run `prompt` on `harness`, sending deltas and then exactly one `done` or `error` on `tx`.
     /// Stops and kills the harness as soon as `tx` is closed.
-    pub async fn stream_prompt(&self, harness: &HarnessStatus, prompt: String, tx: mpsc::Sender<AskEvent>) {
+    pub async fn stream_prompt(
+        &self,
+        harness: &HarnessStatus,
+        prompt: String,
+        tx: mpsc::Sender<AskEvent>,
+    ) {
         let fail = |f: AskFailure| AskEvent::Error {
             message: f.message,
             auth_required: f.auth_required,
-            login_command: if f.auth_required { harness.login_command.clone() } else { None },
+            login_command: if f.auth_required {
+                harness.login_command.clone()
+            } else {
+                None
+            },
         };
         let event = match self.invocation(harness, prompt).await {
             Err(f) => fail(f),
             Ok((inv, backend)) => match backend.run(&inv, &tx).await {
-                Ok(full_text) => AskEvent::Done { full_text, harness: harness.id.clone() },
+                Ok(full_text) => AskEvent::Done {
+                    full_text,
+                    harness: harness.id.clone(),
+                },
                 Err(f) => fail(f),
             },
         };
         let _ = tx.send(event).await;
     }
 
-    async fn invocation(&self, harness: &HarnessStatus, prompt: String) -> Result<(AskInvocation, Arc<dyn AskBackend>), AskFailure> {
+    async fn invocation(
+        &self,
+        harness: &HarnessStatus,
+        prompt: String,
+    ) -> Result<(AskInvocation, Arc<dyn AskBackend>), AskFailure> {
         let backend = self
             .backends
             .get(&harness.protocol)
@@ -263,7 +317,9 @@ impl AgentBridge {
         let inv = AskInvocation {
             harness_id: harness.id.clone(),
             binary,
-            acp_args: probe::spec(&harness.id).map(|s| s.acp_args.to_vec()).unwrap_or_default(),
+            acp_args: probe::spec(&harness.id)
+                .map(|s| s.acp_args.to_vec())
+                .unwrap_or_default(),
             prompt,
             cwd: self.vault_root.clone(),
             path_env: path::child_path_env(&dirs),
@@ -274,7 +330,11 @@ impl AgentBridge {
     }
 
     /// A short completion (names, one-line rationales) through the user's harness.
-    pub async fn generate_short_text(&self, prompt: &str, harness: Option<&str>) -> anyhow::Result<String> {
+    pub async fn generate_short_text(
+        &self,
+        prompt: &str,
+        harness: Option<&str>,
+    ) -> anyhow::Result<String> {
         let h = self.select_ask_harness(harness).await?;
         let (tx, mut rx) = mpsc::channel(64);
         let collect = async {
@@ -294,14 +354,25 @@ impl AgentBridge {
     /// Hand captures to an agent. T3 Code gets a new thread over MCP; other harnesses get a
     /// prompt and a terminal command to run (`launched: false`). `handoffs_recorded` is left at 0
     /// for the caller to fill in after recording.
-    pub async fn handoff(&self, req: &HandoffRequest, captures: &[CaptureItem]) -> Result<HandoffResponse, BridgeError> {
+    pub async fn handoff(
+        &self,
+        req: &HandoffRequest,
+        captures: &[CaptureItem],
+    ) -> Result<HandoffResponse, BridgeError> {
         let prompt = build_handoff_prompt(&req.instruction, captures);
-        let requested = req.harness.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let requested = req
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let harness = match requested {
             Some(id) => {
                 let spec = probe::spec(id).ok_or_else(|| BridgeError::UnknownHarness(id.into()))?;
                 if !spec.supports_handoff {
-                    return Err(BridgeError::Unsupported { harness: spec.name.into(), action: "take handoffs" });
+                    return Err(BridgeError::Unsupported {
+                        harness: spec.name.into(),
+                        action: "take handoffs",
+                    });
                 }
                 id.to_string()
             }
@@ -312,9 +383,14 @@ impl AgentBridge {
         if harness == T3_CODE_ID {
             let raw = self.t3_url().ok_or(BridgeError::T3NotConfigured)?;
             let url = validate_mcp_url(&raw).map_err(|e| BridgeError::InvalidUrl(e.to_string()))?;
-            let mut client = T3McpClient::new(url).map_err(|e| BridgeError::Upstream(format!("{e:#}")))?;
+            let mut client =
+                T3McpClient::new(url).map_err(|e| BridgeError::Upstream(format!("{e:#}")))?;
             let thread = client
-                .create_thread(&handoff::handoff_title(&req.instruction), &prompt, req.project_id.as_deref())
+                .create_thread(
+                    &handoff::handoff_title(&req.instruction),
+                    &prompt,
+                    req.project_id.as_deref(),
+                )
                 .await
                 .map_err(|e| BridgeError::Upstream(format!("{e:#}")))?;
             return Ok(HandoffResponse {
@@ -329,7 +405,10 @@ impl AgentBridge {
         }
 
         let status = self.status().await;
-        let h = status.iter().find(|h| h.id == harness).ok_or_else(|| BridgeError::UnknownHarness(harness.clone()))?;
+        let h = status
+            .iter()
+            .find(|h| h.id == harness)
+            .ok_or_else(|| BridgeError::UnknownHarness(harness.clone()))?;
         if !h.installed {
             return Err(BridgeError::NotInstalled(h.name.clone()));
         }
@@ -352,7 +431,12 @@ impl AgentBridge {
             .iter()
             .filter(usable)
             .find(|h| default.as_deref() == Some(h.id.as_str()))
-            .or_else(|| statuses.iter().filter(usable).find(|h| h.auth_state == HarnessAuthState::Authenticated))
+            .or_else(|| {
+                statuses
+                    .iter()
+                    .filter(usable)
+                    .find(|h| h.auth_state == HarnessAuthState::Authenticated)
+            })
             .or_else(|| statuses.iter().find(usable))
             .map(|h| h.id.clone())
             .ok_or(BridgeError::NoHarness("take handoffs"))

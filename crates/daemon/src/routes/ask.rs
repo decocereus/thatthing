@@ -2,10 +2,10 @@
 
 use crate::state::{ApiError, ApiResult, DaemonState, SEARCH_EMBED_TIMEOUT};
 use axum::{
+    Json,
     extract::State,
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
-    Json,
 };
 use engram_agent_bridge::build_ask_prompt;
 use engram_index::CaptureFilter;
@@ -13,7 +13,7 @@ use engram_protocol::{
     AskEvent, AskRequest, CaptureHandoff, DaemonEventKind, HandoffRequest, HandoffResponse,
     HarnessStatus, LinkTargetKind, SearchHit,
 };
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::Duration;
@@ -29,20 +29,31 @@ fn refresh_bridge_config(st: &DaemonState) {
 }
 
 /// `GET /api/harnesses/status`: installed harnesses and sign-in state (cached after first probe).
-pub(crate) async fn api_harness_status(State(st): State<DaemonState>) -> ApiResult<Vec<HarnessStatus>> {
+pub(crate) async fn api_harness_status(
+    State(st): State<DaemonState>,
+) -> ApiResult<Vec<HarnessStatus>> {
     Ok(Json(st.agent_bridge.status().await))
 }
 
 /// `POST /api/harnesses/recheck`: probe again now, e.g. after the user signs in to a harness.
-pub(crate) async fn api_harness_recheck(State(st): State<DaemonState>) -> ApiResult<Vec<HarnessStatus>> {
+pub(crate) async fn api_harness_recheck(
+    State(st): State<DaemonState>,
+) -> ApiResult<Vec<HarnessStatus>> {
     refresh_bridge_config(&st);
     Ok(Json(st.agent_bridge.recheck().await))
 }
 
 /// Grounding for an Ask: the given captures, or a hybrid search, plus captures linked to them
 /// (one hop). Deduplicated, seeds first. Archived neighbors are left out.
-async fn ask_sources(st: &DaemonState, query: &str, req: &AskRequest) -> Result<Vec<SearchHit>, ApiError> {
-    let limit = req.limit.unwrap_or(ASK_DEFAULT_SOURCES).clamp(1, ASK_MAX_SOURCES);
+async fn ask_sources(
+    st: &DaemonState,
+    query: &str,
+    req: &AskRequest,
+) -> Result<Vec<SearchHit>, ApiError> {
+    let limit = req
+        .limit
+        .unwrap_or(ASK_DEFAULT_SOURCES)
+        .clamp(1, ASK_MAX_SOURCES);
     let explicit: Option<&Vec<String>> = req.capture_ids.as_ref().filter(|ids| !ids.is_empty());
     // Embed before acquiring a reader so no SQLite connection is held across an await.
     let engine = st.semantic().filter(|_| explicit.is_none());
@@ -50,7 +61,10 @@ async fn ask_sources(st: &DaemonState, query: &str, req: &AskRequest) -> Result<
         Some(e) => e.query_vector_within(query, SEARCH_EMBED_TIMEOUT).await,
         None => None,
     };
-    let semantic = engine.as_deref().zip(vector.as_deref()).map(|(e, v)| e.semantic_query(v));
+    let semantic = engine
+        .as_deref()
+        .zip(vector.as_deref())
+        .map(|(e, v)| e.semantic_query(v));
 
     let idx = st.store.pool().read()?;
     let seeds = match explicit {
@@ -63,9 +77,9 @@ async fn ask_sources(st: &DaemonState, query: &str, req: &AskRequest) -> Result<
             }
             let mut ids: Vec<String> = Vec::new();
             for raw in raw_ids {
-                let id = idx
-                    .resolve_id(raw)?
-                    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("capture not found: {raw}")))?;
+                let id = idx.resolve_id(raw)?.ok_or_else(|| {
+                    ApiError::new(StatusCode::NOT_FOUND, format!("capture not found: {raw}"))
+                })?;
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -112,7 +126,10 @@ pub(crate) async fn api_ask(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "query is required"));
     }
     refresh_bridge_config(&st);
-    let harness = st.agent_bridge.select_ask_harness(req.harness.as_deref()).await?;
+    let harness = st
+        .agent_bridge
+        .select_ask_harness(req.harness.as_deref())
+        .await?;
     let hits = ask_sources(&st, &query, &req).await?;
     let prompt = build_ask_prompt(&query, &hits);
 
@@ -128,13 +145,21 @@ pub(crate) async fn api_ask(
             bridge.stream_prompt(&harness, prompt, tx).await;
         }
     });
-    let events = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) }).map(|ev| {
+    let events = stream::unfold(
+        rx,
+        |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) },
+    )
+    .map(|ev| {
         Ok(Event::default()
             .event(ev.event_name())
             .json_data(&ev)
             .expect("AskEvent serializes to JSON"))
     });
-    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    Ok(Sse::new(events).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    ))
 }
 
 /// `POST /api/handoff`: hand captures to an agent thread (T3 Code) or get a command to run.
@@ -144,7 +169,10 @@ pub(crate) async fn api_handoff(
     Json(req): Json<HandoffRequest>,
 ) -> ApiResult<HandoffResponse> {
     if req.capture_ids.is_empty() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "capture_ids is required"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "capture_ids is required",
+        ));
     }
     if req.capture_ids.len() > ASK_MAX_SOURCES {
         return Err(ApiError::new(
@@ -153,7 +181,10 @@ pub(crate) async fn api_handoff(
         ));
     }
     if req.instruction.trim().is_empty() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "instruction is required"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "instruction is required",
+        ));
     }
     refresh_bridge_config(&st);
     let (ids, items) = {
@@ -161,9 +192,9 @@ pub(crate) async fn api_handoff(
             let idx = st.store.pool().read()?;
             let mut ids: Vec<String> = Vec::new();
             for raw in &req.capture_ids {
-                let id = idx
-                    .resolve_id(raw)?
-                    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("capture not found: {raw}")))?;
+                let id = idx.resolve_id(raw)?.ok_or_else(|| {
+                    ApiError::new(StatusCode::NOT_FOUND, format!("capture not found: {raw}"))
+                })?;
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -192,12 +223,11 @@ pub(crate) async fn api_handoff(
         for id in &ids {
             let mut added = false;
             match st.store.update_capture(id, |item| {
-                let duplicate = record.thread_id.is_some()
-                    && item
-                        .frontmatter
-                        .handoffs
-                        .iter()
-                        .any(|h| h.harness == record.harness && h.thread_id == record.thread_id);
+                let duplicate =
+                    record.thread_id.is_some()
+                        && item.frontmatter.handoffs.iter().any(|h| {
+                            h.harness == record.harness && h.thread_id == record.thread_id
+                        });
                 added = !duplicate;
                 if added {
                     item.frontmatter.handoffs.push(record.clone());

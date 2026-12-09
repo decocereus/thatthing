@@ -1,10 +1,11 @@
 ---
-import { totalSaves } from "../domain/Areas.ts"
-import { recentSaves, suggestions } from "../domain/Saves.ts"
-import AppWindow from "./AppWindow.astro"
-import Icon from "./Icon.astro"
+import { totalSaves } from "../domain/Areas.ts";
+import { recentSaves, suggestions } from "../domain/Saves.ts";
+import AppWindow from "./AppWindow.astro";
+import Icon from "./Icon.astro";
 // Ask: one box to search, ask or save, and the latest saves under it.
 ---
+
 <AppWindow tab="Ask">
   <div class="ask">
     <div class="pad">
@@ -13,19 +14,33 @@ import Icon from "./Icon.astro"
         <div class="box">
           <div class="ph">Search, ask a question, or save a thought</div>
           <div class="bf">
-            <span class="chip"><Icon name="plus" />Attach</span>
+            <span class="chip">
+              <Icon name="plus" />
+              Attach
+            </span>
             <span class="sp"></span>
             <span class="mu ho">Hand off to</span>
-            <span class="chip sel">Claude Code<Icon name="chevron" tone="mu3" /></span>
-            <span class="send"><Icon name="up" /></span>
+            <span class="chip sel">
+              Claude Code
+              <Icon name="chevron" tone="mu3" />
+            </span>
+            <span class="send">
+              <Icon name="up" />
+            </span>
           </div>
         </div>
-        <div class="sug">{suggestions.map((text) => <span class="chip">{text}</span>)}</div>
+        <div class="sug">
+          {suggestions.map((text) => (
+            <span class="chip">{text}</span>
+          ))}
+        </div>
       </div>
     </div>
     <div class="sect">
       <span class="lbl">Recent</span>
-      <span class="lbl">{recentSaves.length} of {totalSaves}</span>
+      <span class="lbl">
+        {recentSaves.length} of {totalSaves}
+      </span>
     </div>
     <div class="list">
       {recentSaves.map((save) => (
@@ -33,9 +48,17 @@ import Icon from "./Icon.astro"
           <Icon name={save.kind} tone="mu" />
           <span class="ti">{save.title}</span>
           <span class="chip">{save.area}</span>
-          {save.byAgent
-            ? <span class="stt acc"><i class="dot acc"></i>{save.status}</span>
-            : <span class="stt"><Icon name="link" tone="mu3" />{save.status}</span>}
+          {save.byAgent ? (
+            <span class="stt acc">
+              <i class="dot acc"></i>
+              {save.status}
+            </span>
+          ) : (
+            <span class="stt">
+              <Icon name="link" tone="mu3" />
+              {save.status}
+            </span>
+          )}
           <span class="tm">{save.time}</span>
         </div>
       ))}

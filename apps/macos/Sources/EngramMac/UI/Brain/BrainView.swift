@@ -61,7 +61,10 @@ struct BrainView: View {
             app.brainRoot = crumbs[crumbs.count - 2].root
             return .handled
         }
-        .onAppear { focused = true; scene.load(root: app.brainRoot) }
+        .onAppear {
+            focused = true
+            scene.load(root: app.brainRoot)
+        }
         .onChange(of: app.brainRoot) { _, root in scene.load(root: root) }
         .onChange(of: client.revision) { scene.reload() }
     }
@@ -108,7 +111,8 @@ struct BrainView: View {
             guard let a = placed[edge.source], let b = placed[edge.target] else { continue }
             let betweenAreas = edge.source.hasPrefix("space:") && edge.target.hasPrefix("space:")
             // At rest only area-to-area links show. Links between saves appear for what is hovered.
-            let touchesHover = scene.hoveredNode.map { $0 == edge.source || $0 == edge.target } ?? false
+            let touchesHover =
+                scene.hoveredNode.map { $0 == edge.source || $0 == edge.target } ?? false
                 || hoverArea.map { nodeArea[edge.source] == $0 || nodeArea[edge.target] == $0 } ?? false
             if g.root == "brain", !betweenAreas, !touchesHover { continue }
             var path = Path()
@@ -125,8 +129,9 @@ struct BrainView: View {
             guard let p = placed[group.id] else { continue }
             let r = CGFloat(proj.radius * proj.camZoom) * CGFloat(0.12 + 0.18 * sqrt(min(1, Double(group.itemCount) / 60))) * p.1
             let on = hoverArea == group.id
-            ctx.stroke(Path(ellipseIn: CGRect(x: p.0.x - r, y: p.0.y - r, width: r * 2, height: r * 2)),
-                       with: .color(Palette.text.opacity((on ? 0.3 : 0.16) * alpha)), lineWidth: 1)
+            ctx.stroke(
+                Path(ellipseIn: CGRect(x: p.0.x - r, y: p.0.y - r, width: r * 2, height: r * 2)),
+                with: .color(Palette.text.opacity((on ? 0.3 : 0.16) * alpha)), lineWidth: 1)
         }
 
         // Dots, far to near.
@@ -145,17 +150,22 @@ struct BrainView: View {
             if dim { opacity *= 0.35 }
             if hovered { opacity = 1 }
             let color = agent ? Palette.accent : Palette.text
-            ctx.fill(Path(ellipseIn: CGRect(x: p.0.x - r, y: p.0.y - r, width: r * 2, height: r * 2)), with: .color(color.opacity(opacity * alpha)))
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: p.0.x - r, y: p.0.y - r, width: r * 2, height: r * 2)),
+                with: .color(color.opacity(opacity * alpha)))
             if agent {
                 let rr = r + 5
-                ctx.stroke(Path(ellipseIn: CGRect(x: p.0.x - rr, y: p.0.y - rr, width: rr * 2, height: rr * 2)), with: .color(Palette.accent.opacity(0.45 * alpha)), lineWidth: 1)
+                ctx.stroke(
+                    Path(ellipseIn: CGRect(x: p.0.x - rr, y: p.0.y - rr, width: rr * 2, height: rr * 2)),
+                    with: .color(Palette.accent.opacity(0.45 * alpha)), lineWidth: 1)
             }
             // A new save lands with a ripple in its area's colour.
             if since < 0.9, !Motion.reduceMotion {
                 let q = since / 0.76
                 let rr = 7 + 35 * CGFloat(1 - pow(1 - q, 3))
-                ctx.stroke(Path(ellipseIn: CGRect(x: p.0.x - rr, y: p.0.y - rr, width: rr * 2, height: rr * 2)),
-                           with: .color(Palette.area(node.space).opacity(0.8 * max(0, 1 - q))), lineWidth: 1.5)
+                ctx.stroke(
+                    Path(ellipseIn: CGRect(x: p.0.x - rr, y: p.0.y - rr, width: rr * 2, height: rr * 2)),
+                    with: .color(Palette.area(node.space).opacity(0.8 * max(0, 1 - q))), lineWidth: 1.5)
             }
             points[node.id] = (p.0, r)
         }
@@ -177,10 +187,13 @@ struct BrainView: View {
             let rect = CGRect(x: at.x - sz.width / 2, y: at.y - sz.height / 2, width: sz.width, height: sz.height)
             var halo = ctx
             halo.opacity = alpha
-            let haloText = ctx.resolve(Text(area.label + "  \(area.itemCount)").font(Typeface.geist(12.5, weight: 500)).foregroundColor(Palette.ground))
-            for dx in [-1.5, 0, 1.5] { for dy in [-1.5, 0, 1.5] where dx != 0 || dy != 0 {
-                halo.draw(haloText, in: rect.offsetBy(dx: dx, dy: dy))
-            } }
+            let haloText = ctx.resolve(
+                Text(area.label + "  \(area.itemCount)").font(Typeface.geist(12.5, weight: 500)).foregroundColor(Palette.ground))
+            for dx in [-1.5, 0, 1.5] {
+                for dy in [-1.5, 0, 1.5] where dx != 0 || dy != 0 {
+                    halo.draw(haloText, in: rect.offsetBy(dx: dx, dy: dy))
+                }
+            }
             halo.draw(resolved, in: rect)
             labels[area.id] = rect
         }
@@ -204,10 +217,13 @@ struct BrainView: View {
                 let crumbs = scene.graph?.breadcrumbs ?? []
                 ForEach(Array(crumbs.enumerated()), id: \.element) { index, crumb in
                     if index > 0 { IconView(.right, size: 12).foregroundStyle(Palette.text3) }
-                    Button { app.brainRoot = crumb.root } label: {
+                    Button {
+                        app.brainRoot = crumb.root
+                    } label: {
                         HStack(spacing: 6) {
                             if crumb.root.hasPrefix("space:") { Dot(color: Palette.area(String(crumb.root.dropFirst(6)))) }
-                            Text(crumb.label).textStyle(.secondary, index == crumbs.count - 1 ? Palette.text : Palette.text2).fontWeight(.medium)
+                            Text(crumb.label).textStyle(.secondary, index == crumbs.count - 1 ? Palette.text : Palette.text2).fontWeight(
+                                .medium)
                         }
                     }
                     .buttonStyle(PlainPressStyle())
@@ -218,7 +234,9 @@ struct BrainView: View {
             HStack(spacing: 12) {
                 Text(stats).textStyle(.secondary, Palette.text3)
                 if let slug = organizableSpace {
-                    Button { organize(slug) } label: {
+                    Button {
+                        organize(slug)
+                    } label: {
                         Text(organizing ? "Organizing…" : "Organize")
                             .textStyle(.secondary, organizing ? Palette.text3 : Palette.text2)
                             .fontWeight(.medium)
@@ -276,7 +294,10 @@ struct BrainView: View {
         HStack(spacing: 18) {
             Text(scene.isRoot ? "Click an area to go in" : "Click a dot to open it")
             if !scene.isRoot {
-                HStack(spacing: 6) { Kbd("esc"); Text(scene.graph?.breadcrumbs.count == 2 ? "Back to brain" : "Back") }
+                HStack(spacing: 6) {
+                    Kbd("esc")
+                    Text(scene.graph?.breadcrumbs.count == 2 ? "Back to brain" : "Back")
+                }
             }
         }
         .textStyle(.label, Palette.text3)
@@ -297,8 +318,9 @@ struct BrainView: View {
             return AnyView(NodeCard(node: node, app: app).position(cardPosition(near: p.point, in: size, width: 220, height: 110)))
         }
         if let key = scene.hoveredArea, let area = scene.nodesByID[key], let rect = scene.areaLabels[key] {
-            return AnyView(AreaCard(area: area, captures: scene.captures.filter { scene.nodeArea[$0.id] == key }, app: app)
-                .position(cardPosition(near: CGPoint(x: rect.midX, y: rect.maxY), in: size, width: 180, height: 120)))
+            return AnyView(
+                AreaCard(area: area, captures: scene.captures.filter { scene.nodeArea[$0.id] == key }, app: app)
+                    .position(cardPosition(near: CGPoint(x: rect.midX, y: rect.maxY), in: size, width: 180, height: 120)))
         }
         return nil
     }
@@ -388,8 +410,11 @@ private struct NodeCard: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 KindIcon(kind: LibraryKind(type: node.captureType ?? "note"), size: 13, color: Palette.text3)
-                Text(LibraryKind(type: node.captureType ?? "note").singular + (node.space == "inbox" ? "" : " · " + app.spaceName(node.space)))
-                    .textStyle(.secondary, Palette.text3)
+                Text(
+                    LibraryKind(type: node.captureType ?? "note").singular
+                        + (node.space == "inbox" ? "" : " · " + app.spaceName(node.space))
+                )
+                .textStyle(.secondary, Palette.text3)
             }
             Text(node.label).textStyle(.bodyMedium).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             if node.agentReads > 0 {

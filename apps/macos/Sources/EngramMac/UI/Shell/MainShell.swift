@@ -45,7 +45,9 @@ private struct TitleBar: View {
             HStack(spacing: 12) {
                 Spacer()
                 SyncBadge(client: client)
-                Button { app.openSettings(nil) } label: {
+                Button {
+                    app.openSettings(nil)
+                } label: {
                     IconView(.settings, size: 16).foregroundStyle(Palette.text2)
                         .frame(width: 26, height: 26)
                 }
@@ -118,10 +120,16 @@ private struct KeyboardShortcuts: View {
     @ObservedObject var app: AppModel
     var body: some View {
         ZStack {
-            Button("") { app.tab = .ask; app.focusAskTrigger += 1 }.keyboardShortcut("1", modifiers: .command)
+            Button("") {
+                app.tab = .ask
+                app.focusAskTrigger += 1
+            }.keyboardShortcut("1", modifiers: .command)
             Button("") { app.tab = .brain }.keyboardShortcut("2", modifiers: .command)
             Button("") { app.tab = .library }.keyboardShortcut("3", modifiers: .command)
-            Button("") { app.tab = .ask; app.focusAskTrigger += 1 }.keyboardShortcut("k", modifiers: .command)
+            Button("") {
+                app.tab = .ask
+                app.focusAskTrigger += 1
+            }.keyboardShortcut("k", modifiers: .command)
         }
         .opacity(0)
         .frame(width: 0, height: 0)

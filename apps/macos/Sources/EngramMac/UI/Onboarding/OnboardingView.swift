@@ -180,7 +180,9 @@ private struct FirstThoughtStep: View {
     @State private var saved: SearchHit?
 
     var body: some View {
-        StepFrame(step: 2, title: "Save your first thought", message: "Press the shortcut anywhere and type anything. This is the whole habit.") {
+        StepFrame(
+            step: 2, title: "Save your first thought", message: "Press the shortcut anywhere and type anything. This is the whole habit."
+        ) {
             VStack(alignment: .leading, spacing: 0) {
                 SettingRow(title: "Capture shortcut", detail: "Click to record another") {
                     ShortcutRecorder(app: app)
@@ -212,7 +214,10 @@ private struct FirstThoughtStep: View {
         .onAppear { startCount = client.status?.captureCount }
         .onChange(of: client.status?.captureCount) { _, count in
             guard let count else { return }
-            guard let start = startCount else { startCount = count; return }
+            guard let start = startCount else {
+                startCount = count
+                return
+            }
             if count > start { Task { await loadLatest() } }
         }
     }
@@ -267,11 +272,12 @@ private struct Permission: Identifiable {
     ]
 
     var settingsURL: URL? {
-        let anchor = switch id {
-        case "accessibility": "Privacy_Accessibility"
-        case "screen": "Privacy_ScreenCapture"
-        default: "Privacy_Automation"
-        }
+        let anchor =
+            switch id {
+            case "accessibility": "Privacy_Accessibility"
+            case "screen": "Privacy_ScreenCapture"
+            default: "Privacy_Automation"
+            }
         return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
     }
 
@@ -408,7 +414,8 @@ private struct SettingsMock: View {
             .frame(height: 36)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(granted ? Palette.ok.opacity(0.6) : Palette.text3, style: StrokeStyle(lineWidth: 1, dash: granted ? [] : [4, 3]))
+                    .strokeBorder(
+                        granted ? Palette.ok.opacity(0.6) : Palette.text3, style: StrokeStyle(lineWidth: 1, dash: granted ? [] : [4, 3]))
             }
         }
         .padding(14)
@@ -442,7 +449,10 @@ private struct AgentsStep: View {
     }
 
     var body: some View {
-        StepFrame(step: 4, title: "Connect your agents", message: "Turn on the ones you use. Each one gets Engram as an MCP server, so it can read and add to your brain.") {
+        StepFrame(
+            step: 4, title: "Connect your agents",
+            message: "Turn on the ones you use. Each one gets Engram as an MCP server, so it can read and add to your brain."
+        ) {
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(found) { agent in
@@ -509,7 +519,10 @@ private struct AgentsStep: View {
 
     private func connect() {
         let targets = found.filter { chosen.contains($0.slug) && !$0.isEngramConnected }
-        guard !targets.isEmpty, !DevSpace.isOn else { next(); return }
+        guard !targets.isEmpty, !DevSpace.isOn else {
+            next()
+            return
+        }
         busy = true
         Task {
             var failures: [String] = []
@@ -609,12 +622,13 @@ private struct ProofStep: View {
         let kind = LibraryKind(type: hit.type) == .notes ? "One thought" : "One save"
         guard let date = Format.date(hit.capturedAt) else { return "\(kind):" }
         let minutes = Int(Date().timeIntervalSince(date) / 60)
-        let ago: String = switch minutes {
-        case ..<1: "just now"
-        case 1: "a minute ago"
-        case 2..<60: "\(minutes) minutes ago"
-        default: When.long(hit.capturedAt).lowercased()
-        }
+        let ago: String =
+            switch minutes {
+            case ..<1: "just now"
+            case 1: "a minute ago"
+            case 2..<60: "\(minutes) minutes ago"
+            default: When.long(hit.capturedAt).lowercased()
+            }
         return "\(kind), \(ago):"
     }
 }

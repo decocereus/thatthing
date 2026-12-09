@@ -173,20 +173,30 @@ pub async fn probe_one(spec: &HarnessSpec, env: ProbeEnv<'_>) -> HarnessStatus {
 
     let version = async {
         match spec.version_args {
-            Some(args) => run_bounded(&bin, args, env.path_env, env.timeout).await.ok().and_then(parse_version),
+            Some(args) => run_bounded(&bin, args, env.path_env, env.timeout)
+                .await
+                .ok()
+                .and_then(parse_version),
             None => None,
         }
     };
     let auth = async {
         match (spec.protocol, spec.auth_args) {
-            (HarnessProtocol::ClaudeCli, Some(args)) => {
-                parse_claude_auth(run_bounded(&bin, args, env.path_env, env.timeout).await, env.timeout)
-            }
-            (HarnessProtocol::CodexCli, Some(args)) => {
-                parse_codex_auth(run_bounded(&bin, args, env.path_env, env.timeout).await, env.timeout)
-            }
+            (HarnessProtocol::ClaudeCli, Some(args)) => parse_claude_auth(
+                run_bounded(&bin, args, env.path_env, env.timeout).await,
+                env.timeout,
+            ),
+            (HarnessProtocol::CodexCli, Some(args)) => parse_codex_auth(
+                run_bounded(&bin, args, env.path_env, env.timeout).await,
+                env.timeout,
+            ),
             _ => {
-                let launch = AcpLaunch { binary: &bin, args: spec.acp_args, cwd: env.cwd, path_env: env.path_env };
+                let launch = AcpLaunch {
+                    binary: &bin,
+                    args: spec.acp_args,
+                    cwd: env.cwd,
+                    path_env: env.path_env,
+                };
                 let probe = probe_acp(launch, env.timeout).await;
                 (probe.auth_state, probe.detail, probe.version)
             }
@@ -218,10 +228,18 @@ async fn probe_t3(mut status: HarnessStatus, env: ProbeEnv<'_>) -> HarnessStatus
     match tokio::time::timeout(env.timeout, attempt).await {
         Ok(Ok(init)) => {
             status.auth_state = HarnessAuthState::Authenticated;
-            status.version = init.pointer("/serverInfo/version").and_then(Value::as_str).map(|v| truncate_chars(v, 80));
+            status.version = init
+                .pointer("/serverInfo/version")
+                .and_then(Value::as_str)
+                .map(|v| truncate_chars(v, 80));
         }
         Ok(Err(e)) => status.auth_detail = Some(truncate_chars(&format!("{e:#}"), 200)),
-        Err(_) => status.auth_detail = Some(format!("T3 Code did not answer within {}s", env.timeout.as_secs())),
+        Err(_) => {
+            status.auth_detail = Some(format!(
+                "T3 Code did not answer within {}s",
+                env.timeout.as_secs()
+            ))
+        }
     }
     status
 }
@@ -248,15 +266,29 @@ fn classify_auth_text(out: &CmdOutput) -> (HarnessAuthState, Option<String>) {
     let combined = format!("{}\n{}", out.stdout, out.stderr);
     let lower = combined.to_ascii_lowercase();
     let detail = first_line(&combined, 160);
-    let signed_out = ["not logged in", "not authenticated", "unauthenticated", "logged out", "no credentials", "not signed in"];
+    let signed_out = [
+        "not logged in",
+        "not authenticated",
+        "unauthenticated",
+        "logged out",
+        "no credentials",
+        "not signed in",
+    ];
     if signed_out.iter().any(|n| lower.contains(n)) {
         return (HarnessAuthState::Unauthenticated, detail);
     }
-    let unsupported = ["unknown command", "unrecognized", "unexpected argument", "invalid command", "no such command"];
+    let unsupported = [
+        "unknown command",
+        "unrecognized",
+        "unexpected argument",
+        "invalid command",
+        "no such command",
+    ];
     if unsupported.iter().any(|n| lower.contains(n)) {
         return (HarnessAuthState::Unknown, detail);
     }
-    if lower.contains("logged in") || lower.contains("authenticated") || lower.contains("signed in") {
+    if lower.contains("logged in") || lower.contains("authenticated") || lower.contains("signed in")
+    {
         return (HarnessAuthState::Authenticated, detail);
     }
     if out.success {
@@ -279,7 +311,10 @@ pub(crate) fn parse_claude_auth(out: Result<CmdOutput, RunError>, timeout: Durat
         .zip(out.stdout.rfind('}'))
         .and_then(|(a, b)| serde_json::from_str::<Value>(&out.stdout[a..=b]).ok());
     if let Some(v) = json {
-        let flag = v.get("loggedIn").or_else(|| v.get("authenticated")).and_then(Value::as_bool);
+        let flag = v
+            .get("loggedIn")
+            .or_else(|| v.get("authenticated"))
+            .and_then(Value::as_bool);
         if let Some(signed_in) = flag {
             let method = ["authMethod", "apiProvider", "subscriptionType"]
                 .iter()
@@ -292,7 +327,11 @@ pub(crate) fn parse_claude_auth(out: Result<CmdOutput, RunError>, timeout: Durat
                 });
                 (HarnessAuthState::Authenticated, detail, None)
             } else {
-                (HarnessAuthState::Unauthenticated, Some("not signed in".into()), None)
+                (
+                    HarnessAuthState::Unauthenticated,
+                    Some("not signed in".into()),
+                    None,
+                )
             };
         }
     }
@@ -316,20 +355,32 @@ mod tests {
     use super::*;
 
     fn out(success: bool, stdout: &str, stderr: &str) -> Result<CmdOutput, RunError> {
-        Ok(CmdOutput { success, stdout: stdout.into(), stderr: stderr.into() })
+        Ok(CmdOutput {
+            success,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        })
     }
     const T: Duration = Duration::from_secs(5);
 
     #[test]
     fn claude_auth_parsing() {
-        let (s, d, _) = parse_claude_auth(out(true, r#"{"loggedIn": true, "authMethod": "claude.ai", "email": "me@x.com"}"#, ""), T);
+        let (s, d, _) = parse_claude_auth(
+            out(
+                true,
+                r#"{"loggedIn": true, "authMethod": "claude.ai", "email": "me@x.com"}"#,
+                "",
+            ),
+            T,
+        );
         assert_eq!(s, HarnessAuthState::Authenticated);
         assert_eq!(d.as_deref(), Some("signed in (claude.ai)"));
         let (s, _, _) = parse_claude_auth(out(false, r#"{"loggedIn": false}"#, ""), T);
         assert_eq!(s, HarnessAuthState::Unauthenticated);
         let (s, _, _) = parse_claude_auth(out(true, r#"{"authenticated": true}"#, ""), T);
         assert_eq!(s, HarnessAuthState::Authenticated);
-        let (s, _, _) = parse_claude_auth(out(false, "", "Not logged in. Run claude auth login"), T);
+        let (s, _, _) =
+            parse_claude_auth(out(false, "", "Not logged in. Run claude auth login"), T);
         assert_eq!(s, HarnessAuthState::Unauthenticated);
         let (s, _, _) = parse_claude_auth(out(true, "Logged in as someone", ""), T);
         assert_eq!(s, HarnessAuthState::Authenticated);
@@ -349,7 +400,14 @@ mod tests {
         assert_eq!(d.as_deref(), Some("Logged in using ChatGPT"));
         let (s, _, _) = parse_codex_auth(out(false, "Not logged in\n", ""), T);
         assert_eq!(s, HarnessAuthState::Unauthenticated);
-        let (_, d, _) = parse_codex_auth(out(true, "Logged in using an API key - sk-proj-abcdefghijklmnop", ""), T);
+        let (_, d, _) = parse_codex_auth(
+            out(
+                true,
+                "Logged in using an API key - sk-proj-abcdefghijklmnop",
+                "",
+            ),
+            T,
+        );
         assert!(!d.unwrap().contains("sk-proj"), "keys are redacted");
     }
 }

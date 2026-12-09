@@ -2,8 +2,20 @@
 // A word set on a tinted chip in the middle of a sentence. Punctuation that
 // follows goes in `after`, so a line never starts with it.
 interface Props {
-  after?: string
+  after?: string;
 }
-const { after } = Astro.props
+const { after } = Astro.props;
 ---
-{after ? <span class="nw"><span class="b-chip"><slot /></span>{after}</span> : <span class="b-chip"><slot /></span>}
+
+{after ? (
+  <span class="nw">
+    <span class="b-chip">
+      <slot />
+    </span>
+    {after}
+  </span>
+) : (
+  <span class="b-chip">
+    <slot />
+  </span>
+)}

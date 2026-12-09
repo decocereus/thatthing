@@ -1,25 +1,44 @@
 ---
-import { areas, totalSaves } from "../domain/Areas.ts"
-import { litArea } from "../domain/Brain.ts"
-import AppWindow from "./AppWindow.astro"
-import BrainCloud from "./BrainCloud.astro"
+import { areas, totalSaves } from "../domain/Areas.ts";
+import { litArea } from "../domain/Brain.ts";
+import AppWindow from "./AppWindow.astro";
+import BrainCloud from "./BrainCloud.astro";
 // Brain: every save as a dot, with one area's numbers called out.
-const area = areas[litArea]!
-const stats = [["Saves", String(area.saves)], ["Groups", "4"], ["Connections", "38"]]
+const area = areas[litArea]!;
+const stats = [
+  ["Saves", String(area.saves)],
+  ["Groups", "4"],
+  ["Connections", "38"],
+];
 ---
+
 <AppWindow tab="Brain">
   <div class="brain">
     <BrainCloud />
     <div class="crumb">Brain</div>
-    <div class="stats">{totalSaves} saves · {areas.length} areas</div>
+    <div class="stats">
+      {totalSaves} saves · {areas.length} areas
+    </div>
     <div class="pop" style="right:18px;bottom:40px">
-      <div class="row pop-h"><i class="dot a0"></i>{area.name}</div>
-      {stats.map(([label, value]) => <div class="kv"><span>{label}</span><b>{value}</b></div>)}
-      <div class="ag"><i class="dot acc"></i>Codex is reading it now</div>
+      <div class="row pop-h">
+        <i class="dot a0"></i>
+        {area.name}
+      </div>
+      {stats.map(([label, value]) => (
+        <div class="kv">
+          <span>{label}</span>
+          <b>{value}</b>
+        </div>
+      ))}
+      <div class="ag">
+        <i class="dot acc"></i>Codex is reading it now
+      </div>
     </div>
     <div class="hint">
       <span>Click an area to go in</span>
-      <span><kbd>esc</kbd>&nbsp; Back</span>
+      <span>
+        <kbd>esc</kbd>&nbsp; Back
+      </span>
     </div>
   </div>
 </AppWindow>

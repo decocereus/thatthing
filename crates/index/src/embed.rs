@@ -6,7 +6,7 @@
 //! wraps one embedder with a small query cache and the jobs that keep `capture_embeddings` fresh.
 
 use crate::sqlite::{PendingEmbedding, SemanticQuery};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use engram_protocol::{CaptureItem, EmbeddingConfig};
 use std::collections::{HashSet, VecDeque};
@@ -98,7 +98,11 @@ fn collapse_ws(s: &str) -> String {
 
 /// Scale `v` to unit length in place. Returns `false` for zero or non-finite vectors.
 pub fn l2_normalize(v: &mut [f32]) -> bool {
-    let norm = v.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>().sqrt();
+    let norm = v
+        .iter()
+        .map(|x| f64::from(*x) * f64::from(*x))
+        .sum::<f64>()
+        .sqrt();
     if !norm.is_finite() || norm < 1e-12 {
         return false;
     }
@@ -132,8 +136,12 @@ pub fn embedding_text(f: EmbeddingFields<'_>) -> String {
         collapse_ws(f.intent),
         f.tags.join(", "),
         f.space.replace('-', " "),
-        f.group.map(|g| g.replace(['/', '-'], " ")).unwrap_or_default(),
-        f.media_category.map(|m| m.replace('-', " ")).unwrap_or_default(),
+        f.group
+            .map(|g| g.replace(['/', '-'], " "))
+            .unwrap_or_default(),
+        f.media_category
+            .map(|m| m.replace('-', " "))
+            .unwrap_or_default(),
         f.summary.map(collapse_ws).unwrap_or_default(),
         truncate_chars(&body, BODY_PREFIX_CHARS).to_string(),
     ]
@@ -247,10 +255,18 @@ mod apple {
         }
         let mut out = vec![0f32; dim];
         let ok = {
-            let guard = handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // SAFETY: `text` is valid UTF-8 of `text.len()` bytes and `out` holds `dim` floats.
             unsafe {
-                engram_nl_embedder_embed(guard.0, text.as_ptr().cast(), text.len(), out.as_mut_ptr(), dim)
+                engram_nl_embedder_embed(
+                    guard.0,
+                    text.as_ptr().cast(),
+                    text.len(),
+                    out.as_mut_ptr(),
+                    dim,
+                )
             }
         };
         if ok != 1 {
@@ -351,7 +367,10 @@ impl Embedder for OpenAiCompatEmbedder {
             .post(&self.endpoint)
             .json(&serde_json::json!({ "model": self.model, "input": text }));
         if !self.api_key_env.is_empty() {
-            if let Some(key) = std::env::var(&self.api_key_env).ok().filter(|k| !k.trim().is_empty()) {
+            if let Some(key) = std::env::var(&self.api_key_env)
+                .ok()
+                .filter(|k| !k.trim().is_empty())
+            {
                 req = req.bearer_auth(key.trim());
             }
         }
@@ -377,7 +396,10 @@ impl Embedder for OpenAiCompatEmbedder {
         if vector.is_empty() || !l2_normalize(&mut vector) {
             bail!("embedding endpoint returned an empty or zero vector");
         }
-        match self.dim.compare_exchange(0, vector.len(), Ordering::Relaxed, Ordering::Relaxed) {
+        match self
+            .dim
+            .compare_exchange(0, vector.len(), Ordering::Relaxed, Ordering::Relaxed)
+        {
             Ok(_) => {}
             Err(known) if known == vector.len() => {}
             Err(known) => bail!("embedding size changed from {known} to {}", vector.len()),
@@ -495,7 +517,9 @@ impl SemanticEngine {
                 None
             }
             Err(_) => {
-                tracing::debug!("query embedding timed out after {timeout:?}, using lexical search only");
+                tracing::debug!(
+                    "query embedding timed out after {timeout:?}, using lexical search only"
+                );
                 None
             }
         }
@@ -509,14 +533,21 @@ impl SemanticEngine {
     }
 
     /// Pooled variant of [`Self::embed_capture`] that avoids reopening SQLite.
-    pub async fn embed_capture_pool(&self, pool: &crate::pool::BrainPool, id: &str) -> Result<bool> {
+    pub async fn embed_capture_pool(
+        &self,
+        pool: &crate::pool::BrainPool,
+        id: &str,
+    ) -> Result<bool> {
         let _slot = self.index_slots.acquire().await?;
-        let job = pool.with_read(|idx| idx.embedding_job_for_dim(id, self.model_id(), self.embedder.dim()))?;
+        let job = pool
+            .with_read(|idx| idx.embedding_job_for_dim(id, self.model_id(), self.embedder.dim()))?;
         let Some(job) = job else {
             return Ok(false);
         };
         let vector = self.embedder.embed(&job.text).await?;
-        pool.with_write(|idx| idx.upsert_embedding(&job.capture_id, self.model_id(), &job.content_hash, &vector))
+        pool.with_write(|idx| {
+            idx.upsert_embedding(&job.capture_id, self.model_id(), &job.content_hash, &vector)
+        })
     }
 
     /// Embed every capture whose vector is missing or stale, in small batches that yield
@@ -535,7 +566,11 @@ impl SemanticEngine {
         loop {
             let jobs: Vec<PendingEmbedding> = pool
                 .with_read(|idx| {
-                    idx.embedding_jobs_for_dim(self.model_id(), self.embedder.dim(), BACKFILL_BATCH + skip.len())
+                    idx.embedding_jobs_for_dim(
+                        self.model_id(),
+                        self.embedder.dim(),
+                        BACKFILL_BATCH + skip.len(),
+                    )
                 })?
                 .into_iter()
                 .filter(|j| !skip.contains(&j.capture_id))
@@ -568,7 +603,9 @@ impl SemanticEngine {
                         failures += 1;
                         tracing::debug!("could not embed {}: {e:#}", job.capture_id);
                         if failures >= BACKFILL_MAX_FAILURES {
-                            return Err(e.context(format!("embedding backfill stopped after {written} vector(s)")));
+                            return Err(e.context(format!(
+                                "embedding backfill stopped after {written} vector(s)"
+                            )));
                         }
                     }
                 }
@@ -579,13 +616,23 @@ impl SemanticEngine {
                 pool.with_write(|idx| {
                     let rows: Vec<(&str, &str, &str, &[f32])> = done
                         .iter()
-                        .map(|(j, v)| (j.capture_id.as_str(), model, j.content_hash.as_str(), v.as_slice()))
+                        .map(|(j, v)| {
+                            (
+                                j.capture_id.as_str(),
+                                model,
+                                j.content_hash.as_str(),
+                                v.as_slice(),
+                            )
+                        })
                         .collect();
                     let batch_written = idx.upsert_embeddings_batch(&rows)?;
                     written += batch_written;
                     if batch_written < done.len() {
                         for (j, _) in &done {
-                            if idx.embedding_job_for_dim(&j.capture_id, model, dim)?.is_some() {
+                            if idx
+                                .embedding_job_for_dim(&j.capture_id, model, dim)?
+                                .is_some()
+                            {
                                 skip.insert(j.capture_id.clone());
                             }
                         }
@@ -696,7 +743,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn query_cache_reuses_vectors() {
-        let embedder = Arc::new(ConceptEmbedder { calls: AtomicUsize::new(0) });
+        let embedder = Arc::new(ConceptEmbedder {
+            calls: AtomicUsize::new(0),
+        });
         let engine = SemanticEngine::new(embedder.clone());
         let a = engine.query_vector("pricing  tiers").await.unwrap();
         let b = engine.query_vector(" pricing tiers ").await.unwrap();
@@ -705,14 +754,20 @@ pub(crate) mod tests {
         for i in 0..QUERY_CACHE_CAPACITY + 5 {
             engine.query_vector(&format!("q{i}")).await.unwrap();
         }
-        assert_eq!(engine.queries.entries.lock().unwrap().len(), QUERY_CACHE_CAPACITY);
+        assert_eq!(
+            engine.queries.entries.lock().unwrap().len(),
+            QUERY_CACHE_CAPACITY
+        );
         assert!(engine.query_vector("   ").await.is_err());
     }
 
     #[test]
     fn provider_none_and_unknown_disable_embeddings() {
         for provider in ["none", "bogus"] {
-            let cfg = EmbeddingConfig { provider: provider.into(), ..Default::default() };
+            let cfg = EmbeddingConfig {
+                provider: provider.into(),
+                ..Default::default()
+            };
             assert!(build_embedder(&cfg).is_none());
         }
         let cfg = EmbeddingConfig {
@@ -721,7 +776,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert!(build_embedder(&cfg).is_none());
-        let cfg = EmbeddingConfig { provider: "openai".into(), ..Default::default() };
+        let cfg = EmbeddingConfig {
+            provider: "openai".into(),
+            ..Default::default()
+        };
         let e = build_embedder(&cfg).unwrap();
         assert_eq!(e.model_id(), "nomic-embed-text");
         assert_eq!(e.dim(), 0);

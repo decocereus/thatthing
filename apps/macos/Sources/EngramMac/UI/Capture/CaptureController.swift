@@ -36,7 +36,8 @@ final class CaptureController {
         if isVisible {
             hide()
         } else {
-            let context: GrabbedContext? = CaptureSettings.attachContext
+            let context: GrabbedContext? =
+                CaptureSettings.attachContext
                 ? targetApp.map { ContextGrabber.capture(targetApp: $0) }
                 : nil
             show(context: context)
@@ -76,8 +77,12 @@ final class CaptureController {
         guard let panel, presentation.shown else { return }
         presentation.shown = false
         removeMonitors()
-        if restoreApp, let app = appToRestore { appToRestore = nil; app.activate() }
-        else { appToRestore = nil }
+        if restoreApp, let app = appToRestore {
+            appToRestore = nil
+            app.activate()
+        } else {
+            appToRestore = nil
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.presentation.shown else { return }
             panel.orderOut(nil)
@@ -174,13 +179,16 @@ final class CaptureController {
         model.handoffChoice = target
         Task {
             do {
-                let result = try await client.handoff(captureIDs: [id], instruction: "Pick up this thought I just saved in Engram and help me take it further.", harness: target.rawValue)
+                let result = try await client.handoff(
+                    captureIDs: [id], instruction: "Pick up this thought I just saved in Engram and help me take it further.",
+                    harness: target.rawValue)
                 if result.launched {
                     model.handoffResult = "Thread started in \(target.name)"
                     if let raw = result.threadURL, let url = URL(string: raw) { NSWorkspace.shared.open(url) }
                 } else if let command = result.launchCommand {
                     Clipboard.copy(command)
-                    model.handoffResult = TerminalLauncher.launch(command: command)
+                    model.handoffResult =
+                        TerminalLauncher.launch(command: command)
                         ? "Opened in Terminal (command also copied)"
                         : "Command copied for \(target.name)"
                 }
@@ -215,9 +223,10 @@ final class CaptureController {
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = true
 
-        let root = CaptureView(model: model, presentation: presentation, app: app,
-                               choose: { [weak self] in self?.choose($0) },
-                               notNow: { [weak self] in self?.hide() })
+        let root = CaptureView(
+            model: model, presentation: presentation, app: app,
+            choose: { [weak self] in self?.choose($0) },
+            notNow: { [weak self] in self?.hide() })
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
         panel.contentView = hosting
@@ -283,7 +292,10 @@ final class CaptureController {
             return true
         case kVK_Return, kVK_ANSI_KeypadEnter:
             guard flags.isEmpty || flags == .command else { return false }
-            if case .ask = model.view { choose(app.handoffTarget ?? .claudeCode); return true }
+            if case .ask = model.view {
+                choose(app.handoffTarget ?? .claudeCode)
+                return true
+            }
             save(ask: flags == .command)
             return true
         case kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4:
@@ -334,6 +346,9 @@ final class CaptureController {
                 self.isSuspended = false
             }
         }
-        do { try process.run() } catch { isSuspended = false; panel.orderFrontRegardless() }
+        do { try process.run() } catch {
+            isSuspended = false
+            panel.orderFrontRegardless()
+        }
     }
 }

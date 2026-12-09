@@ -154,7 +154,10 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
             if buf.len().saturating_add(pos) > max_bytes {
                 reader.consume(pos + 1);
                 buf.clear();
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "line exceeded size limit"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "line exceeded size limit",
+                ));
             }
             buf.extend_from_slice(&avail[..pos]);
             reader.consume(pos + 1);
@@ -169,7 +172,10 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
             let n = avail.len();
             reader.consume(n);
             buf.clear();
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "line exceeded size limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "line exceeded size limit",
+            ));
         }
         let n = avail.len();
         buf.extend_from_slice(avail);
@@ -178,7 +184,12 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 /// Run `bin args` with stdin closed, killing its process group if it outlives `timeout`.
-pub(crate) async fn run_bounded(bin: &Path, args: &[&str], path_env: &OsString, timeout: Duration) -> Result<CmdOutput, RunError> {
+pub(crate) async fn run_bounded(
+    bin: &Path,
+    args: &[&str],
+    path_env: &OsString,
+    timeout: Duration,
+) -> Result<CmdOutput, RunError> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .env("PATH", path_env)
@@ -202,13 +213,21 @@ pub(crate) async fn run_bounded(bin: &Path, args: &[&str], path_env: &OsString, 
         let _ = err_task.await;
     };
     let _ = tokio::time::timeout(PIPE_DRAIN_GRACE, drained).await;
-    let text = |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap_or_else(|p| p.into_inner())).into_owned();
-    Ok(CmdOutput { success: status.success(), stdout: text(&out_buf), stderr: text(&err_buf) })
+    let text = |b: &Arc<Mutex<Vec<u8>>>| {
+        String::from_utf8_lossy(&b.lock().unwrap_or_else(|p| p.into_inner())).into_owned()
+    };
+    Ok(CmdOutput {
+        success: status.success(),
+        stdout: text(&out_buf),
+        stderr: text(&err_buf),
+    })
 }
 
 /// Keep the last [`STDERR_TAIL_BYTES`] raw bytes of a child's stderr in the background,
 /// aborting the collector task when the returned guard drops.
-pub(crate) fn capture_stderr_tail(stderr: Option<ChildStderr>) -> (Arc<Mutex<Vec<u8>>>, Option<AbortOnDrop>) {
+pub(crate) fn capture_stderr_tail(
+    stderr: Option<ChildStderr>,
+) -> (Arc<Mutex<Vec<u8>>>, Option<AbortOnDrop>) {
     let tail = Arc::new(Mutex::new(Vec::new()));
     let guard = stderr.map(|mut stderr| {
         let sink = tail.clone();
@@ -273,14 +292,20 @@ pub(crate) fn redact(text: &str) -> String {
 }
 
 fn looks_like_secret(word: &str) -> bool {
-    let w = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ';' | '(' | ')' | '[' | ']'));
+    let w = word
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ';' | '(' | ')' | '[' | ']'));
     let lower = w.to_ascii_lowercase();
-    if ["sk-", "sk_", "ghp_", "gho_", "xox", "eyj", "eng_mcp_"].iter().any(|p| lower.starts_with(p)) && w.len() >= 12 {
+    if ["sk-", "sk_", "ghp_", "gho_", "xox", "eyj", "eng_mcp_"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        && w.len() >= 12
+    {
         return true;
     }
     w.len() >= 32
         && !w.contains('/')
-        && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '+'))
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '+'))
         && w.chars().any(|c| c.is_ascii_digit())
         && w.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -293,7 +318,11 @@ pub(crate) fn first_line(text: &str, max: usize) -> Option<String> {
 
 /// The last non-empty lines of `text` (redacted), joined with spaces and cut to `max` chars.
 pub(crate) fn last_lines(text: &str, n: usize, max: usize) -> Option<String> {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     if lines.is_empty() {
         return None;
     }
@@ -370,7 +399,10 @@ mod tests {
     #[test]
     fn truncation_is_char_safe() {
         assert_eq!(truncate_chars("héllo wörld", 5), "héll…");
-        assert_eq!(first_line("\n\n  first \nsecond", 80).as_deref(), Some("first"));
+        assert_eq!(
+            first_line("\n\n  first \nsecond", 80).as_deref(),
+            Some("first")
+        );
         assert_eq!(last_lines("a\nb\n\nc\n", 2, 80).as_deref(), Some("b c"));
     }
 
@@ -403,6 +435,10 @@ mod tests {
         // Oversized line returns an error instead of silently truncating.
         let mut small_reader = BufReader::new(&b"0123456789abcdef\n"[..]);
         let mut small_buf = Vec::new();
-        assert!(read_bounded_line(&mut small_reader, &mut small_buf, 8).await.is_err());
+        assert!(
+            read_bounded_line(&mut small_reader, &mut small_buf, 8)
+                .await
+                .is_err()
+        );
     }
 }

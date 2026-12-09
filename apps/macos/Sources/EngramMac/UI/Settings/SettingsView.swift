@@ -87,7 +87,9 @@ private struct SettingsSidebar: View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(SettingsPane.allCases) { pane in
                 let on = pane == selection
-                Button { selection = pane } label: {
+                Button {
+                    selection = pane
+                } label: {
                     Text(pane.title)
                         .textStyle(.bodyMedium, on ? Palette.text : Palette.text2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -187,8 +189,12 @@ private struct GeneralPane: View {
             .padding(.bottom, 18)
 
             SettingRow(title: "Capture shortcut", detail: "Change it in Capture") {
-                Button { app.settingsPane = .capture } label: { Kbd(app.captureShortcut.display) }
-                    .buttonStyle(PlainPressStyle())
+                Button {
+                    app.settingsPane = .capture
+                } label: {
+                    Kbd(app.captureShortcut.display)
+                }
+                .buttonStyle(PlainPressStyle())
             }
             SettingRow(title: "Open at login", detail: loginError, detailColor: Palette.text3) {
                 Toggle("", isOn: $openAtLogin).toggleStyle(QuietToggleStyle())
@@ -239,7 +245,10 @@ private struct ThemeSwatch: View {
                     case .light: Color(hex: 0xF5F5F7)
                     case .dark: Color(hex: 0x1E1E1E)
                     case .system:
-                        HStack(spacing: 0) { Color(hex: 0xF5F5F7); Color(hex: 0x1E1E1E) }
+                        HStack(spacing: 0) {
+                            Color(hex: 0xF5F5F7)
+                            Color(hex: 0x1E1E1E)
+                        }
                     }
                     miniWindow
                 }
@@ -267,8 +276,8 @@ private struct ThemeSwatch: View {
     }
 }
 
-private extension Color {
-    init(hex: UInt32) {
+extension Color {
+    fileprivate init(hex: UInt32) {
         self.init(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }
 }
@@ -310,7 +319,10 @@ private struct CapturePane: View {
             SettingRow(title: "Ask from anywhere", detail: "Opens Engram on Ask") {
                 Kbd(HotkeyShortcut.recall.display)
             }
-            SettingRow(title: "Attach what you're looking at", detail: "The page or selection in the app you were in. Remove it before saving if you don't want it.") {
+            SettingRow(
+                title: "Attach what you're looking at",
+                detail: "The page or selection in the app you were in. Remove it before saving if you don't want it."
+            ) {
                 Toggle("", isOn: $attachContext).toggleStyle(QuietToggleStyle())
             }
             SettingRow(title: "Save and ask", detail: "Saves, then offers to hand the thought to an agent") {
@@ -339,7 +351,9 @@ struct ShortcutRecorder: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
-            Button { recording ? stop() : start() } label: {
+            Button {
+                recording ? stop() : start()
+            } label: {
                 Text(recording ? "Type a shortcut" : app.captureShortcut.display)
                     .font(Typeface.geist(12.5, weight: 500))
                     .foregroundStyle(recording ? Palette.accent : Palette.text)
@@ -366,7 +380,10 @@ struct ShortcutRecorder: View {
         hint = "Use ⌘, ⌥ or ⌃ with a key"
         app.pauseShortcuts(true)
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 { stop(); return nil }
+            if event.keyCode == 53 {
+                stop()
+                return nil
+            }
             guard let shortcut = HotkeyShortcut(event: event) else {
                 hint = "Add ⌘, ⌥ or ⌃"
                 return nil
@@ -421,7 +438,10 @@ private struct AgentsPane: View {
                 Button(copied ? "Copied" : "Copy config") {
                     Clipboard.copy(AgentsPane.mcpConfig(client))
                     copied = true
-                    Task { try? await Task.sleep(for: .seconds(1.6)); copied = false }
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.6))
+                        copied = false
+                    }
                 }
                 .buttonStyle(.outlineSmall)
             }
@@ -464,7 +484,8 @@ private struct AgentsPane: View {
     private var rows: [AgentRow] {
         let scanned = client.scan?.harnesses ?? []
         let order = AgentCatalog.supported.map(\.slug)
-        return scanned
+        return
+            scanned
             .sorted { a, b in
                 if a.detected != b.detected { return a.detected }
                 return (order.firstIndex(of: a.slug) ?? 99) < (order.firstIndex(of: b.slug) ?? 99)
@@ -699,7 +720,8 @@ struct T3CodeSetupRow: View {
                 let stillActiveFromEnv = rechecked?.first { $0.id == "t3-code" }?.installed == true
                 let msg: String
                 if trimmed.isEmpty {
-                    msg = stillActiveFromEnv
+                    msg =
+                        stillActiveFromEnv
                         ? "Cleared saved URL · still active via ENGRAM_T3_MCP_URL"
                         : "Cleared T3 Code MCP URL"
                 } else {
@@ -816,7 +838,7 @@ private struct ProfilePane: View {
                         .buttonStyle(.primarySmall)
                         .disabled(saving || !isDirty || changedExternally)
                     if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       let template = profile?.template, !template.isEmpty
+                        let template = profile?.template, !template.isEmpty
                     {
                         Button("Use template") { draft = template }
                             .buttonStyle(.outlineSmall)
@@ -982,8 +1004,12 @@ private struct SyncPane: View {
                             Button(syncing ? "Unlocking…" : "Unlock & sync") { syncNow(passphrase: unlockPassphrase) }
                                 .buttonStyle(.primary)
                                 .disabled(unlockPassphrase.isEmpty || syncing)
-                            Button("Cancel") { needsUnlock = false; unlockPassphrase = ""; error = nil }
-                                .buttonStyle(.outline)
+                            Button("Cancel") {
+                                needsUnlock = false
+                                unlockPassphrase = ""
+                                error = nil
+                            }
+                            .buttonStyle(.outline)
                         }
                     }
                     .padding(.top, 14)
@@ -1181,7 +1207,10 @@ private struct FilingSettings: View {
                 .padding(.horizontal, 10).frame(height: 30)
                 .ringed(Palette.panel, radius: 8, ring: Palette.line2)
             HStack {
-                Button("Cancel") { editingCustom = false; error = nil }.buttonStyle(.outline)
+                Button("Cancel") {
+                    editingCustom = false
+                    error = nil
+                }.buttonStyle(.outline)
                 Button("Use this endpoint") { saveCustom() }
                     .buttonStyle(.primary)
                     .disabled(endpoint.trimmingCharacters(in: .whitespaces).isEmpty || saving)
@@ -1391,12 +1420,14 @@ struct VideoTranscriptionSettingsView: View {
         if status.cohereModelPresent && !status.cohereRuntimeReady {
             return "Cohere Transcribe 2 is already cached on this Mac. Install mlx-audio to run it locally with zero extra model downloads."
         }
-        return "Runs locally on Apple Silicon (Apache 2.0) and is stored in the shared HuggingFace cache so other apps can reuse it. Nothing leaves this Mac."
+        return
+            "Runs locally on Apple Silicon (Apache 2.0) and is stored in the shared HuggingFace cache so other apps can reuse it. Nothing leaves this Mac."
     }
 
     private var missingDownloadPrereq: String? {
         if !status.appleSilicon {
-            return "Cohere Transcribe 2 MLX requires an Apple Silicon Mac. You can still place a ggml Whisper model on disk with whisper-cli."
+            return
+                "Cohere Transcribe 2 MLX requires an Apple Silicon Mac. You can still place a ggml Whisper model on disk with whisper-cli."
         }
         if !status.cohereRuntimeReady && status.missingTools.contains("uv") {
             return "Install uv first (brew install uv) so Engram can set up the MLX runtime."

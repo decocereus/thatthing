@@ -16,8 +16,11 @@ if [[ ! -f "$STATE_FILE" ]]; then
 fi
 
 FAILURES=0
-ok()   { printf '[OK]   %s\n' "$1"; }
-fail() { printf '[FAIL] %s\n' "$1" >&2; FAILURES=$((FAILURES + 1)); }
+ok() { printf '[OK]   %s\n' "$1"; }
+fail() {
+    printf '[FAIL] %s\n' "$1" >&2
+    FAILURES=$((FAILURES + 1))
+}
 
 RUN_ID="$(jq -r '.run_id' "$STATE_FILE")"
 REPO_ROOT="$(jq -r '.repo_root' "$STATE_FILE")"

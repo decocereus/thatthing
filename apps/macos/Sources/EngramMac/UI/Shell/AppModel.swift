@@ -70,7 +70,10 @@ final class AppModel: ObservableObject {
 
     var theme: ThemePreference {
         get { ThemePreference(rawValue: themeRaw) ?? .system }
-        set { themeRaw = newValue.rawValue; objectWillChange.send() }
+        set {
+            themeRaw = newValue.rawValue
+            objectWillChange.send()
+        }
     }
 
     /// The daemon's configured `agent_bridge.default_harness` id, or `nil` when unset (Automatic).

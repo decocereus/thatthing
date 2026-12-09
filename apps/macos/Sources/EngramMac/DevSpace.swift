@@ -43,7 +43,7 @@ enum DevSpace {
 
     private static func spaces(of window: NSWindow) -> [UInt64] {
         guard let api = SpaceAPI.loaded,
-              let raw = api.copySpaces(api.mainConnection(), 0x7, [window.windowNumber] as CFArray)?.takeRetainedValue()
+            let raw = api.copySpaces(api.mainConnection(), 0x7, [window.windowNumber] as CFArray)?.takeRetainedValue()
         else { return [] }
         return (raw as? [NSNumber])?.map(\.uint64Value) ?? []
     }

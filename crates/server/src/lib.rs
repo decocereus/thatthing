@@ -2,14 +2,14 @@ pub mod blobs;
 pub mod store;
 
 use axum::{
+    Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post, put},
-    Json, Router,
 };
-use blobs::{validate_blob_key, validate_vault_id, BlobBackend, R2Config};
+use blobs::{BlobBackend, R2Config, validate_blob_key, validate_vault_id};
 use engram_protocol::{
     BlobUrlResponse, PushCommitRequest, RegisterDeviceRequest, UploadUrlRequest,
 };
@@ -31,7 +31,10 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let blob_routes = Router::new()
-        .route("/v1/blobs/{vault_id}/{blob_key}", put(put_local_blob).get(get_local_blob))
+        .route(
+            "/v1/blobs/{vault_id}/{blob_key}",
+            put(put_local_blob).get(get_local_blob),
+        )
         .layer(DefaultBodyLimit::max(MAX_BLOB_UPLOAD_BYTES));
 
     Router::new()
@@ -45,7 +48,10 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub async fn build_state_from_env(data_dir: PathBuf, public_base_url: String) -> anyhow::Result<AppState> {
+pub async fn build_state_from_env(
+    data_dir: PathBuf,
+    public_base_url: String,
+) -> anyhow::Result<AppState> {
     let store: Arc<dyn MetadataStore> = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => {
             tracing::info!("Connecting Engram sync server to Postgres/Neon DATABASE_URL");
@@ -60,12 +66,18 @@ pub async fn build_state_from_env(data_dir: PathBuf, public_base_url: String) ->
 
     let blobs = match R2Config::from_env() {
         Some(r2) => {
-            tracing::info!("Using Cloudflare R2 bucket `{}` for encrypted blobs", r2.bucket);
+            tracing::info!(
+                "Using Cloudflare R2 bucket `{}` for encrypted blobs",
+                r2.bucket
+            );
             BlobBackend::R2(r2)
         }
         None => {
             let blob_dir = data_dir.join("blobs");
-            tracing::info!("Using local encrypted blob directory at {}", blob_dir.display());
+            tracing::info!(
+                "Using local encrypted blob directory at {}",
+                blob_dir.display()
+            );
             BlobBackend::local(blob_dir)?
         }
     };
@@ -322,8 +334,14 @@ mod tests {
         let (_dir, base, http) = spawn_server().await;
 
         // `vault_id = ".."` must be rejected at registration (blocks `server.sqlite` escape).
-        assert_eq!(register(&http, &base, "..", "dev1").await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(register(&http, &base, "vault.dots", "dev1").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            register(&http, &base, "..", "dev1").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            register(&http, &base, "vault.dots", "dev1").await.0,
+            StatusCode::BAD_REQUEST
+        );
 
         let (st, reg_a) = register(&http, &base, "vault-a", "dev-a").await;
         assert_eq!(st, StatusCode::OK);
@@ -334,7 +352,11 @@ mod tests {
         // Traversal in blob_key or vault_id path is rejected both at the backend and over HTTP.
         let blobs = BlobBackend::local(_dir.path().join("blobs")).unwrap();
         assert!(blobs.local_blob_path("..", "server.sqlite").is_err());
-        assert!(blobs.local_blob_path("vault-a", "../server.sqlite").is_err());
+        assert!(
+            blobs
+                .local_blob_path("vault-a", "../server.sqlite")
+                .is_err()
+        );
         for path in [
             "/v1/blobs/vault.bad/server.sqlite",
             "/v1/blobs/vault-a/..secret",
@@ -350,7 +372,11 @@ mod tests {
         }
 
         // Cross-vault blob access returns 403; missing auth returns 401.
-        let unauth = http.get(format!("{base}/v1/blobs/vault-a/abc.enc")).send().await.unwrap();
+        let unauth = http
+            .get(format!("{base}/v1/blobs/vault-a/abc.enc"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
         let cross = http
@@ -446,10 +472,16 @@ mod tests {
         let ts = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let u1 = cfg.presign_url_at("PUT", "vaults/v1/abc.enc", 900, ts).unwrap();
-        let u2 = cfg.presign_url_at("PUT", "vaults/v1/abc.enc", 900, ts).unwrap();
+        let u1 = cfg
+            .presign_url_at("PUT", "vaults/v1/abc.enc", 900, ts)
+            .unwrap();
+        let u2 = cfg
+            .presign_url_at("PUT", "vaults/v1/abc.enc", 900, ts)
+            .unwrap();
         assert_eq!(u1, u2);
-        assert!(u1.starts_with("https://acct.r2.cloudflarestorage.com/engram-blobs/vaults/v1/abc.enc?"));
+        assert!(
+            u1.starts_with("https://acct.r2.cloudflarestorage.com/engram-blobs/vaults/v1/abc.enc?")
+        );
         assert!(u1.contains("X-Amz-Date=20260102T030405Z"));
         assert!(u1.contains("X-Amz-Signature="));
     }

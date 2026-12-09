@@ -36,7 +36,10 @@ struct CaptureImageCard: Equatable {
 /// One draft in the capture panel. It outlives the panel: Esc hides the panel and keeps it.
 @MainActor
 final class CaptureModel: ObservableObject {
-    enum View: Equatable { case compose, ask(spaceSlug: String, captureID: String) }
+    enum View: Equatable {
+        case compose
+        case ask(spaceSlug: String, captureID: String)
+    }
 
     let client: DaemonClient
 
@@ -156,7 +159,7 @@ final class CaptureModel: ObservableObject {
             }
             return
         }
-        if let url = context.url, (origin == .user || (link == nil && image == nil)) {
+        if let url = context.url, origin == .user || (link == nil && image == nil) {
             let target = context.targetPID.map { ($0, context.targetBundleID) }
             attachLink(url, title: context.title, origin: origin, extractionTarget: target)
         } else if origin == .user {
@@ -165,7 +168,7 @@ final class CaptureModel: ObservableObject {
                 text = text.isEmpty ? trimmed : text + "\n" + trimmed
             }
         }
-        if let selection = PageExtractor.nonEmpty(context.selectedText), (origin == .user || highlight == nil) {
+        if let selection = PageExtractor.nonEmpty(context.selectedText), origin == .user || highlight == nil {
             highlightOrigin = origin
             highlight = selection
         }
@@ -180,7 +183,7 @@ final class CaptureModel: ObservableObject {
             let url = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
             text.removeSubrange(range)
             attachLink(url, title: nil)
-        } else if (link == nil || link?.origin == .autoContext), image == nil, text.count - old.count > 8, Self.isLoneURL(text) {
+        } else if link == nil || link?.origin == .autoContext, image == nil, text.count - old.count > 8, Self.isLoneURL(text) {
             // A pasted link on its own.
             let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
             text = ""
@@ -243,18 +246,21 @@ final class CaptureModel: ObservableObject {
         if let image {
             // Send the exact same `content`, `title`, and `ocrText` fields as `payload()` so the
             // daemon runs identical OCR cleaning (20k char cap + heading strip) on preview and save.
-            input = ClassifyInput(content: thought.isEmpty ? "Screenshot" : thought, intent: thought,
-                                  title: Self.ocrTitle(from: image.ocrText),
-                                  captureType: "screenshot", ocrText: image.ocrText)
+            input = ClassifyInput(
+                content: thought.isEmpty ? "Screenshot" : thought, intent: thought,
+                title: Self.ocrTitle(from: image.ocrText),
+                captureType: "screenshot", ocrText: image.ocrText)
         } else if let link {
             let page = link.page?.hasRichBody == true ? (link.page?.bodyMarkdown).map { "\n\n" + $0 } ?? "" : ""
-            let inferredType = link.preview?.captureType
+            let inferredType =
+                link.preview?.captureType
                 ?? link.page?.captureTypeHint
                 ?? (PageExtractor.isYouTubeWatchURL(link.url) ? CaptureKind.video.apiValue : nil)
-            input = ClassifyInput(content: thought + quote + page, intent: thought,
-                                  title: link.preview?.title ?? link.page?.title ?? link.initialTitle,
-                                  sourceURL: link.url,
-                                  captureType: inferredType)
+            input = ClassifyInput(
+                content: thought + quote + page, intent: thought,
+                title: link.preview?.title ?? link.page?.title ?? link.initialTitle,
+                sourceURL: link.url,
+                captureType: inferredType)
         } else {
             input = ClassifyInput(content: thought + quote, intent: "", captureType: "note")
         }
@@ -305,7 +311,10 @@ final class CaptureModel: ObservableObject {
         labelTask = Task {
             try? await Task.sleep(for: .milliseconds(1300))
             guard !Task.isCancelled else { return }
-            if fileLabel == .draftKept { fileLabel = .unknown; refile() }
+            if fileLabel == .draftKept {
+                fileLabel = .unknown
+                refile()
+            }
         }
     }
 
@@ -376,8 +385,10 @@ final class CaptureModel: ObservableObject {
         guard let removed = link else { return }
         if removed.origin == .autoContext { dismissedAutoContext = true }
         link = nil
-        previewTask?.cancel(); previewTask = nil
-        extractTask?.cancel(); extractTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        extractTask?.cancel()
+        extractTask = nil
         if !hasContent {
             classified = nil
             classifiedInput = nil
@@ -389,7 +400,8 @@ final class CaptureModel: ObservableObject {
         guard let removed = image else { return }
         if removed.origin == .autoContext { dismissedAutoContext = true }
         image = nil
-        ocrTask?.cancel(); ocrTask = nil
+        ocrTask?.cancel()
+        ocrTask = nil
         if !hasContent {
             classified = nil
             classifiedInput = nil
@@ -409,16 +421,18 @@ final class CaptureModel: ObservableObject {
     }
 
     func removeLastAttachment() {
-        if image != nil { removeImage() }
-        else if link != nil { removeLink() }
-        else if highlight != nil { removeHighlight() }
+        if image != nil { removeImage() } else if link != nil { removeLink() } else if highlight != nil { removeHighlight() }
     }
 
     func enterAskView(spaceSlug: String, captureID: String) {
-        previewTask?.cancel(); previewTask = nil
-        extractTask?.cancel(); extractTask = nil
-        ocrTask?.cancel(); ocrTask = nil
-        classifyTask?.cancel(); classifyTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        extractTask?.cancel()
+        extractTask = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        classifyTask?.cancel()
+        classifyTask = nil
         classified = nil
         classifiedInput = nil
         dismissedAutoContext = false
@@ -433,11 +447,16 @@ final class CaptureModel: ObservableObject {
     }
 
     func clearDraft() {
-        previewTask?.cancel(); previewTask = nil
-        extractTask?.cancel(); extractTask = nil
-        ocrTask?.cancel(); ocrTask = nil
-        labelTask?.cancel(); labelTask = nil
-        classifyTask?.cancel(); classifyTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        extractTask?.cancel()
+        extractTask = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        labelTask?.cancel()
+        labelTask = nil
+        classifyTask?.cancel()
+        classifyTask = nil
         classified = nil
         classifiedInput = nil
         text = ""
@@ -480,7 +499,8 @@ final class CaptureModel: ObservableObject {
                 content = (thought.isEmpty ? "" : thought + "\n\n") + body
                 skip = true
             }
-            let inferredType = preview?.captureType
+            let inferredType =
+                preview?.captureType
                 ?? link.page?.captureTypeHint
                 ?? (PageExtractor.isYouTubeWatchURL(link.url) ? CaptureKind.video.apiValue : nil)
             return CaptureRequestPayload(
@@ -493,7 +513,9 @@ final class CaptureModel: ObservableObject {
             )
         }
         if let quote = highlight {
-            return CaptureRequestPayload(content: (thought.isEmpty ? "" : thought + "\n\n") + Self.blockquote(quote), intent: thought, captureType: "note", skipEnrich: true)
+            return CaptureRequestPayload(
+                content: (thought.isEmpty ? "" : thought + "\n\n") + Self.blockquote(quote), intent: thought, captureType: "note",
+                skipEnrich: true)
         }
         return CaptureRequestPayload(content: thought, intent: "", captureType: "note", skipEnrich: true)
     }

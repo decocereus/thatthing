@@ -1,25 +1,35 @@
 ---
-import BrainCloud from "./BrainCloud.astro"
+import BrainCloud from "./BrainCloud.astro";
 
 // The brain at three points in time. The last is the whole cloud, and it is
 // what the page arrives with.
 const stages = [
   { when: "Week one", saves: "40 saves" },
   { when: "Month two", saves: "300 saves" },
-  { when: "A year in", saves: "1,284 saves" }
-]
-const last = stages.length - 1
+  { when: "A year in", saves: "1,284 saves" },
+];
+const last = stages.length - 1;
 ---
+
 <div data-brain-growth>
-  <div class={`b-cloud s${last}`}><BrainCloud /></div>
+  <div class={`b-cloud s${last}`}>
+    <BrainCloud />
+  </div>
   <div class="b-caps">
     {stages.map((stage, index) => (
-      <button class:list={[index === last && "on"]} type="button" aria-pressed={index === last ? "true" : "false"}><b>{stage.when}</b>{stage.saves}</button>
+      <button
+        class:list={[index === last && "on"]}
+        type="button"
+        aria-pressed={index === last ? "true" : "false"}
+      >
+        <b>{stage.when}</b>
+        {stage.saves}
+      </button>
     ))}
   </div>
 </div>
 
 <script>
-  import { initBrainGrowth } from "../scripts/brain.ts"
-  document.querySelectorAll<HTMLElement>("[data-brain-growth]").forEach(initBrainGrowth)
+  import { initBrainGrowth } from "../scripts/brain.ts";
+  document.querySelectorAll<HTMLElement>("[data-brain-growth]").forEach(initBrainGrowth);
 </script>

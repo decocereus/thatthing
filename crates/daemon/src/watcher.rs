@@ -2,7 +2,7 @@
 
 use crate::state::DaemonState;
 use anyhow::Result;
-use engram_core::{capture_write_lock, parse_capture_markdown, VaultPaths};
+use engram_core::{VaultPaths, capture_write_lock, parse_capture_markdown};
 use engram_index::{BrainIndex, VaultStore};
 use engram_protocol::DaemonEventKind;
 use std::collections::BTreeSet;
@@ -43,8 +43,10 @@ pub(crate) fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Re
             for res in rx {
                 match res {
                     Ok(events) => {
-                        let raw_paths: Vec<PathBuf> = events.into_iter().map(|ev| ev.path).collect();
-                        let changes = sync_capture_batch_on(&state.store, canon_root.as_deref(), raw_paths);
+                        let raw_paths: Vec<PathBuf> =
+                            events.into_iter().map(|ev| ev.path).collect();
+                        let changes =
+                            sync_capture_batch_on(&state.store, canon_root.as_deref(), raw_paths);
                         for change in changes {
                             match change {
                                 PathChange::Ignored => {}
@@ -87,7 +89,14 @@ pub(crate) fn sync_capture_batch_on(
     raw_paths: impl IntoIterator<Item = PathBuf>,
 ) -> Vec<PathChange> {
     store
-        .write(|idx| Ok(sync_capture_batch(store.paths(), idx, canon_root, raw_paths)))
+        .write(|idx| {
+            Ok(sync_capture_batch(
+                store.paths(),
+                idx,
+                canon_root,
+                raw_paths,
+            ))
+        })
         .unwrap_or_default()
 }
 
@@ -125,7 +134,11 @@ pub(crate) fn sync_capture_batch(
 }
 
 #[cfg(test)]
-pub(crate) fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &Path) -> Result<PathChange> {
+pub(crate) fn sync_capture_path(
+    paths: &VaultPaths,
+    idx: &BrainIndex,
+    abs: &Path,
+) -> Result<PathChange> {
     let canon = std::fs::canonicalize(&paths.root).ok();
     sync_capture_path_with_root(paths, idx, canon.as_deref(), abs)
 }

@@ -1,21 +1,40 @@
 ---
-import { areas } from "../domain/Areas.ts"
-import { activeFrom, activeLink, activeTo, anchors, dots, links, litArea, viewBox } from "../domain/Brain.ts"
+import { areas } from "../domain/Areas.ts";
+import {
+  activeFrom,
+  activeLink,
+  activeTo,
+  anchors,
+  dots,
+  links,
+  litArea,
+  viewBox,
+} from "../domain/Brain.ts";
 
 // The brain: every save as a dot, the links between areas, the one link an
 // agent is following, and each area's name and count.
 //
 // Dots carry their growth stage (g0 to g2) and their opacity as --o, so the
 // growth section's CSS can show the same picture with fewer saves.
-const stageSizes = [40, 300, dots.length]
-const stageOf = (index: number) => stageSizes.findIndex((size) => index < size)
+const stageSizes = [40, 300, dots.length];
+const stageOf = (index: number) => stageSizes.findIndex((size) => index < size);
 ---
+
 <svg class="bs" viewBox={viewBox} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
   <g class="lk">
-    {links.map((d) => <path d={d} fill="none" stroke="var(--tx)" stroke-width=".8" opacity=".16" />)}
+    {links.map((d) => (
+      <path d={d} fill="none" stroke="var(--tx)" stroke-width=".8" opacity=".16" />
+    ))}
   </g>
   {dots.map((dot, index) => (
-    <circle class:list={["dt", `g${stageOf(index)}`, dot.area !== litArea && "far"]} cx={dot.x} cy={dot.y} r={dot.radius} fill="var(--tx)" style={`--o:${dot.opacity}`} />
+    <circle
+      class:list={["dt", `g${stageOf(index)}`, dot.area !== litArea && "far"]}
+      cx={dot.x}
+      cy={dot.y}
+      r={dot.radius}
+      fill="var(--tx)"
+      style={`--o:${dot.opacity}`}
+    />
   ))}
   <g class="lk">
     <path d={activeLink} fill="none" stroke="var(--acc)" stroke-width="1.3" />
@@ -23,7 +42,14 @@ const stageOf = (index: number) => stageSizes.findIndex((size) => index < size)
     <circle cx={activeTo.x} cy={activeTo.y} r="4.2" fill="var(--acc)" />
     <circle cx={activeTo.x} cy={activeTo.y} r="9" fill="none" stroke="var(--acc)" opacity=".4" />
     {anchors.map((anchor, index) => (
-      <text class:list={[index === litArea && "on"]} x={anchor.labelX} y={anchor.labelY} text-anchor="middle">{areas[index]!.name} <tspan dx="3">{areas[index]!.saves}</tspan></text>
+      <text
+        class:list={[index === litArea && "on"]}
+        x={anchor.labelX}
+        y={anchor.labelY}
+        text-anchor="middle"
+      >
+        {areas[index]!.name} <tspan dx="3">{areas[index]!.saves}</tspan>
+      </text>
     ))}
   </g>
 </svg>

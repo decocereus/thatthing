@@ -94,13 +94,22 @@ final class BrainScene: ObservableObject {
         let goingUp = previousRoot.map { root.count < $0.count || root == "brain" } ?? false
         // Arrive: when stepping in, start slightly zoomed out and settle; when stepping out,
         // start zoomed on the area we came from and pull back.
-        if goingUp, let prev = previousRoot, let from = fresh.nodes.first(where: { "space:\($0.space)" == prev && $0.kind == "space" || $0.id == prev }) {
-            camX = from.x; camY = from.y; camZoom = 2.4
+        if goingUp, let prev = previousRoot,
+            let from = fresh.nodes.first(where: { "space:\($0.space)" == prev && $0.kind == "space" || $0.id == prev })
+        {
+            camX = from.x
+            camY = from.y
+            camZoom = 2.4
         } else {
-            camX = 0; camY = 0; camZoom = previousRoot == nil ? 1 : 0.82
+            camX = 0
+            camY = 0
+            camZoom = previousRoot == nil ? 1 : 0.82
         }
         levelAlpha = previousRoot == nil ? 1 : 0
-        targetX = 0; targetY = 0; targetZoom = 1; targetAlpha = 1
+        targetX = 0
+        targetY = 0
+        targetZoom = 1
+        targetAlpha = 1
         hoveredArea = nil
         hoveredNode = nil
         applyGraph(fresh)
@@ -144,11 +153,17 @@ final class BrainScene: ObservableObject {
         let camX: Double, camY: Double, camZoom: Double
 
         func project(_ x: Double, _ y: Double, _ z: Double) -> (CGPoint, CGFloat, Double) {
-            let px = (x - camX), py = (y - camY), pz = z
-            let cy = cos(yaw), sy = sin(yaw)
-            let x1 = px * cy + pz * sy, z1 = -px * sy + pz * cy
-            let cp = cos(pitch), sp = sin(pitch)
-            let y1 = py * cp - z1 * sp, z2 = py * sp + z1 * cp
+            let px = (x - camX)
+            let py = (y - camY)
+            let pz = z
+            let cy = cos(yaw)
+            let sy = sin(yaw)
+            let x1 = px * cy + pz * sy
+            let z1 = -px * sy + pz * cy
+            let cp = cos(pitch)
+            let sp = sin(pitch)
+            let y1 = py * cp - z1 * sp
+            let z2 = py * sp + z1 * cp
             let k = 1 / (1 + z2 * 0.3)
             let s = Double(radius) * camZoom * k
             return (CGPoint(x: center.x + x1 * s, y: center.y - y1 * s), CGFloat(k), z2)
@@ -167,7 +182,8 @@ final class BrainScene: ObservableObject {
         camZoom += (targetZoom - camZoom) * e
         levelAlpha += (targetAlpha - levelAlpha) * (reduce ? 1 : 1 - pow(0.82, dt * 60))
 
-        var tmx = 0.0, tmy = 0.0
+        var tmx = 0.0
+        var tmy = 0.0
         if let p = pointer, !reduce, size.width > 0 {
             tmx = Double((p.x - size.width / 2) / (size.width / 2))
             tmy = Double((p.y - size.height / 2) / (size.height / 2))

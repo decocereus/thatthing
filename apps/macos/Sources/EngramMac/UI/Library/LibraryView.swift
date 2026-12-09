@@ -24,7 +24,10 @@ struct LibraryView: View {
         .task(id: LoadKey(kind: app.libraryKind, revision: client.revision)) { await load() }
     }
 
-    private struct LoadKey: Equatable { let kind: LibraryKind; let revision: Int }
+    private struct LoadKey: Equatable {
+        let kind: LibraryKind
+        let revision: Int
+    }
 
     private var list: some View {
         ScrollViewReader { proxy in
@@ -48,8 +51,14 @@ struct LibraryView: View {
             .focusable()
             .focusEffectDisabled()
             .focused($listFocused)
-            .onKeyPress(.downArrow) { move(1, proxy); return .handled }
-            .onKeyPress(.upArrow) { move(-1, proxy); return .handled }
+            .onKeyPress(.downArrow) {
+                move(1, proxy)
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                move(-1, proxy)
+                return .handled
+            }
             .onChange(of: app.selectedCaptureID) { _, id in
                 if let id { withAnimation(Motion.shift) { proxy.scrollTo(id) } }
             }
@@ -132,7 +141,9 @@ private struct LibraryRow: View {
     @State private var hovering = false
 
     var body: some View {
-        Button { app.selectedCaptureID = hit.id } label: {
+        Button {
+            app.selectedCaptureID = hit.id
+        } label: {
             HStack(spacing: 10) {
                 KindIcon(kind: LibraryKind(type: hit.type), size: 16).frame(width: 16)
                 VStack(alignment: .leading, spacing: 1) {
@@ -196,9 +207,12 @@ enum ItemText {
     static func imageLabel(_ c: any CaptureDescribing) -> String? {
         guard let raw = c.mediaCategory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         let acronyms: Set<String> = ["ui", "ux", "ai", "api", "pdf", "qr"]
-        return raw
+        return
+            raw
             .split { $0 == "-" || $0 == "_" || $0 == " " }
-            .map { word in acronyms.contains(word.lowercased()) ? word.uppercased() : word.prefix(1).uppercased() + word.dropFirst().lowercased() }
+            .map { word in
+                acronyms.contains(word.lowercased()) ? word.uppercased() : word.prefix(1).uppercased() + word.dropFirst().lowercased()
+            }
             .joined(separator: " ")
     }
 }

@@ -72,7 +72,8 @@ final class DaemonClient: ObservableObject {
     static let decoder = JSONDecoder()
 
     init(baseURLString: String? = nil, session: URLSession = .shared) {
-        let raw = baseURLString
+        let raw =
+            baseURLString
             ?? ProcessInfo.processInfo.environment["ENGRAM_DAEMON_URL"]
             ?? "http://127.0.0.1:47821"
         self.baseURL = URL(string: raw) ?? URL(string: "http://127.0.0.1:47821")!
@@ -493,9 +494,11 @@ final class DaemonClient: ObservableObject {
             if !(error is CancellationError), !path.hasSuffix("health") {
                 let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
                 let ns = error as NSError
-                Diagnostics.log("http_transport_error", level: "error", fields: [
-                    "method": method, "path": path, "ms": "\(ms)", "error_kind": "\(ns.domain):\(ns.code)",
-                ])
+                Diagnostics.log(
+                    "http_transport_error", level: "error",
+                    fields: [
+                        "method": method, "path": path, "ms": "\(ms)", "error_kind": "\(ns.domain):\(ns.code)",
+                    ])
             }
             throw error
         }
@@ -506,13 +509,15 @@ final class DaemonClient: ObservableObject {
         guard (200..<300).contains(code) else {
             let parsed = Self.parseError(in: data)
             let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
-            Diagnostics.log("http_error", level: "error", fields: [
-                "method": method,
-                "path": path,
-                "status": "\(code)",
-                "ms": "\(ms)",
-                "error_kind": parsed.code ?? "http_\(code)",
-            ])
+            Diagnostics.log(
+                "http_error", level: "error",
+                fields: [
+                    "method": method,
+                    "path": path,
+                    "status": "\(code)",
+                    "ms": "\(ms)",
+                    "error_kind": parsed.code ?? "http_\(code)",
+                ])
             throw DaemonError(status: code, code: parsed.code, message: parsed.message)
         }
         return (data, http)
@@ -521,7 +526,7 @@ final class DaemonClient: ObservableObject {
     /// Daemon errors arrive as `{"code": "...", "error": "..."}` or plain text.
     static func parseError(in data: Data) -> (code: String?, message: String) {
         if let envelope = try? Self.decoder.decode(ApiErrorBody.self, from: data),
-           envelope.error != nil || envelope.code != nil
+            envelope.error != nil || envelope.code != nil
         {
             return (envelope.code, envelope.error ?? "")
         }

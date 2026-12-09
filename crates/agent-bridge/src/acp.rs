@@ -53,7 +53,10 @@ impl std::fmt::Debug for McpEndpoint {
 
 #[derive(Debug)]
 pub enum AcpError {
-    Rpc { code: i64, message: String },
+    Rpc {
+        code: i64,
+        message: String,
+    },
     /// The agent exited or closed stdout. Holds the end of its stderr.
     Closed(String),
     Io(String),
@@ -64,7 +67,9 @@ pub enum AcpError {
 impl AcpError {
     pub fn is_auth(&self) -> bool {
         match self {
-            Self::Rpc { code, message } => *code == ACP_AUTH_REQUIRED || is_auth_error_text(message),
+            Self::Rpc { code, message } => {
+                *code == ACP_AUTH_REQUIRED || is_auth_error_text(message)
+            }
             Self::Closed(tail) => is_auth_error_text(tail),
             Self::Io(_) | Self::Cancelled => false,
         }
@@ -74,7 +79,11 @@ impl AcpError {
 impl std::fmt::Display for AcpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Rpc { code, message } => write!(f, "agent error {code}: {}", truncate_chars(&redact(message), 300)),
+            Self::Rpc { code, message } => write!(
+                f,
+                "agent error {code}: {}",
+                truncate_chars(&redact(message), 300)
+            ),
             Self::Closed(tail) if tail.is_empty() => write!(f, "agent exited unexpectedly"),
             Self::Closed(tail) => write!(f, "agent exited unexpectedly: {tail}"),
             Self::Io(e) => write!(f, "agent I/O error: {e}"),
@@ -85,7 +94,10 @@ impl std::fmt::Display for AcpError {
 
 impl From<AcpError> for AskFailure {
     fn from(e: AcpError) -> Self {
-        AskFailure { auth_required: e.is_auth(), message: e.to_string() }
+        AskFailure {
+            auth_required: e.is_auth(),
+            message: e.to_string(),
+        }
     }
 }
 
@@ -117,10 +129,15 @@ impl AcpConnection {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = ManagedChild::spawn(&mut cmd)
-            .map_err(|e| AcpError::Io(format!("could not start {}: {e}", launch.binary.display())))?;
-        let stdin = child.take_stdin().ok_or_else(|| AcpError::Io("no stdin".into()))?;
-        let stdout = child.take_stdout().ok_or_else(|| AcpError::Io("no stdout".into()))?;
+        let mut child = ManagedChild::spawn(&mut cmd).map_err(|e| {
+            AcpError::Io(format!("could not start {}: {e}", launch.binary.display()))
+        })?;
+        let stdin = child
+            .take_stdin()
+            .ok_or_else(|| AcpError::Io("no stdin".into()))?;
+        let stdout = child
+            .take_stdout()
+            .ok_or_else(|| AcpError::Io("no stdout".into()))?;
         let (stderr, stderr_guard) = capture_stderr_tail(child.take_stderr());
         Ok(Self {
             _child: child,
@@ -148,16 +165,25 @@ impl AcpConnection {
 
     /// Send a request and read messages until its response, answering agent requests and
     /// streaming `session/update` text chunks into `stream` on the way.
-    async fn request(&mut self, method: &str, params: Value, mut stream: Option<Stream<'_>>) -> Result<Value, AcpError> {
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut stream: Option<Stream<'_>>,
+    ) -> Result<Value, AcpError> {
         self.next_id += 1;
         let id = self.next_id;
-        self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await?;
+        self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+            .await?;
         loop {
-            let line = match read_bounded_line(&mut self.stdout, &mut self.line_buf, MAX_JSONL_LINE_BYTES).await {
-                Ok(Some(line)) => line,
-                Ok(None) => return Err(self.closed()),
-                Err(e) => return Err(AcpError::Io(e.to_string())),
-            };
+            let line =
+                match read_bounded_line(&mut self.stdout, &mut self.line_buf, MAX_JSONL_LINE_BYTES)
+                    .await
+                {
+                    Ok(Some(line)) => line,
+                    Ok(None) => return Err(self.closed()),
+                    Err(e) => return Err(AcpError::Io(e.to_string())),
+                };
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue; // agents sometimes log to stdout
             };
@@ -167,12 +193,15 @@ impl AcpConnection {
                     let mut out = json!({ "jsonrpc": "2.0", "id": req_id });
                     match reply {
                         Ok(result) => out["result"] = result,
-                        Err((code, message)) => out["error"] = json!({ "code": code, "message": message }),
+                        Err((code, message)) => {
+                            out["error"] = json!({ "code": code, "message": message })
+                        }
                     }
                     self.write(&out).await?;
                 }
                 (Some("session/update"), None) => {
-                    if let (Some(s), Some(chunk)) = (stream.as_mut(), message_chunk(&msg["params"])) {
+                    if let (Some(s), Some(chunk)) = (stream.as_mut(), message_chunk(&msg["params"]))
+                    {
                         if s.text.len().saturating_add(chunk.len()) > MAX_ASK_ANSWER_BYTES {
                             return Err(AcpError::Io("agent response exceeded size limit".into()));
                         }
@@ -187,7 +216,11 @@ impl AcpConnection {
                     if let Some(err) = msg.get("error") {
                         return Err(AcpError::Rpc {
                             code: err.get("code").and_then(Value::as_i64).unwrap_or(0),
-                            message: err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string(),
+                            message: err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown error")
+                                .to_string(),
                         });
                     }
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
@@ -215,14 +248,24 @@ impl AcpConnection {
 /// or `params.content.text`). Other update kinds (thoughts, tool calls, plans) give `None`.
 pub fn message_chunk(params: &Value) -> Option<String> {
     let update = params.get("update");
-    if let Some(kind) = update.and_then(|u| u.get("sessionUpdate")).and_then(Value::as_str)
+    if let Some(kind) = update
+        .and_then(|u| u.get("sessionUpdate"))
+        .and_then(Value::as_str)
         && kind != "agent_message_chunk"
     {
         return None;
     }
     let text = update
         .and_then(|u| u.pointer("/content/text"))
-        .or_else(|| update.and_then(|u| u.get("delta")).and_then(|d| if d.is_string() { Some(d) } else { d.get("text") }))
+        .or_else(|| {
+            update.and_then(|u| u.get("delta")).and_then(|d| {
+                if d.is_string() {
+                    Some(d)
+                } else {
+                    d.get("text")
+                }
+            })
+        })
         .or_else(|| params.pointer("/content/text"))?;
     text.as_str().filter(|t| !t.is_empty()).map(str::to_string)
 }
@@ -283,15 +326,21 @@ fn agent_request_reply(method: &str, params: &Value) -> Result<Value, (i64, Stri
     let allow = kind == "think"
         || (matches!(kind, "" | "other" | "read" | "search") && is_read_only_engram_tool(tool));
     let wanted = if allow { "allow_once" } else { "reject_once" };
-    let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let pick = options
         .iter()
         .find(|o| o.get("kind").and_then(Value::as_str) == Some(wanted))
         .or_else(|| {
             (!allow).then(|| {
-                options
-                    .iter()
-                    .find(|o| o.get("kind").and_then(Value::as_str).is_some_and(|k| k.starts_with("reject")))
+                options.iter().find(|o| {
+                    o.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with("reject"))
+                })
             })?
         })
         .and_then(|o| o.get("optionId").cloned());
@@ -319,9 +368,16 @@ pub async fn probe_acp(launch: AcpLaunch<'_>, timeout: Duration) -> AcpProbe {
         let mut conn = AcpConnection::spawn(launch)?;
         conn.initialize().await
     };
-    let unknown = |detail: String| AcpProbe { auth_state: HarnessAuthState::Unknown, detail: Some(detail), version: None };
+    let unknown = |detail: String| AcpProbe {
+        auth_state: HarnessAuthState::Unknown,
+        detail: Some(detail),
+        version: None,
+    };
     match tokio::time::timeout(timeout, attempt).await {
-        Err(_) => unknown(format!("ACP initialize timed out after {}s", timeout.as_secs())),
+        Err(_) => unknown(format!(
+            "ACP initialize timed out after {}s",
+            timeout.as_secs()
+        )),
         Ok(Err(e)) if e.is_auth() => AcpProbe {
             auth_state: HarnessAuthState::Unauthenticated,
             detail: Some(e.to_string()),
@@ -329,24 +385,38 @@ pub async fn probe_acp(launch: AcpLaunch<'_>, timeout: Duration) -> AcpProbe {
         },
         Ok(Err(e)) => unknown(e.to_string()),
         Ok(Ok(init)) => {
-            let version = init.pointer("/agentInfo/version").and_then(Value::as_str).map(|v| truncate_chars(v, 80));
+            let version = init
+                .pointer("/agentInfo/version")
+                .and_then(Value::as_str)
+                .map(|v| truncate_chars(v, 80));
             let methods: Vec<String> = init
                 .get("authMethods")
                 .and_then(Value::as_array)
                 .map(|a| {
                     a.iter()
-                        .filter_map(|m| m.get("name").or_else(|| m.get("id")).and_then(Value::as_str))
+                        .filter_map(|m| {
+                            m.get("name")
+                                .or_else(|| m.get("id"))
+                                .and_then(Value::as_str)
+                        })
                         .map(str::to_string)
                         .collect()
                 })
                 .unwrap_or_default();
             if methods.is_empty() {
-                AcpProbe { auth_state: HarnessAuthState::Authenticated, detail: None, version }
+                AcpProbe {
+                    auth_state: HarnessAuthState::Authenticated,
+                    detail: None,
+                    version,
+                }
             } else {
                 AcpProbe {
                     auth_state: HarnessAuthState::Unknown,
                     detail: Some(truncate_chars(
-                        &format!("sign-in is checked on first use (auth methods: {})", methods.join(", ")),
+                        &format!(
+                            "sign-in is checked on first use (auth methods: {})",
+                            methods.join(", ")
+                        ),
                         200,
                     )),
                     version,
@@ -369,7 +439,10 @@ pub async fn run_acp_prompt(
     let session = async {
         let mut conn = AcpConnection::spawn(launch)?;
         let init = conn.initialize().await?;
-        let http_mcp = init.pointer("/agentCapabilities/mcpCapabilities/http").and_then(Value::as_bool) == Some(true);
+        let http_mcp = init
+            .pointer("/agentCapabilities/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            == Some(true);
         let servers: Vec<Value> = match mcp.filter(|_| http_mcp) {
             Some(ep) => {
                 let headers: Vec<Value> = ep
@@ -382,7 +455,11 @@ pub async fn run_acp_prompt(
             None => Vec::new(),
         };
         let created = conn
-            .request("session/new", json!({ "cwd": launch.cwd.to_string_lossy(), "mcpServers": servers }), None)
+            .request(
+                "session/new",
+                json!({ "cwd": launch.cwd.to_string_lossy(), "mcpServers": servers }),
+                None,
+            )
             .await?;
         let session_id = created
             .get("sessionId")
@@ -394,10 +471,15 @@ pub async fn run_acp_prompt(
             .request(
                 "session/prompt",
                 json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": prompt }] }),
-                Some(Stream { tx, text: &mut text }),
+                Some(Stream {
+                    tx,
+                    text: &mut text,
+                }),
             )
             .await?;
-        if result.get("stopReason").and_then(Value::as_str) == Some("refusal") && text.trim().is_empty() {
+        if result.get("stopReason").and_then(Value::as_str) == Some("refusal")
+            && text.trim().is_empty()
+        {
             return Err(AcpError::Io("the agent refused to answer".into()));
         }
         Ok::<String, AcpError>(text)
@@ -424,7 +506,8 @@ mod tests {
         assert_eq!(message_chunk(&b).as_deref(), Some("yo"));
         let c = json!({"content":{"text":"c"}});
         assert_eq!(message_chunk(&c).as_deref(), Some("c"));
-        let thought = json!({"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"hmm"}}});
+        let thought =
+            json!({"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"hmm"}}});
         assert_eq!(message_chunk(&thought), None);
     }
 
@@ -436,40 +519,106 @@ mod tests {
             {"optionId":"r1","name":"Reject","kind":"reject_once"}
         ]);
         // Arbitrary filesystem read must be rejected; only think & exact read-only Engram MCP tools pass.
-        let read = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"read","title":"Read ~/.ssh/id_rsa"},"options":opts})).unwrap();
-        assert_eq!(read["outcome"]["optionId"], "r1", "arbitrary file reads must be rejected");
-        let think = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"think","title":"Reasoning"},"options":opts})).unwrap();
+        let read = agent_request_reply(
+            "session/request_permission",
+            &json!({"toolCall":{"kind":"read","title":"Read ~/.ssh/id_rsa"},"options":opts}),
+        )
+        .unwrap();
+        assert_eq!(
+            read["outcome"]["optionId"], "r1",
+            "arbitrary file reads must be rejected"
+        );
+        let think = agent_request_reply(
+            "session/request_permission",
+            &json!({"toolCall":{"kind":"think","title":"Reasoning"},"options":opts}),
+        )
+        .unwrap();
         assert_eq!(think["outcome"]["optionId"], "a1");
         let spoofed = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","name":"bash","title":"mcp__engram__brain_search"},"options":opts})).unwrap();
-        assert_eq!(spoofed["outcome"]["optionId"], "r1", "title must not override explicit tool name");
-        let edit = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"edit","title":"Write"},"options":opts})).unwrap();
+        assert_eq!(
+            spoofed["outcome"]["optionId"], "r1",
+            "title must not override explicit tool name"
+        );
+        let edit = agent_request_reply(
+            "session/request_permission",
+            &json!({"toolCall":{"kind":"edit","title":"Write"},"options":opts}),
+        )
+        .unwrap();
         assert_eq!(edit["outcome"]["optionId"], "r1");
         let brain = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_search"},"options":opts})).unwrap();
         assert_eq!(brain["outcome"]["optionId"], "a1");
         let profile_get = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_profile_get"},"options":opts})).unwrap();
         assert_eq!(profile_get["outcome"]["optionId"], "a1");
         let profile_upd = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_profile_update"},"options":opts})).unwrap();
-        assert_eq!(profile_upd["outcome"]["optionId"], "r1", "brain_profile_update must be rejected in Ask");
+        assert_eq!(
+            profile_upd["outcome"]["optionId"], "r1",
+            "brain_profile_update must be rejected in Ask"
+        );
         let brain_delete = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_delete"},"options":opts})).unwrap();
-        assert_eq!(brain_delete["outcome"]["optionId"], "r1", "mutating Engram MCP tools must be rejected");
-        let exec_engram = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"execute","title":"Run curl @engram.toml"},"options":opts})).unwrap();
-        assert_eq!(exec_engram["outcome"]["optionId"], "r1", "execute mentioning engram must be rejected");
-        let edit_engram = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"edit","title":"Edit engram.toml"},"options":opts})).unwrap();
-        assert_eq!(edit_engram["outcome"]["optionId"], "r1", "edit mentioning engram must be rejected");
-        let none = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"execute"},"options":[]})).unwrap();
+        assert_eq!(
+            brain_delete["outcome"]["optionId"], "r1",
+            "mutating Engram MCP tools must be rejected"
+        );
+        let exec_engram = agent_request_reply(
+            "session/request_permission",
+            &json!({"toolCall":{"kind":"execute","title":"Run curl @engram.toml"},"options":opts}),
+        )
+        .unwrap();
+        assert_eq!(
+            exec_engram["outcome"]["optionId"], "r1",
+            "execute mentioning engram must be rejected"
+        );
+        let edit_engram = agent_request_reply(
+            "session/request_permission",
+            &json!({"toolCall":{"kind":"edit","title":"Edit engram.toml"},"options":opts}),
+        )
+        .unwrap();
+        assert_eq!(
+            edit_engram["outcome"]["optionId"], "r1",
+            "edit mentioning engram must be rejected"
+        );
+        let none = agent_request_reply(
+            "session/request_permission",
+            &json!({"toolCall":{"kind":"execute"},"options":[]}),
+        )
+        .unwrap();
         assert_eq!(none["outcome"]["outcome"], "cancelled");
         assert!(agent_request_reply("fs/write_text_file", &json!({})).is_err());
 
-        let ep = McpEndpoint { url: "http://127.0.0.1:47821/mcp".into(), bearer: Some("super-secret-token".into()) };
+        let ep = McpEndpoint {
+            url: "http://127.0.0.1:47821/mcp".into(),
+            bearer: Some("super-secret-token".into()),
+        };
         let dbg = format!("{ep:?}");
-        assert!(!dbg.contains("super-secret-token"), "bearer leaked in Debug: {dbg}");
+        assert!(
+            !dbg.contains("super-secret-token"),
+            "bearer leaked in Debug: {dbg}"
+        );
     }
 
     #[test]
     fn auth_errors_from_rpc_codes_and_text() {
-        assert!(AcpError::Rpc { code: -32000, message: "Authentication required".into() }.is_auth());
-        assert!(AcpError::Rpc { code: -32603, message: "Not logged in".into() }.is_auth());
-        assert!(!AcpError::Rpc { code: -32603, message: "boom".into() }.is_auth());
+        assert!(
+            AcpError::Rpc {
+                code: -32000,
+                message: "Authentication required".into()
+            }
+            .is_auth()
+        );
+        assert!(
+            AcpError::Rpc {
+                code: -32603,
+                message: "Not logged in".into()
+            }
+            .is_auth()
+        );
+        assert!(
+            !AcpError::Rpc {
+                code: -32603,
+                message: "boom".into()
+            }
+            .is_auth()
+        );
         assert!(AcpError::Closed("Please run /login".into()).is_auth());
     }
 }

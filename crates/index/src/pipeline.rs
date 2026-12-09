@@ -3,20 +3,21 @@
 
 use crate::classifier::{Classification, ClassifyInput, LocalClassifier};
 use crate::decisions::{
-    split_group_choice, DecisionCandidateNeighbor, DecisionEngine, DecisionImage, DecisionInput, DecisionOutcome,
+    DecisionCandidateNeighbor, DecisionEngine, DecisionImage, DecisionInput, DecisionOutcome,
     DecisionThresholds, LocalDecisionsEngine, MAX_DECISION_IMAGE_BYTES, MAX_NEIGHBOR_QUESTIONS,
+    split_group_choice,
 };
-use crate::enrich::{enrich_url, EnrichedContent};
+use crate::enrich::{EnrichedContent, enrich_url};
 use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
 use engram_core::{
-    capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
+    VaultPaths, capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
     extract_domain, extract_url_from_content, list_captures, load_capture_file, load_config,
     load_or_init_config, lock_config, merge_links, merge_ocr_text, normalize_group_path,
     normalize_media_category, normalize_tags, read_capture_at, read_capture_by_id,
     refresh_derived_metadata, remove_link, sanitize_attachment_ext, sanitize_link,
-    save_capture_item, save_config, slugify, write_capture, write_capture_with_status, VaultPaths,
+    save_capture_item, save_config, slugify, write_capture, write_capture_with_status,
 };
 use engram_protocol::{
     CaptureItem, CaptureLink, CaptureLinkInput, CapturePatchRequest, CaptureRequest, CaptureType,
@@ -62,15 +63,22 @@ pub fn create_space(
     if name.is_empty() {
         return Err(SpaceError::Invalid("space name is required".into()));
     }
-    let raw_slug = slug_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(name);
+    let raw_slug = slug_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name);
     let slug = slugify(raw_slug);
     if slug.is_empty() {
-        return Err(SpaceError::Invalid("space name needs letters or digits".into()));
+        return Err(SpaceError::Invalid(
+            "space name needs letters or digits".into(),
+        ));
     }
     let _file_lock = lock_config(paths)?;
     let (_, mut cfg) = load_or_init_config(&paths.root)?;
     if cfg.spaces.iter().any(|s| s.slug == slug) {
-        return Err(SpaceError::Conflict(format!("space `{slug}` already exists")));
+        return Err(SpaceError::Conflict(format!(
+            "space `{slug}` already exists"
+        )));
     }
     let created = SpaceDef {
         slug,
@@ -92,7 +100,9 @@ pub fn delete_space(
 ) -> std::result::Result<(Vec<String>, Vec<SpaceDef>), SpaceError> {
     let slug = slug.trim();
     if slug == "inbox" {
-        return Err(SpaceError::Invalid("the inbox space cannot be deleted".into()));
+        return Err(SpaceError::Invalid(
+            "the inbox space cannot be deleted".into(),
+        ));
     }
     let _file_lock = lock_config(paths)?;
     let (_, mut cfg) = load_or_init_config(&paths.root)?;
@@ -173,7 +183,11 @@ pub fn initial_capture_type(req: &CaptureRequest, url: Option<&str>) -> CaptureT
     if let Some(t) = &req.capture_type {
         return t.clone();
     }
-    if req.attachment_base64.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+    if req
+        .attachment_base64
+        .as_deref()
+        .is_some_and(|b| !b.trim().is_empty())
+    {
         let ext = sanitize_attachment_ext(req.attachment_ext.as_deref().unwrap_or(""));
         if matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif") {
             return CaptureType::Screenshot;
@@ -198,12 +212,20 @@ fn is_noisy_title(title: &str, url: &str) -> bool {
 
 /// Merge enrichment results into a not-yet-saved capture request.
 pub fn apply_enrichment_to_request(req: &mut CaptureRequest, url: &str, enriched: EnrichedContent) {
-    if req.source_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    if req
+        .source_url
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
         // Keep the link even if the body is replaced below.
         req.source_url = Some(url.to_string());
     }
     if let Some(t) = enriched.title {
-        if req.title.as_deref().is_none_or(|existing| is_noisy_title(existing, url)) {
+        if req
+            .title
+            .as_deref()
+            .is_none_or(|existing| is_noisy_title(existing, url))
+        {
             req.title = Some(t);
         }
     }
@@ -243,7 +265,16 @@ pub async fn capture_with_enrichment(
     let (req, space, runner_up_space, auto_tags, confidence) =
         prepare_capture_with_enrichment(cfg, req).await;
     let index = BrainIndex::open(&paths.index_db)?;
-    finish_capture_write(paths, &index, req, space, runner_up_space, auto_tags, confidence, None)
+    finish_capture_write(
+        paths,
+        &index,
+        req,
+        space,
+        runner_up_space,
+        auto_tags,
+        confidence,
+        None,
+    )
 }
 
 pub(crate) async fn capture_with_enrichment_on(
@@ -255,7 +286,16 @@ pub(crate) async fn capture_with_enrichment_on(
     let (req, space, runner_up_space, auto_tags, confidence) =
         prepare_capture_with_enrichment(cfg, req).await;
     pool.with_write(|index| {
-        finish_capture_write(paths, index, req, space, runner_up_space, auto_tags, confidence, None)
+        finish_capture_write(
+            paths,
+            index,
+            req,
+            space,
+            runner_up_space,
+            auto_tags,
+            confidence,
+            None,
+        )
     })
 }
 
@@ -305,12 +345,25 @@ pub(crate) fn capture_without_enrichment_on(
     let pending = enrichment_target(&req).is_some();
     let url = request_url(&req);
     let ctype = initial_capture_type(&req, url.as_deref());
-    if req.source_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    if req
+        .source_url
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
         req.source_url = url.clone();
     }
     let (space, runner_up_space, auto_tags, confidence) = classify_request(cfg, &req, url, ctype);
     let status = pending.then(|| ENRICHMENT_PENDING.to_string());
-    finish_capture_write(paths, index, req, space, runner_up_space, auto_tags, confidence, status)
+    finish_capture_write(
+        paths,
+        index,
+        req,
+        space,
+        runner_up_space,
+        auto_tags,
+        confidence,
+        status,
+    )
 }
 
 fn classify_request(
@@ -322,14 +375,16 @@ fn classify_request(
     match req.space.clone().filter(|s| !s.trim().is_empty()) {
         Some(sp) => (sp, None, Vec::new(), 1.0),
         None => {
-            let res = LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
-                content: classification_content(req),
-                intent: req.intent.clone(),
-                title: req.title.clone(),
-                source_url: url,
-                capture_type: ctype,
-                spaces: cfg.spaces.clone(),
-            });
+            let res = LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(
+                &ClassifyInput {
+                    content: classification_content(req),
+                    intent: req.intent.clone(),
+                    title: req.title.clone(),
+                    source_url: url,
+                    capture_type: ctype,
+                    spaces: cfg.spaces.clone(),
+                },
+            );
             (res.space, res.runner_up_space, res.tags, res.confidence)
         }
     }
@@ -352,7 +407,10 @@ fn finish_capture_write(
         None => write_capture(paths, &req, space, auto_tags, confidence)?,
     };
     index.upsert_capture(&item)?;
-    Ok(CaptureOutcome { item, runner_up_space })
+    Ok(CaptureOutcome {
+        item,
+        runner_up_space,
+    })
 }
 
 /// If the caller did not specify a group and the resolved space already has a group whose name
@@ -369,14 +427,22 @@ fn resolve_auto_group(idx: &BrainIndex, req: &mut CaptureRequest, space: &str) {
         return;
     };
     let content = classification_content(req);
-    let text = format!("{} {} {content}", req.intent, req.title.as_deref().unwrap_or(""));
+    let text = format!(
+        "{} {} {content}",
+        req.intent,
+        req.title.as_deref().unwrap_or("")
+    );
     if let Some(group) = crate::grouping::match_existing_group(&groups, &text) {
         req.group = Some(group);
     }
 }
 
 /// O(1) lookup via the SQLite `rel_path` index, falling back to disk scan on miss.
-pub(crate) fn read_capture_indexed(paths: &VaultPaths, index: &BrainIndex, id: &str) -> Result<Option<CaptureItem>> {
+pub(crate) fn read_capture_indexed(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    id: &str,
+) -> Result<Option<CaptureItem>> {
     if let Some(rel) = index.rel_path_for_id(id)? {
         if let Some(item) = read_capture_at(paths, &rel)? {
             if item.frontmatter.id == id {
@@ -432,8 +498,8 @@ pub fn validate_capture_patch(
             if s.trim().is_empty() {
                 Some(None)
             } else {
-                let norm = normalize_group_path(s)
-                    .ok_or_else(|| format!("invalid group path: {s:?}"))?;
+                let norm =
+                    normalize_group_path(s).ok_or_else(|| format!("invalid group path: {s:?}"))?;
                 Some(Some(norm))
             }
         }
@@ -494,7 +560,12 @@ pub fn validate_capture_patch(
 
     Ok(ValidatedCapturePatch {
         title,
-        space: req.space.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        space: req
+            .space
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         capture_type: req
             .capture_type
             .as_deref()
@@ -503,12 +574,15 @@ pub fn validate_capture_patch(
             .map(CaptureType::parse),
         intent: req.intent.as_deref().map(|s| s.trim().to_string()),
         tags: req.tags.clone().map(|t| normalize_tags(t.into_vec())),
-        status: req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| {
-            match s.to_ascii_lowercase().as_str() {
+        status: req
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| match s.to_ascii_lowercase().as_str() {
                 "archived" | "archive" => "archived".to_string(),
                 _ => "active".to_string(),
-            }
-        }),
+            }),
         pinned: req.pinned,
         body: req.body.as_deref().map(|s| s.trim().to_string()),
         ocr_text: req.ocr_text.clone(),
@@ -588,7 +662,12 @@ pub fn apply_capture_patch(
 ///
 /// `edit` gets the capture as it is on disk now and returns whether to save it.
 /// Returns `None` when no capture matches `id` (or it was deleted meanwhile).
-pub fn update_capture<F>(paths: &VaultPaths, index: &BrainIndex, id: &str, edit: F) -> Result<Option<CaptureItem>>
+pub fn update_capture<F>(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    id: &str,
+    edit: F,
+) -> Result<Option<CaptureItem>>
 where
     F: FnOnce(&mut CaptureItem) -> Result<bool>,
 {
@@ -627,7 +706,11 @@ pub const MAX_AUTO_LINKS: usize = 4;
 
 /// Check and clean a link before saving it on `source_id`: a capture target must be an indexed
 /// capture other than `source_id` (a unique id prefix is expanded to the full id).
-pub fn resolve_link_target(index: &BrainIndex, source_id: &str, link: CaptureLink) -> Result<CaptureLink, String> {
+pub fn resolve_link_target(
+    index: &BrainIndex,
+    source_id: &str,
+    link: CaptureLink,
+) -> Result<CaptureLink, String> {
     let mut link = sanitize_link(link).ok_or("link target is empty")?;
     if link.target_kind == LinkTargetKind::Capture {
         link.target = index
@@ -651,7 +734,8 @@ pub fn link_capture(
 ) -> Result<Option<(CaptureItem, bool)>> {
     let mut changed = false;
     let item = update_capture(paths, index, source_id, |item| {
-        if link.target_kind == LinkTargetKind::Capture && link.target.trim() == item.frontmatter.id {
+        if link.target_kind == LinkTargetKind::Capture && link.target.trim() == item.frontmatter.id
+        {
             return Ok(false);
         }
         changed = merge_links(&mut item.frontmatter.links, vec![link.clone()]);
@@ -698,7 +782,11 @@ pub fn unlink_capture(
     if let Some(other) = resolved_other.filter(|t| *t != source_id) {
         let mut back = false;
         update_capture(paths, index, &other, |o| {
-            back = remove_link(&mut o.frontmatter.links, &source_id, Some(LinkTargetKind::Capture));
+            back = remove_link(
+                &mut o.frontmatter.links,
+                &source_id,
+                Some(LinkTargetKind::Capture),
+            );
             Ok(back)
         })?;
         if back {
@@ -798,15 +886,26 @@ pub(crate) async fn enrich_capture_on(
     let fm = &initial.frontmatter;
     let reclassified = if found && fm.space == "inbox" && fm.confidence < 1.0 {
         let mut preview = initial.clone();
-        merge_enrichment(&initial, &mut preview, enriched.clone(), None, found, &cfg.spaces);
-        Some(LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
-            content: preview.body,
-            intent: preview.frontmatter.intent,
-            title: Some(preview.frontmatter.title),
-            source_url: url,
-            capture_type: preview.frontmatter.capture_type,
-            spaces: cfg.spaces.clone(),
-        }))
+        merge_enrichment(
+            &initial,
+            &mut preview,
+            enriched.clone(),
+            None,
+            found,
+            &cfg.spaces,
+        );
+        Some(
+            LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(
+                &ClassifyInput {
+                    content: preview.body,
+                    intent: preview.frontmatter.intent,
+                    title: Some(preview.frontmatter.title),
+                    source_url: url,
+                    capture_type: preview.frontmatter.capture_type,
+                    spaces: cfg.spaces.clone(),
+                },
+            ),
+        )
     } else {
         None
     };
@@ -819,7 +918,14 @@ pub(crate) async fn enrich_capture_on(
             let fresh_spaces = load_config(paths)
                 .map(|c| c.spaces)
                 .unwrap_or_else(|_| cfg.spaces.clone());
-            merge_enrichment(&initial, current, enriched, reclassified.as_ref(), found, &fresh_spaces);
+            merge_enrichment(
+                &initial,
+                current,
+                enriched,
+                reclassified.as_ref(),
+                found,
+                &fresh_spaces,
+            );
             Ok(true)
         })
     })?;
@@ -867,7 +973,10 @@ pub(crate) async fn analyze_capture_on(
     let outcome = match engine.analyze(&input).await {
         Ok(outcome) => outcome,
         Err(e) => {
-            tracing::warn!("{} Decisions failed for {capture_id}; using local rules: {e:#}", engine.provider_name());
+            tracing::warn!(
+                "{} Decisions failed for {capture_id}; using local rules: {e:#}",
+                engine.provider_name()
+            );
             LocalDecisionsEngine::new(thresholds).analyze_sync(&input)
         }
     };
@@ -894,7 +1003,9 @@ pub(crate) async fn analyze_capture_on(
             Ok(changed)
         })
     })?;
-    Ok(item.filter(|i| i.frontmatter.status != "archived").map(|i| (i, changed)))
+    Ok(item
+        .filter(|i| i.frontmatter.status != "archived")
+        .map(|i| (i, changed)))
 }
 
 /// What the Decisions engine sees for `item`: its text, the spaces and existing groups, up to
@@ -936,7 +1047,11 @@ fn decision_input(
         spaces: cfg.spaces.clone(),
         existing_groups: index.distinct_groups_by_space()?,
         neighbor_candidates,
-        image: if with_image { load_decision_image(paths, item) } else { None },
+        image: if with_image {
+            load_decision_image(paths, item)
+        } else {
+            None
+        },
     })
 }
 
@@ -944,7 +1059,11 @@ fn decision_input(
 fn load_decision_image(paths: &VaultPaths, item: &CaptureItem) -> Option<DecisionImage> {
     use base64::Engine;
     use std::io::Read;
-    let file_name = item.frontmatter.attachment_path.as_deref()?.strip_prefix("attachments/")?;
+    let file_name = item
+        .frontmatter
+        .attachment_path
+        .as_deref()?
+        .strip_prefix("attachments/")?;
     if file_name.is_empty() || file_name.contains(['/', '\\']) || file_name.contains("..") {
         return None;
     }
@@ -972,7 +1091,9 @@ fn load_decision_image(paths: &VaultPaths, item: &CaptureItem) -> Option<Decisio
         return None;
     }
     let mut bytes = Vec::with_capacity(open_meta.len().min(MAX_DECISION_IMAGE_BYTES) as usize);
-    file.take(MAX_DECISION_IMAGE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX_DECISION_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > MAX_DECISION_IMAGE_BYTES {
         return None;
     }
@@ -1045,13 +1166,21 @@ fn merge_decision(
             l.weight.is_finite()
                 && l.weight >= thresholds.link
                 && match l.target_kind {
-                    LinkTargetKind::Capture => l.target != fm.id && active_targets.contains(&l.target),
+                    LinkTargetKind::Capture => {
+                        l.target != fm.id && active_targets.contains(&l.target)
+                    }
                     LinkTargetKind::Space => {
-                        l.target != fm.space && spaces.iter().any(|s| s.slug == l.target && s.slug != "inbox")
+                        l.target != fm.space
+                            && spaces
+                                .iter()
+                                .any(|s| s.slug == l.target && s.slug != "inbox")
                     }
                 }
         })
-        .map(|l| CaptureLink { source: LinkSource::Auto, ..l.clone() })
+        .map(|l| CaptureLink {
+            source: LinkSource::Auto,
+            ..l.clone()
+        })
         .collect();
     changed |= merge_links(&mut fm.links, links);
     changed
@@ -1092,7 +1221,8 @@ fn merge_enrichment(
     spaces: &[SpaceDef],
 ) {
     let before = &initial.frontmatter;
-    let user_title = (current.frontmatter.title != before.title).then(|| current.frontmatter.title.clone());
+    let user_title =
+        (current.frontmatter.title != before.title).then(|| current.frontmatter.title.clone());
     let user_type = (current.frontmatter.capture_type != before.capture_type)
         .then(|| current.frontmatter.capture_type.clone());
     let derived_title = title_was_derived(initial);
@@ -1176,9 +1306,7 @@ pub fn apply_enrichment_to_item(item: &mut CaptureItem, enriched: EnrichedConten
 
     if let Some(rich) = enriched.body {
         let body = item.body.trim();
-        let replaceable = body.is_empty()
-            || body == url.trim()
-            || rich.contains(body);
+        let replaceable = body.is_empty() || body == url.trim() || rich.contains(body);
         if body.contains(rich.trim()) {
             // Already enriched with exactly this content.
         } else if replaceable {
@@ -1258,7 +1386,10 @@ mod tests {
         assert!(apply_enrichment_to_item(&mut item, enriched()));
         assert!(item.body.starts_with("My own notes"));
         assert!(item.body.contains("## Transcript\n\n[00:00] hi"));
-        assert_eq!(item.frontmatter.thumbnail_url.as_deref(), Some("https://img/t.jpg"));
+        assert_eq!(
+            item.frontmatter.thumbnail_url.as_deref(),
+            Some("https://img/t.jpg")
+        );
         // Idempotent: a second pass adds nothing new to the body.
         let body = item.body.clone();
         apply_enrichment_to_item(&mut item, enriched());
@@ -1276,7 +1407,10 @@ mod tests {
         EnrichedContent {
             title: Some("How Pacing Works".into()),
             author: Some("Ana".into()),
-            body: Some("How Pacing Works — by Ana\n\nLong article text about video editing and pacing.".into()),
+            body: Some(
+                "How Pacing Works — by Ana\n\nLong article text about video editing and pacing."
+                    .into(),
+            ),
             suggested_type: Some(CaptureType::Article),
             domain: Some("example.com".into()),
             ..Default::default()
@@ -1303,15 +1437,29 @@ mod tests {
             ..Default::default()
         };
         let item = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
-        assert_eq!(item.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_PENDING));
-        assert_eq!(item.frontmatter.source_url.as_deref(), Some("https://example.com/slow-article"));
-        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
-        assert_eq!(on_disk.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_PENDING));
+        assert_eq!(
+            item.frontmatter.enrichment_status.as_deref(),
+            Some(ENRICHMENT_PENDING)
+        );
+        assert_eq!(
+            item.frontmatter.source_url.as_deref(),
+            Some("https://example.com/slow-article")
+        );
+        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            on_disk.frontmatter.enrichment_status.as_deref(),
+            Some(ENRICHMENT_PENDING)
+        );
         let hits = BrainIndex::open(&paths.index_db)
             .unwrap()
             .list_filtered(&crate::CaptureFilter::default())
             .unwrap();
-        assert_eq!(hits[0].enrichment_status.as_deref(), Some(ENRICHMENT_PENDING));
+        assert_eq!(
+            hits[0].enrichment_status.as_deref(),
+            Some(ENRICHMENT_PENDING)
+        );
 
         // Nothing to fetch: no pending state.
         let note = CaptureRequest {
@@ -1344,7 +1492,14 @@ mod tests {
         let initial = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
         assert_eq!(initial.frontmatter.space, "inbox");
         let mut current = initial.clone();
-        merge_enrichment(&initial, &mut current, article(), Some(&classified("video-editing")), true, &cfg.spaces);
+        merge_enrichment(
+            &initial,
+            &mut current,
+            article(),
+            Some(&classified("video-editing")),
+            true,
+            &cfg.spaces,
+        );
         let fm = &current.frontmatter;
         assert_eq!(fm.title, "How Pacing Works");
         assert_eq!(fm.space, "video-editing");
@@ -1356,13 +1511,38 @@ mod tests {
         // Explicitly pinned in inbox (confidence == 1.0) or deleted target space must NOT move.
         let mut pinned = initial.clone();
         pinned.frontmatter.confidence = 1.0;
-        merge_enrichment(&initial, &mut pinned, article(), Some(&classified("video-editing")), true, &cfg.spaces);
-        assert_eq!(pinned.frontmatter.space, "inbox", "explicit inbox pin must survive enrichment");
+        merge_enrichment(
+            &initial,
+            &mut pinned,
+            article(),
+            Some(&classified("video-editing")),
+            true,
+            &cfg.spaces,
+        );
+        assert_eq!(
+            pinned.frontmatter.space, "inbox",
+            "explicit inbox pin must survive enrichment"
+        );
 
         let mut deleted_space = initial.clone();
-        let spaces_without_video: Vec<_> = cfg.spaces.iter().filter(|s| s.slug != "video-editing").cloned().collect();
-        merge_enrichment(&initial, &mut deleted_space, article(), Some(&classified("video-editing")), true, &spaces_without_video);
-        assert_eq!(deleted_space.frontmatter.space, "inbox", "enrichment must not file into deleted space");
+        let spaces_without_video: Vec<_> = cfg
+            .spaces
+            .iter()
+            .filter(|s| s.slug != "video-editing")
+            .cloned()
+            .collect();
+        merge_enrichment(
+            &initial,
+            &mut deleted_space,
+            article(),
+            Some(&classified("video-editing")),
+            true,
+            &spaces_without_video,
+        );
+        assert_eq!(
+            deleted_space.frontmatter.space, "inbox",
+            "enrichment must not file into deleted space"
+        );
     }
 
     #[test]
@@ -1383,7 +1563,14 @@ mod tests {
         current.frontmatter.capture_type = CaptureType::Note;
         current.body = "https://example.com/slow-article\n\nMy notes on this.".into();
 
-        merge_enrichment(&initial, &mut current, article(), Some(&classified("video-editing")), true, &cfg.spaces);
+        merge_enrichment(
+            &initial,
+            &mut current,
+            article(),
+            Some(&classified("video-editing")),
+            true,
+            &cfg.spaces,
+        );
         let fm = &current.frontmatter;
         assert_eq!(fm.title, "My own title");
         assert_eq!(fm.intent, "cite in the pacing essay");
@@ -1406,15 +1593,35 @@ mod tests {
         };
         let initial = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
         let mut current = initial.clone();
-        merge_enrichment(&initial, &mut current, EnrichedContent::default(), None, false, &cfg.spaces);
-        assert_eq!(current.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_FAILED));
+        merge_enrichment(
+            &initial,
+            &mut current,
+            EnrichedContent::default(),
+            None,
+            false,
+            &cfg.spaces,
+        );
+        assert_eq!(
+            current.frontmatter.enrichment_status.as_deref(),
+            Some(ENRICHMENT_FAILED)
+        );
         assert_eq!(current.frontmatter.title, "read later");
 
         // A failed manual retry doesn't downgrade an earlier success.
         current.frontmatter.enrichment_status = Some(ENRICHMENT_DONE.into());
         let snapshot = current.clone();
-        merge_enrichment(&snapshot, &mut current, EnrichedContent::default(), None, false, &cfg.spaces);
-        assert_eq!(current.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_DONE));
+        merge_enrichment(
+            &snapshot,
+            &mut current,
+            EnrichedContent::default(),
+            None,
+            false,
+            &cfg.spaces,
+        );
+        assert_eq!(
+            current.frontmatter.enrichment_status.as_deref(),
+            Some(ENRICHMENT_DONE)
+        );
     }
 
     #[tokio::test]
@@ -1427,8 +1634,14 @@ mod tests {
             ..Default::default()
         };
         let item = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
-        let enriched = enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id).await.unwrap().unwrap();
-        assert_eq!(enriched.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_FAILED));
+        let enriched = enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            enriched.frontmatter.enrichment_status.as_deref(),
+            Some(ENRICHMENT_FAILED)
+        );
         let index = BrainIndex::open(&paths.index_db).unwrap();
         let hit = index
             .list_filtered(&crate::CaptureFilter::default())
@@ -1443,13 +1656,34 @@ mod tests {
             Ok(true)
         })
         .unwrap();
-        assert!(enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id).await.unwrap().is_none());
-        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
-        assert_eq!(on_disk.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_PENDING));
+        assert!(
+            enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            on_disk.frontmatter.enrichment_status.as_deref(),
+            Some(ENRICHMENT_PENDING)
+        );
 
-        delete_capture_locked(&paths, &index, &item.frontmatter.id).unwrap().unwrap();
-        assert!(enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id).await.unwrap().is_none());
-        assert!(read_capture_by_id(&paths, &item.frontmatter.id).unwrap().is_none());
+        delete_capture_locked(&paths, &index, &item.frontmatter.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_capture_by_id(&paths, &item.frontmatter.id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1476,8 +1710,18 @@ mod tests {
         .unwrap();
         assert!(updated.frontmatter.pinned);
         assert_eq!(updated.frontmatter.title, "Edited externally");
-        assert!(read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap().frontmatter.pinned);
-        assert!(update_capture(&paths, &index, "NOPE", |_| Ok(true)).unwrap().is_none());
+        assert!(
+            read_capture_by_id(&paths, &item.frontmatter.id)
+                .unwrap()
+                .unwrap()
+                .frontmatter
+                .pinned
+        );
+        assert!(
+            update_capture(&paths, &index, "NOPE", |_| Ok(true))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1486,25 +1730,39 @@ mod tests {
         let (created, spaces) = create_space(&paths, "Audio Notes", None, "podcasts").unwrap();
         assert_eq!(created.slug, "audio-notes");
         assert!(spaces.iter().any(|s| s.slug == "audio-notes"));
-        assert!(matches!(create_space(&paths, "Audio Notes", None, ""), Err(SpaceError::Conflict(_))));
-        assert!(matches!(delete_space(&paths, &BrainIndex::open(&paths.index_db).unwrap(), "inbox"), Err(SpaceError::Invalid(_))));
+        assert!(matches!(
+            create_space(&paths, "Audio Notes", None, ""),
+            Err(SpaceError::Conflict(_))
+        ));
+        assert!(matches!(
+            delete_space(&paths, &BrainIndex::open(&paths.index_db).unwrap(), "inbox"),
+            Err(SpaceError::Invalid(_))
+        ));
 
         let updated_cfg = load_config(&paths).unwrap();
-        let item = save(&paths, &updated_cfg, CaptureRequest {
-            content: "sound design".into(),
-            intent: "ref".into(),
-            space: Some("audio-notes".into()),
-            group: Some("mixing".into()),
-            ..Default::default()
-        });
+        let item = save(
+            &paths,
+            &updated_cfg,
+            CaptureRequest {
+                content: "sound design".into(),
+                intent: "ref".into(),
+                space: Some("audio-notes".into()),
+                group: Some("mixing".into()),
+                ..Default::default()
+            },
+        );
         let index = BrainIndex::open(&paths.index_db).unwrap();
         let (moved, remaining) = delete_space(&paths, &index, "audio-notes").unwrap();
         assert_eq!(moved, vec![item.frontmatter.id.clone()]);
         assert!(!remaining.iter().any(|s| s.slug == "audio-notes"));
-        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
+        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id)
+            .unwrap()
+            .unwrap();
         assert_eq!(on_disk.frontmatter.space, "inbox");
         assert_eq!(on_disk.frontmatter.group, None);
-        let hits = index.list_filtered(&crate::CaptureFilter::default()).unwrap();
+        let hits = index
+            .list_filtered(&crate::CaptureFilter::default())
+            .unwrap();
         assert_eq!(hits[0].space, "inbox");
         assert_eq!(hits[0].group, None);
         assert_eq!(cfg.spaces.len(), remaining.len());
@@ -1517,7 +1775,10 @@ mod tests {
             content: "Screenshot".into(),
             intent: "".into(),
             capture_type: Some(CaptureType::Screenshot),
-            ocr_text: Some("Video editing pacing breakdown: retention hooks, jump cuts, and montage sound".into()),
+            ocr_text: Some(
+                "Video editing pacing breakdown: retention hooks, jump cuts, and montage sound"
+                    .into(),
+            ),
             ..Default::default()
         };
         let outcome = capture_without_enrichment(&paths, &cfg, req).unwrap();
@@ -1540,16 +1801,27 @@ mod tests {
         }
         async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
             self.seen.lock().unwrap().push(input.clone());
-            self.outcome.clone().ok_or_else(|| anyhow::anyhow!("remote down"))
+            self.outcome
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("remote down"))
         }
     }
 
     fn fixed(outcome: Option<DecisionOutcome>) -> FixedEngine {
-        FixedEngine { outcome, seen: Default::default() }
+        FixedEngine {
+            outcome,
+            seen: Default::default(),
+        }
     }
 
     fn link(target: &str, kind: LinkTargetKind, source: LinkSource, reason: &str) -> CaptureLink {
-        CaptureLink { target: target.into(), target_kind: kind, reason: Some(reason.into()), source, weight: 0.9 }
+        CaptureLink {
+            target: target.into(),
+            target_kind: kind,
+            reason: Some(reason.into()),
+            source,
+            weight: 0.9,
+        }
     }
 
     fn decided(other: &str) -> DecisionOutcome {
@@ -1560,8 +1832,18 @@ mod tests {
             media_category: Some(("ui-design".into(), 0.91)),
             tags: vec!["Inspiration".into(), "pricing".into()],
             links: vec![
-                link("agency", LinkTargetKind::Space, LinkSource::Auto, "Connected to Agency & Sales"),
-                link(other, LinkTargetKind::Capture, LinkSource::User, "Related to other"),
+                link(
+                    "agency",
+                    LinkTargetKind::Space,
+                    LinkSource::Auto,
+                    "Connected to Agency & Sales",
+                ),
+                link(
+                    other,
+                    LinkTargetKind::Capture,
+                    LinkSource::User,
+                    "Related to other",
+                ),
             ],
         }
     }
@@ -1573,56 +1855,119 @@ mod tests {
     #[tokio::test]
     async fn decisions_file_unsorted_captures_and_send_the_image() {
         let (_tmp, paths, cfg) = vault();
-        let other = save(&paths, &cfg, CaptureRequest { content: "other".into(), intent: "x".into(), ..Default::default() });
-        let shot = save(&paths, &cfg, CaptureRequest {
-            content: "Screenshot".into(),
-            intent: "".into(),
-            attachment_base64: Some("iVBORw0KGgo=".into()),
-            attachment_ext: Some("png".into()),
-            ..Default::default()
-        });
-        assert_eq!((shot.frontmatter.space.as_str(), shot.frontmatter.capture_type.clone()), ("inbox", CaptureType::Screenshot));
+        let other = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "other".into(),
+                intent: "x".into(),
+                ..Default::default()
+            },
+        );
+        let shot = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "Screenshot".into(),
+                intent: "".into(),
+                attachment_base64: Some("iVBORw0KGgo=".into()),
+                attachment_ext: Some("png".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                shot.frontmatter.space.as_str(),
+                shot.frontmatter.capture_type.clone()
+            ),
+            ("inbox", CaptureType::Screenshot)
+        );
 
         let engine = fixed(Some(decided(&other.frontmatter.id)));
-        let (item, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &shot.frontmatter.id).await.unwrap().unwrap();
+        let (item, changed) =
+            analyze_capture_by_id(&paths, &cfg, &engine, None, &shot.frontmatter.id)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(changed);
         let fm = &item.frontmatter;
-        assert_eq!((fm.space.as_str(), fm.group.as_deref(), fm.media_category.as_deref()), ("reading", Some("storytelling"), Some("ui-design")));
+        assert_eq!(
+            (
+                fm.space.as_str(),
+                fm.group.as_deref(),
+                fm.media_category.as_deref()
+            ),
+            ("reading", Some("storytelling"), Some("ui-design"))
+        );
         assert!((fm.confidence - 0.93).abs() < 1e-6);
-        assert_eq!(fm.tags, vec!["inspiration".to_string(), "pricing".to_string()]);
+        assert_eq!(
+            fm.tags,
+            vec!["inspiration".to_string(), "pricing".to_string()]
+        );
         // Engine links are always saved as `auto`.
         assert_eq!(fm.links.len(), 2);
         assert!(fm.links.iter().all(|l| l.source == LinkSource::Auto));
-        let image = engine.seen.lock().unwrap()[0].image.clone().expect("image sent to a remote engine");
-        assert_eq!((image.mime_type.as_str(), image.base64.as_str()), ("image/png", "iVBORw0KGgo="));
+        let image = engine.seen.lock().unwrap()[0]
+            .image
+            .clone()
+            .expect("image sent to a remote engine");
+        assert_eq!(
+            (image.mime_type.as_str(), image.base64.as_str()),
+            ("image/png", "iVBORw0KGgo=")
+        );
         let on_disk = read_capture_by_id(&paths, &fm.id).unwrap().unwrap();
         assert_eq!(on_disk.frontmatter.space, "reading");
 
         // Same outcome again: nothing new.
-        let (_, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &shot.frontmatter.id).await.unwrap().unwrap();
+        let (_, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &shot.frontmatter.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!changed);
     }
 
     #[tokio::test]
     async fn decisions_never_override_user_choices() {
         let (_tmp, paths, cfg) = vault();
-        let other = save(&paths, &cfg, CaptureRequest { content: "other".into(), intent: "x".into(), ..Default::default() });
+        let other = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "other".into(),
+                intent: "x".into(),
+                ..Default::default()
+            },
+        );
         let other_id = other.frontmatter.id.clone();
-        let item = save(&paths, &cfg, CaptureRequest {
-            content: "my note".into(),
-            intent: "keep".into(),
-            space: Some("building".into()),
-            group: Some("agents".into()),
-            media_category: Some("code".into()),
-            tags: vec!["mine".into()],
-            ..Default::default()
-        });
+        let item = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "my note".into(),
+                intent: "keep".into(),
+                space: Some("building".into()),
+                group: Some("agents".into()),
+                media_category: Some("code".into()),
+                tags: vec!["mine".into()],
+                ..Default::default()
+            },
+        );
         let id = item.frontmatter.id.clone();
         let index = BrainIndex::open(&paths.index_db).unwrap();
         update_capture(&paths, &index, &id, |c| {
             c.frontmatter.links = vec![
-                link("agency", LinkTargetKind::Space, LinkSource::User, "my reason"),
-                link(&other_id, LinkTargetKind::Capture, LinkSource::Agent, "agent reason"),
+                link(
+                    "agency",
+                    LinkTargetKind::Space,
+                    LinkSource::User,
+                    "my reason",
+                ),
+                link(
+                    &other_id,
+                    LinkTargetKind::Capture,
+                    LinkSource::Agent,
+                    "agent reason",
+                ),
             ];
             Ok(true)
         })
@@ -1630,49 +1975,125 @@ mod tests {
 
         let mut outcome = decided(&other_id);
         outcome.group = Some(("building/other".into(), 0.99));
-        outcome.links.push(link("building", LinkTargetKind::Space, LinkSource::Auto, "own space"));
-        outcome.links.push(link(&id, LinkTargetKind::Capture, LinkSource::Auto, "itself"));
+        outcome.links.push(link(
+            "building",
+            LinkTargetKind::Space,
+            LinkSource::Auto,
+            "own space",
+        ));
+        outcome.links.push(link(
+            &id,
+            LinkTargetKind::Capture,
+            LinkSource::Auto,
+            "itself",
+        ));
         let engine = fixed(Some(outcome));
-        let (item, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &id).await.unwrap().unwrap();
+        let (item, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(changed, "tags are still added");
         let fm = &item.frontmatter;
         assert_eq!(fm.space, "building");
         assert_eq!(fm.confidence, 1.0);
         assert_eq!(fm.group.as_deref(), Some("agents"));
         assert_eq!(fm.media_category.as_deref(), Some("code"));
-        assert_eq!(fm.tags, vec!["inspiration".to_string(), "mine".to_string(), "pricing".to_string()]);
+        assert_eq!(
+            fm.tags,
+            vec![
+                "inspiration".to_string(),
+                "mine".to_string(),
+                "pricing".to_string()
+            ]
+        );
         assert_eq!(fm.links.len(), 2, "{:?}", fm.links);
-        assert_eq!((fm.links[0].source, fm.links[0].reason.as_deref()), (LinkSource::User, Some("my reason")));
-        assert_eq!((fm.links[1].source, fm.links[1].reason.as_deref()), (LinkSource::Agent, Some("agent reason")));
+        assert_eq!(
+            (fm.links[0].source, fm.links[0].reason.as_deref()),
+            (LinkSource::User, Some("my reason"))
+        );
+        assert_eq!(
+            (fm.links[1].source, fm.links[1].reason.as_deref()),
+            (LinkSource::Agent, Some("agent reason"))
+        );
 
         // A capture the user filed in inbox explicitly stays there.
-        let pinned_inbox = save(&paths, &cfg, CaptureRequest {
-            content: "triage later".into(), intent: "x".into(), space: Some("inbox".into()), ..Default::default()
-        });
-        let (item, _) = analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided(&other_id))), None, &pinned_inbox.frontmatter.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let pinned_inbox = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "triage later".into(),
+                intent: "x".into(),
+                space: Some("inbox".into()),
+                ..Default::default()
+            },
+        );
+        let (item, _) = analyze_capture_by_id(
+            &paths,
+            &cfg,
+            &fixed(Some(decided(&other_id))),
+            None,
+            &pinned_inbox.frontmatter.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(item.frontmatter.space, "inbox");
-        assert_eq!(item.frontmatter.group, None, "group must match the capture's space");
+        assert_eq!(
+            item.frontmatter.group, None,
+            "group must match the capture's space"
+        );
     }
 
     #[tokio::test]
     async fn decisions_skip_low_confidence_archived_and_deleted_and_survive_engine_errors() {
         let (_tmp, paths, cfg) = vault();
-        let item = save(&paths, &cfg, CaptureRequest { content: "plain words".into(), intent: "hm".into(), ..Default::default() });
+        let item = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "plain words".into(),
+                intent: "hm".into(),
+                ..Default::default()
+            },
+        );
         let id = item.frontmatter.id.clone();
         let mut low = decided("nobody");
         low.space = Some(("reading".into(), 0.5));
         low.media_category = Some(("chart".into(), 0.69));
         low.links.clear();
-        let (got, changed) = analyze_capture_by_id(&paths, &cfg, &fixed(Some(low)), None, &id).await.unwrap().unwrap();
+        let (got, changed) = analyze_capture_by_id(&paths, &cfg, &fixed(Some(low)), None, &id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(changed);
-        assert_eq!((got.frontmatter.space.as_str(), got.frontmatter.media_category.as_deref()), ("inbox", None));
+        assert_eq!(
+            (
+                got.frontmatter.space.as_str(),
+                got.frontmatter.media_category.as_deref()
+            ),
+            ("inbox", None)
+        );
 
         // A failing engine falls back to local rules instead of erroring.
-        let local_routed = save(&paths, &cfg, CaptureRequest { content: "notes".into(), intent: "#video-editing".into(), ..Default::default() });
-        let (got, _) = analyze_capture_by_id(&paths, &cfg, &fixed(None), None, &local_routed.frontmatter.id).await.unwrap().unwrap();
+        let local_routed = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "notes".into(),
+                intent: "#video-editing".into(),
+                ..Default::default()
+            },
+        );
+        let (got, _) = analyze_capture_by_id(
+            &paths,
+            &cfg,
+            &fixed(None),
+            None,
+            &local_routed.frontmatter.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got.frontmatter.space, "video-editing");
 
         let index = BrainIndex::open(&paths.index_db).unwrap();
@@ -1681,23 +2102,60 @@ mod tests {
             Ok(true)
         })
         .unwrap();
-        assert!(analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id).await.unwrap().is_none());
+        assert!(
+            analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         delete_capture_locked(&paths, &index, &id).unwrap();
-        assert!(analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id).await.unwrap().is_none());
+        assert!(
+            analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn existing_groups_are_listed_per_space() {
         let (_tmp, paths, cfg) = vault();
-        for (space, group) in [("reading", "storytelling/hooks"), ("reading", "essays"), ("building", "agents"), ("reading", "essays")] {
-            save(&paths, &cfg, CaptureRequest {
-                content: "x".into(), intent: "x".into(), space: Some(space.into()), group: Some(group.into()), ..Default::default()
-            });
+        for (space, group) in [
+            ("reading", "storytelling/hooks"),
+            ("reading", "essays"),
+            ("building", "agents"),
+            ("reading", "essays"),
+        ] {
+            save(
+                &paths,
+                &cfg,
+                CaptureRequest {
+                    content: "x".into(),
+                    intent: "x".into(),
+                    space: Some(space.into()),
+                    group: Some(group.into()),
+                    ..Default::default()
+                },
+            );
         }
-        save(&paths, &cfg, CaptureRequest { content: "y".into(), intent: "y".into(), ..Default::default() });
-        let groups = BrainIndex::open(&paths.index_db).unwrap().distinct_groups_by_space().unwrap();
+        save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "y".into(),
+                intent: "y".into(),
+                ..Default::default()
+            },
+        );
+        let groups = BrainIndex::open(&paths.index_db)
+            .unwrap()
+            .distinct_groups_by_space()
+            .unwrap();
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups["reading"], vec!["essays".to_string(), "storytelling/hooks".to_string()]);
+        assert_eq!(
+            groups["reading"],
+            vec!["essays".to_string(), "storytelling/hooks".to_string()]
+        );
         assert_eq!(groups["building"], vec!["agents".to_string()]);
     }
 
@@ -1711,16 +2169,42 @@ mod tests {
         {
             let link_path = paths.attachments_dir.join("leak.png");
             std::os::unix::fs::symlink(&outside, &link_path).unwrap();
-            let mut item = save(&paths, &cfg, CaptureRequest { content: "x".into(), intent: "x".into(), ..Default::default() });
+            let mut item = save(
+                &paths,
+                &cfg,
+                CaptureRequest {
+                    content: "x".into(),
+                    intent: "x".into(),
+                    ..Default::default()
+                },
+            );
             item.frontmatter.attachment_path = Some("attachments/leak.png".into());
-            assert!(load_decision_image(&paths, &item).is_none(), "symlinks inside attachments/ must be rejected");
+            assert!(
+                load_decision_image(&paths, &item).is_none(),
+                "symlinks inside attachments/ must be rejected"
+            );
         }
 
         let big_path = paths.attachments_dir.join("huge.png");
-        std::fs::write(&big_path, vec![0u8; (MAX_DECISION_IMAGE_BYTES + 1) as usize]).unwrap();
-        let mut item = save(&paths, &cfg, CaptureRequest { content: "x".into(), intent: "x".into(), ..Default::default() });
+        std::fs::write(
+            &big_path,
+            vec![0u8; (MAX_DECISION_IMAGE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let mut item = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "x".into(),
+                intent: "x".into(),
+                ..Default::default()
+            },
+        );
         item.frontmatter.attachment_path = Some("attachments/huge.png".into());
-        assert!(load_decision_image(&paths, &item).is_none(), "images over 4 MB must be rejected");
+        assert!(
+            load_decision_image(&paths, &item).is_none(),
+            "images over 4 MB must be rejected"
+        );
     }
 
     #[tokio::test]
@@ -1755,8 +2239,24 @@ mod tests {
         }
 
         let (_tmp, paths, cfg) = vault();
-        let neighbor = save(&paths, &cfg, CaptureRequest { content: "neighbor".into(), intent: "x".into(), ..Default::default() });
-        let target = save(&paths, &cfg, CaptureRequest { content: "plain".into(), intent: "x".into(), ..Default::default() });
+        let neighbor = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "neighbor".into(),
+                intent: "x".into(),
+                ..Default::default()
+            },
+        );
+        let target = save(
+            &paths,
+            &cfg,
+            CaptureRequest {
+                content: "plain".into(),
+                intent: "x".into(),
+                ..Default::default()
+            },
+        );
         let mut outcome = decided(&neighbor.frontmatter.id);
         outcome.links.push(CaptureLink {
             target: "building".into(),
@@ -1786,7 +2286,12 @@ mod tests {
         assert_eq!(got.frontmatter.space, "inbox");
         assert_eq!(got.frontmatter.group, None);
         // Only the valid `agency` space link survives; archived neighbor, NaN, and low-weight links are dropped.
-        let targets: Vec<&str> = got.frontmatter.links.iter().map(|l| l.target.as_str()).collect();
+        let targets: Vec<&str> = got
+            .frontmatter
+            .links
+            .iter()
+            .map(|l| l.target.as_str())
+            .collect();
         assert_eq!(targets, vec!["agency"]);
     }
 

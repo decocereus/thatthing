@@ -6,8 +6,8 @@ import SwiftUI
 /// Geist for everything else. Both ship as variable fonts under the SIL Open Font License
 /// (see Resources/Fonts/*-OFL.txt), so weights are set on the `wght` axis directly.
 enum Typeface {
-    private static let wght = 0x7767_6874 // 'wght'
-    private static let opsz = 0x6F70_737A // 'opsz'
+    private static let wght = 0x7767_6874  // 'wght'
+    private static let opsz = 0x6F70_737A  // 'opsz'
 
     private static var registered = false
     private static var cache: [String: NSFont] = [:]
@@ -69,10 +69,11 @@ enum Typeface {
         if let cached = cache[key] { return cached }
         var variations: [Int: CGFloat] = [wght: weight]
         if opticalSize { variations[opsz] = min(96, max(12, size)) }
-        let descriptor = CTFontDescriptorCreateWithAttributes([
-            kCTFontFamilyNameAttribute: family,
-            kCTFontVariationAttribute: variations as CFDictionary,
-        ] as CFDictionary)
+        let descriptor = CTFontDescriptorCreateWithAttributes(
+            [
+                kCTFontFamilyNameAttribute: family,
+                kCTFontVariationAttribute: variations as CFDictionary,
+            ] as CFDictionary)
         let ct = CTFontCreateWithFontDescriptor(descriptor, size, nil)
         let resolved = CTFontCopyFamilyName(ct) as String
         guard resolved == family else { return nil }
@@ -92,17 +93,17 @@ enum Typeface {
 
 /// The type scale from kit.css, with the Quiet overrides.
 enum TextStyle {
-    case display      // "What do you need?" 28 Bricolage 600
-    case title        // pane titles, 20
-    case heading      // item card title, 16
-    case cardTitle    // onboarding steps, 19
-    case captureInput // 17 Bricolage 500
-    case body         // 13
+    case display  // "What do you need?" 28 Bricolage 600
+    case title  // pane titles, 20
+    case heading  // item card title, 16
+    case cardTitle  // onboarding steps, 19
+    case captureInput  // 17 Bricolage 500
+    case body  // 13
     case bodyMedium
-    case bodyLarge    // 14, answers
-    case secondary    // 12
-    case label        // 11.5 medium, tertiary colour
-    case small        // 11
+    case bodyLarge  // 14, answers
+    case secondary  // 12
+    case label  // 11.5 medium, tertiary colour
+    case small  // 11
 
     var font: Font {
         switch self {

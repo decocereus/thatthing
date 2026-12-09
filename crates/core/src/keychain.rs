@@ -9,14 +9,14 @@
 //!
 //! Every other platform uses the disabled store.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use engram_protocol::EngramConfig;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::expand_tilde;
-use crate::fs_util::{atomic_write, FileLock, SymlinkPolicy};
+use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
 
 /// Environment variable that selects the secret store (see the module docs).
 pub const KEYCHAIN_BACKEND_ENV: &str = "ENGRAM_KEYCHAIN_BACKEND";
@@ -54,7 +54,11 @@ impl SecretStore {
         };
         if let Some(path) = value.strip_prefix("file:") {
             let path = path.trim();
-            return if path.is_empty() { Self::Disabled } else { Self::File(expand_tilde(path)) };
+            return if path.is_empty() {
+                Self::Disabled
+            } else {
+                Self::File(expand_tilde(path))
+            };
         }
         match value.to_ascii_lowercase().as_str() {
             "keychain" | "macos" | "default" => Self::platform_default(),
@@ -64,7 +68,11 @@ impl SecretStore {
 
     /// The macOS Keychain on macOS, else no store.
     pub fn platform_default() -> Self {
-        if cfg!(target_os = "macos") { Self::MacKeychain } else { Self::Disabled }
+        if cfg!(target_os = "macos") {
+            Self::MacKeychain
+        } else {
+            Self::Disabled
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -142,7 +150,9 @@ impl SecretStore {
             .vault_id
             .as_deref()
             .and_then(|vault| self.load_sync_token(vault, &cfg.device_id).ok().flatten());
-        stored.or_else(|| cfg.sync.auth_token.clone()).filter(|t| !t.trim().is_empty())
+        stored
+            .or_else(|| cfg.sync.auth_token.clone())
+            .filter(|t| !t.trim().is_empty())
     }
 }
 
@@ -159,7 +169,10 @@ pub fn sync_account(vault_id: &str, device_id: &str) -> Result<String> {
         if part.len() > MAX_ACCOUNT_PART_BYTES {
             bail!("sync {what} is too long");
         }
-        if part.chars().any(|c| c.is_control() || matches!(c, ':' | '"' | '\'' | '\\' | '`')) {
+        if part
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ':' | '"' | '\'' | '\\' | '`'))
+        {
             bail!("sync {what} contains characters the Keychain account cannot hold");
         }
     }
@@ -172,15 +185,24 @@ fn check_token(token: &str) -> Result<()> {
     if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
         bail!("sync token is empty or too long");
     }
-    if token.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | '`')) {
+    if token
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | '`'))
+    {
         bail!("sync token contains characters the Keychain cannot hold");
     }
     Ok(())
 }
 
 fn lock_file_store(path: &Path) -> Result<FileLock> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("secrets");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secrets");
     FileLock::acquire(&parent.join(format!(".{name}.lock")))
 }
 
@@ -191,7 +213,8 @@ fn file_key(account: &str) -> String {
 fn read_file_store(path: &Path) -> Result<BTreeMap<String, String>> {
     match fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(BTreeMap::new()),
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("secret file {} is not valid JSON", path.display())),
+        Ok(text) => serde_json::from_str(&text)
+            .with_context(|| format!("secret file {} is not valid JSON", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e).with_context(|| format!("failed to read secret file {}", path.display())),
     }
@@ -206,7 +229,7 @@ fn write_file_store(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
 /// `/usr/bin/security` calls. The token only ever travels on stdin or stdout, never in argv.
 mod mac {
     use super::{MAX_SECURITY_CMD_BYTES, SYNC_TOKEN_SERVICE};
-    use anyhow::{anyhow, bail, Context, Result};
+    use anyhow::{Context, Result, anyhow, bail};
     use std::io::{Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
@@ -251,18 +274,35 @@ mod mac {
         }
         let child = Command::new(SECURITY)
             .args(args)
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("could not run /usr/bin/security")?;
         let mut guard = ChildGuard(Some(child));
         if let Some(input) = stdin {
-            let mut pipe = guard.get_mut().stdin.take().context("security has no stdin")?;
-            pipe.write_all(input.as_bytes()).context("could not talk to /usr/bin/security")?;
+            let mut pipe = guard
+                .get_mut()
+                .stdin
+                .take()
+                .context("security has no stdin")?;
+            pipe.write_all(input.as_bytes())
+                .context("could not talk to /usr/bin/security")?;
         }
-        let stdout = guard.get_mut().stdout.take().context("security has no stdout")?;
-        let stderr = guard.get_mut().stderr.take().context("security has no stderr")?;
+        let stdout = guard
+            .get_mut()
+            .stdout
+            .take()
+            .context("security has no stdout")?;
+        let stderr = guard
+            .get_mut()
+            .stderr
+            .take()
+            .context("security has no stderr")?;
         let out_reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stdout.take(16 * 1024).read_to_end(&mut buf);
@@ -275,7 +315,11 @@ mod mac {
         });
         let started = Instant::now();
         let status = loop {
-            if let Some(status) = guard.get_mut().try_wait().context("could not wait for /usr/bin/security")? {
+            if let Some(status) = guard
+                .get_mut()
+                .try_wait()
+                .context("could not wait for /usr/bin/security")?
+            {
                 guard.disarm();
                 break status;
             }
@@ -283,13 +327,20 @@ mod mac {
                 drop(guard);
                 let _ = out_reader.join();
                 let _ = err_reader.join();
-                return Err(anyhow!("the Keychain did not answer within {}s", TIMEOUT.as_secs()));
+                return Err(anyhow!(
+                    "the Keychain did not answer within {}s",
+                    TIMEOUT.as_secs()
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
         let stdout = out_reader.join().unwrap_or_default();
         let had_stderr = err_reader.join().unwrap_or(false);
-        Ok(Ran { code: status.code(), stdout, had_stderr })
+        Ok(Ran {
+            code: status.code(),
+            stdout,
+            had_stderr,
+        })
     }
 
     pub(super) fn store(account: &str, token: &str) -> Result<bool> {
@@ -303,7 +354,10 @@ mod mac {
         let ran = run(&["-i"], Some(&command))?;
         // `/usr/bin/security -i` can exit 0 even when a piped subcommand fails (reporting on stderr).
         if ran.code != Some(0) || ran.had_stderr {
-            bail!("the Keychain refused the sync token (security exit {:?})", ran.code);
+            bail!(
+                "the Keychain refused the sync token (security exit {:?})",
+                ran.code
+            );
         }
         if !exists(account)? {
             bail!("the Keychain did not keep the sync token");
@@ -312,20 +366,42 @@ mod mac {
     }
 
     pub(super) fn load(account: &str) -> Result<Option<String>> {
-        let ran = run(&["find-generic-password", "-s", SYNC_TOKEN_SERVICE, "-a", account, "-w"], None)?;
+        let ran = run(
+            &[
+                "find-generic-password",
+                "-s",
+                SYNC_TOKEN_SERVICE,
+                "-a",
+                account,
+                "-w",
+            ],
+            None,
+        )?;
         match ran.code {
             Some(0) => {
-                let token = String::from_utf8(ran.stdout).map_err(|_| anyhow!("the Keychain returned a non-UTF-8 sync token"))?;
+                let token = String::from_utf8(ran.stdout)
+                    .map_err(|_| anyhow!("the Keychain returned a non-UTF-8 sync token"))?;
                 let token = token.trim_end_matches(['\n', '\r']).to_string();
                 Ok((!token.is_empty()).then_some(token))
             }
             Some(NOT_FOUND) => Ok(None),
-            code => bail!("could not read the sync token from the Keychain (security exit {code:?})"),
+            code => {
+                bail!("could not read the sync token from the Keychain (security exit {code:?})")
+            }
         }
     }
 
     pub(super) fn exists(account: &str) -> Result<bool> {
-        let ran = run(&["find-generic-password", "-s", SYNC_TOKEN_SERVICE, "-a", account], None)?;
+        let ran = run(
+            &[
+                "find-generic-password",
+                "-s",
+                SYNC_TOKEN_SERVICE,
+                "-a",
+                account,
+            ],
+            None,
+        )?;
         match ran.code {
             Some(0) => Ok(true),
             Some(NOT_FOUND) => Ok(false),
@@ -334,10 +410,21 @@ mod mac {
     }
 
     pub(super) fn delete(account: &str) -> Result<()> {
-        let ran = run(&["delete-generic-password", "-s", SYNC_TOKEN_SERVICE, "-a", account], None)?;
+        let ran = run(
+            &[
+                "delete-generic-password",
+                "-s",
+                SYNC_TOKEN_SERVICE,
+                "-a",
+                account,
+            ],
+            None,
+        )?;
         match ran.code {
             Some(0) | Some(NOT_FOUND) => Ok(()),
-            code => bail!("could not delete the sync token from the Keychain (security exit {code:?})"),
+            code => {
+                bail!("could not delete the sync token from the Keychain (security exit {code:?})")
+            }
         }
     }
 }
@@ -354,12 +441,25 @@ mod tests {
     #[test]
     fn backend_selection_from_env_values() {
         assert_eq!(SecretStore::parse(Some("none")), SecretStore::Disabled);
-        assert_eq!(SecretStore::parse(Some(" Disabled ")), SecretStore::Disabled);
-        assert_eq!(SecretStore::parse(Some("file:/tmp/x.json")), SecretStore::File("/tmp/x.json".into()));
+        assert_eq!(
+            SecretStore::parse(Some(" Disabled ")),
+            SecretStore::Disabled
+        );
+        assert_eq!(
+            SecretStore::parse(Some("file:/tmp/x.json")),
+            SecretStore::File("/tmp/x.json".into())
+        );
         assert_eq!(SecretStore::parse(Some("file:")), SecretStore::Disabled);
-        assert_eq!(SecretStore::parse(Some("bogus")), SecretStore::Disabled, "a typo never means the real Keychain");
+        assert_eq!(
+            SecretStore::parse(Some("bogus")),
+            SecretStore::Disabled,
+            "a typo never means the real Keychain"
+        );
         assert_eq!(SecretStore::parse(None), SecretStore::platform_default());
-        assert_eq!(SecretStore::parse(Some("")), SecretStore::platform_default());
+        assert_eq!(
+            SecretStore::parse(Some("")),
+            SecretStore::platform_default()
+        );
         #[cfg(target_os = "macos")]
         assert_eq!(SecretStore::platform_default(), SecretStore::MacKeychain);
         #[cfg(not(target_os = "macos"))]
@@ -369,7 +469,16 @@ mod tests {
     #[test]
     fn accounts_and_tokens_that_could_escape_quoting_are_rejected() {
         assert_eq!(sync_account(" v1 ", "dev").unwrap(), "v1:dev");
-        for (vault, device) in [("", "d"), ("v", " "), ("v:1", "d"), ("v", "d:1"), ("v\"x", "d"), ("v", "d\nadd-generic-password"), ("v\\", "d"), ("v'", "d")] {
+        for (vault, device) in [
+            ("", "d"),
+            ("v", " "),
+            ("v:1", "d"),
+            ("v", "d:1"),
+            ("v\"x", "d"),
+            ("v", "d\nadd-generic-password"),
+            ("v\\", "d"),
+            ("v'", "d"),
+        ] {
             assert!(sync_account(vault, device).is_err(), "{vault:?} {device:?}");
         }
         assert!(sync_account(&"v".repeat(MAX_ACCOUNT_PART_BYTES + 1), "d").is_err());
@@ -382,8 +491,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = file_store(&tmp);
         for bad in ["", "has space", "quote\"d", "new\nline", "back\\slash"] {
-            let err = store.store_sync_token("v", "d", bad).unwrap_err().to_string();
-            assert!(bad.is_empty() || !err.contains(bad), "errors never echo the token: {err}");
+            let err = store
+                .store_sync_token("v", "d", bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                bad.is_empty() || !err.contains(bad),
+                "errors never echo the token: {err}"
+            );
         }
         assert!(!tmp.path().join("keychain.json").exists());
     }
@@ -419,21 +534,49 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = file_store(&tmp);
         assert_eq!(store.load_sync_token("vault-1", "dev-a").unwrap(), None);
-        assert!(store.store_sync_token("vault-1", "dev-a", "eng_first").unwrap());
-        assert!(store.store_sync_token("vault-1", "dev-b", "eng_other").unwrap());
-        assert!(store.store_sync_token("vault-1", "dev-a", "eng_second").unwrap(), "replaces");
-        assert_eq!(store.load_sync_token("vault-1", "dev-a").unwrap().as_deref(), Some("eng_second"));
+        assert!(
+            store
+                .store_sync_token("vault-1", "dev-a", "eng_first")
+                .unwrap()
+        );
+        assert!(
+            store
+                .store_sync_token("vault-1", "dev-b", "eng_other")
+                .unwrap()
+        );
+        assert!(
+            store
+                .store_sync_token("vault-1", "dev-a", "eng_second")
+                .unwrap(),
+            "replaces"
+        );
+        assert_eq!(
+            store
+                .load_sync_token("vault-1", "dev-a")
+                .unwrap()
+                .as_deref(),
+            Some("eng_second")
+        );
         assert!(store.has_sync_token("vault-1", "dev-b").unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(tmp.path().join("keychain.json")).unwrap().permissions().mode();
+            let mode = fs::metadata(tmp.path().join("keychain.json"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         store.delete_sync_token("vault-1", "dev-a").unwrap();
         store.delete_sync_token("vault-1", "dev-a").unwrap();
         assert_eq!(store.load_sync_token("vault-1", "dev-a").unwrap(), None);
-        assert_eq!(store.load_sync_token("vault-1", "dev-b").unwrap().as_deref(), Some("eng_other"));
+        assert_eq!(
+            store
+                .load_sync_token("vault-1", "dev-b")
+                .unwrap()
+                .as_deref(),
+            Some("eng_other")
+        );
     }
 
     #[test]
@@ -441,13 +584,27 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = file_store(&tmp);
         let cfg = sync_cfg(Some("v1"), Some("eng_config"));
-        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_config"));
-        store.store_sync_token("v1", "dev-a", "eng_keychain").unwrap();
-        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_keychain"));
-        assert_eq!(SecretStore::Disabled.resolve_sync_token(&cfg).as_deref(), Some("eng_config"));
+        assert_eq!(
+            store.resolve_sync_token(&cfg).as_deref(),
+            Some("eng_config")
+        );
+        store
+            .store_sync_token("v1", "dev-a", "eng_keychain")
+            .unwrap();
+        assert_eq!(
+            store.resolve_sync_token(&cfg).as_deref(),
+            Some("eng_keychain")
+        );
+        assert_eq!(
+            SecretStore::Disabled.resolve_sync_token(&cfg).as_deref(),
+            Some("eng_config")
+        );
         assert_eq!(store.resolve_sync_token(&sync_cfg(None, None)), None);
         // An unreadable store still falls back to the config token.
         fs::write(tmp.path().join("keychain.json"), "not json").unwrap();
-        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_config"));
+        assert_eq!(
+            store.resolve_sync_token(&cfg).as_deref(),
+            Some("eng_config")
+        );
     }
 }

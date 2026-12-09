@@ -11,7 +11,7 @@ enum Diagnostics {
     static var logDirectory: URL {
         if let override = ProcessInfo.processInfo.environment["ENGRAM_LOG_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty
+            !override.isEmpty
         {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
@@ -113,8 +113,8 @@ enum Diagnostics {
     static func rotateIfOversized(_ url: URL, limit: UInt64 = maxLogBytes, incomingBytes: UInt64 = 0) {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? UInt64,
-              size >= limit || (size > 0 && incomingBytes > 0 && size + incomingBytes > limit)
+            let size = attrs[.size] as? UInt64,
+            size >= limit || (size > 0 && incomingBytes > 0 && size + incomingBytes > limit)
         else { return }
         let backup = url.appendingPathExtension("1")
         try? fm.removeItem(at: backup)

@@ -22,7 +22,7 @@ chmod +x "$APP_DIR/Contents/MacOS/EngramMac" "$APP_DIR/Contents/Resources/engram
 # Bundled typefaces (Geist, Bricolage Grotesque; SIL OFL). Typeface.swift registers them at launch.
 cp -R "$ROOT_DIR/apps/macos/Sources/EngramMac/Resources/Fonts" "$APP_DIR/Contents/Resources/Fonts"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat >"$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

@@ -34,10 +34,18 @@ struct ItemCard: View {
         .task(id: captureID) { await recordOpen() }
     }
 
-    private struct TaskKey: Equatable { let id: String?; let revision: Int }
+    private struct TaskKey: Equatable {
+        let id: String?
+        let revision: Int
+    }
 
     private func load() async {
-        guard let captureID else { item = nil; related = []; reads = nil; return }
+        guard let captureID else {
+            item = nil
+            related = []
+            reads = nil
+            return
+        }
         if let current = reads, current.captureID != captureID && !current.captureID.hasPrefix(captureID) {
             reads = nil
         }
@@ -104,12 +112,18 @@ struct ItemCard: View {
                 .textFieldStyle(.plain)
                 .textStyle(.heading)
                 .onSubmit { saveTitle(c) }
-                .onKeyPress(.escape) { editingTitle = false; return .handled }
+                .onKeyPress(.escape) {
+                    editingTitle = false
+                    return .handled
+                }
         } else {
             Text(c.displayTitle)
                 .textStyle(.heading)
                 .fixedSize(horizontal: false, vertical: true)
-                .onTapGesture(count: 2) { titleDraft = c.title; editingTitle = true }
+                .onTapGesture(count: 2) {
+                    titleDraft = c.title
+                    editingTitle = true
+                }
                 .help("Double-click to rename")
         }
     }
@@ -124,11 +138,19 @@ struct ItemCard: View {
     // MARK: Why you saved it
 
     private func whyBlock(_ c: CaptureFrontmatter) -> some View {
-        Block(title: "Why you saved it", action: editingWhy ? nil : (Icon.edit, "Edit", {
-            whyDraft = c.intent
-            editingWhy = true
-            DispatchQueue.main.async { whyFocused = true }
-        })) {
+        Block(
+            title: "Why you saved it",
+            action: editingWhy
+                ? nil
+                : (
+                    Icon.edit, "Edit",
+                    {
+                        whyDraft = c.intent
+                        editingWhy = true
+                        DispatchQueue.main.async { whyFocused = true }
+                    }
+                )
+        ) {
             if editingWhy {
                 VStack(alignment: .trailing, spacing: 8) {
                     TextField("Why this matters, in your words", text: $whyDraft, axis: .vertical)
@@ -138,7 +160,10 @@ struct ItemCard: View {
                         .focused($whyFocused)
                         .padding(8)
                         .ringed(Palette.panel, radius: Radius.control, ring: Palette.line2)
-                        .onKeyPress(.escape) { editingWhy = false; return .handled }
+                        .onKeyPress(.escape) {
+                            editingWhy = false
+                            return .handled
+                        }
                     HStack(spacing: 6) {
                         Button("Cancel") { editingWhy = false }.buttonStyle(.outlineSmall)
                         Button("Save") { saveWhy(c) }.buttonStyle(.primarySmall).keyboardShortcut(.return, modifiers: .command)
@@ -207,7 +232,9 @@ struct ItemCard: View {
                     HStack(spacing: 9) {
                         Dot(color: event.agent ? Palette.accent : Palette.text3)
                         if let url = event.url {
-                            Button { NSWorkspace.shared.open(url) } label: {
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
                                 Text(event.text).textStyle(.secondary, event.agent ? Palette.accent : Palette.text2)
                             }
                             .buttonStyle(PlainPressStyle())
@@ -221,13 +248,20 @@ struct ItemCard: View {
         }
     }
 
-    private struct Activity { let text: String; let agent: Bool; var url: URL? = nil }
+    private struct Activity {
+        let text: String
+        let agent: Bool
+        var url: URL? = nil
+    }
 
     /// Built from hand-offs, agent reads and how Engram filed it. Times exist only for hand-offs.
     private func activity(_ c: CaptureFrontmatter) -> [Activity] {
         var out: [Activity] = []
         for h in c.handoffs.sorted(by: { $0.startedAt > $1.startedAt }) {
-            out.append(Activity(text: "Handed to \(HandoffTarget.named(h.harness)), \(When.long(h.startedAt).lowercased())", agent: true, url: h.threadURL.flatMap(URL.init(string:))))
+            out.append(
+                Activity(
+                    text: "Handed to \(HandoffTarget.named(h.harness)), \(When.long(h.startedAt).lowercased())", agent: true,
+                    url: h.threadURL.flatMap(URL.init(string:))))
         }
         let matchingReads = reads?.captureID == c.id ? reads : nil
         let agentReads = matchingReads?.agentReads ?? 0
@@ -282,7 +316,9 @@ private struct SourceButton: View {
     let url: URL
 
     var body: some View {
-        Button { NSWorkspace.shared.open(url) } label: {
+        Button {
+            NSWorkspace.shared.open(url)
+        } label: {
             HStack(spacing: 7) {
                 IconView(link.icon, size: 14)
                 Text(link.label)
@@ -318,12 +354,16 @@ private struct Thumbnail: View {
             .animation(Motion.shift, value: hovering)
 
         if let source {
-            Button { NSWorkspace.shared.open(source) } label: { image }
-                .buttonStyle(PlainPressStyle())
-                .onHover { hovering = $0 }
-                .pointingHandCursor()
-                .help(help)
-                .accessibilityLabel(Text(help))
+            Button {
+                NSWorkspace.shared.open(source)
+            } label: {
+                image
+            }
+            .buttonStyle(PlainPressStyle())
+            .onHover { hovering = $0 }
+            .pointingHandCursor()
+            .help(help)
+            .accessibilityLabel(Text(help))
         } else {
             image
         }
@@ -359,9 +399,9 @@ private struct PlayTriangle: Shape {
     }
 }
 
-private extension View {
+extension View {
     /// The pointing hand over something that opens a link. `.pointerStyle(.link)` needs macOS 15.
-    func pointingHandCursor() -> some View {
+    fileprivate func pointingHandCursor() -> some View {
         modifier(PointingHandCursor())
     }
 }
@@ -372,10 +412,21 @@ private struct PointingHandCursor: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onHover { inside in
-                if inside, !pushed { NSCursor.pointingHand.push(); pushed = true }
-                if !inside, pushed { NSCursor.pop(); pushed = false }
+                if inside, !pushed {
+                    NSCursor.pointingHand.push()
+                    pushed = true
+                }
+                if !inside, pushed {
+                    NSCursor.pop()
+                    pushed = false
+                }
             }
-            .onDisappear { if pushed { NSCursor.pop(); pushed = false } }
+            .onDisappear {
+                if pushed {
+                    NSCursor.pop()
+                    pushed = false
+                }
+            }
     }
 }
 
@@ -469,7 +520,9 @@ private struct LinkPicker: View {
                 .padding(8)
                 .ringed(Palette.panel, radius: Radius.control, ring: Palette.line2)
             ForEach(hits.filter { $0.id != excluding }.prefix(6)) { hit in
-                Button { pick(hit.id) } label: {
+                Button {
+                    pick(hit.id)
+                } label: {
                     HStack(spacing: 8) {
                         KindIcon(kind: LibraryKind(type: hit.type), size: 14)
                         Text(hit.displayTitle).textStyle(.secondary).lineLimit(1)

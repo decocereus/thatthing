@@ -9,9 +9,9 @@ pub(crate) mod sync;
 
 use crate::state::{ApiError, DaemonState};
 use axum::{
+    Json,
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    Json,
 };
 use engram_index::CaptureFilter;
 use engram_protocol::PaginatedResponse;
@@ -57,13 +57,19 @@ impl SearchParams {
     pub(crate) fn filter(&self) -> CaptureFilter {
         CaptureFilter {
             space: self.space.clone().filter(|s| !s.is_empty() && s != "all"),
-            capture_type: self.capture_type.clone().filter(|s| !s.is_empty() && s != "all"),
+            capture_type: self
+                .capture_type
+                .clone()
+                .filter(|s| !s.is_empty() && s != "all"),
             pinned_only: self.pinned,
             include_archived: self.include_archived,
             limit: self.limit,
             pinned_first: self.sort.as_deref() == Some("pinned"),
             group_prefix: self.group.clone().filter(|s| !s.is_empty()),
-            media_category: self.media_category.clone().filter(|s| !s.is_empty() && s != "all"),
+            media_category: self
+                .media_category
+                .clone()
+                .filter(|s| !s.is_empty() && s != "all"),
         }
     }
 }

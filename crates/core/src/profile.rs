@@ -7,8 +7,8 @@
 
 use crate::captures::count_words;
 use crate::config::VaultPaths;
-use crate::fs_util::{atomic_write, FileLock, SymlinkPolicy};
-use anyhow::{bail, Context, Result};
+use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -104,7 +104,10 @@ pub fn load_profile(paths: &VaultPaths) -> Result<ProfileSnapshot> {
         }
     };
     if !meta.file_type().is_file() {
-        bail!("refusing non-regular profile file {}", paths.profile_file.display());
+        bail!(
+            "refusing non-regular profile file {}",
+            paths.profile_file.display()
+        );
     }
     let mut file = opts
         .open(&paths.profile_file)
@@ -113,7 +116,10 @@ pub fn load_profile(paths: &VaultPaths) -> Result<ProfileSnapshot> {
         .metadata()
         .with_context(|| format!("failed to stat {}", paths.profile_file.display()))?;
     if !fd_meta.file_type().is_file() {
-        bail!("refusing non-regular profile file {}", paths.profile_file.display());
+        bail!(
+            "refusing non-regular profile file {}",
+            paths.profile_file.display()
+        );
     }
     if fd_meta.len() as usize > MAX_PROFILE_BYTES {
         bail!("profile.md exceeds the {} byte limit", MAX_PROFILE_BYTES);
@@ -162,7 +168,10 @@ pub fn save_profile_checked(
             return Ok(ProfileWriteOutcome::Conflict { current });
         }
     }
-    Ok(ProfileWriteOutcome::Saved(save_profile_locked(paths, raw_content)?))
+    Ok(ProfileWriteOutcome::Saved(save_profile_locked(
+        paths,
+        raw_content,
+    )?))
 }
 
 /// Append one concise bullet entry under `## <section>` (creating the section if absent) under
@@ -172,10 +181,7 @@ pub fn append_profile_section(
     section: &str,
     entry: &str,
 ) -> Result<ProfileSnapshot> {
-    let section = section
-        .trim()
-        .trim_start_matches('#')
-        .trim();
+    let section = section.trim().trim_start_matches('#').trim();
     if section.is_empty()
         || section.contains('\n')
         || section.contains('\r')
@@ -228,7 +234,10 @@ fn save_profile_locked(paths: &VaultPaths, raw_content: &str) -> Result<ProfileS
 
     let normalized = format!("{}\n", trimmed.trim_end());
     if normalized.len() > MAX_PROFILE_BYTES {
-        bail!("profile content exceeds the {} byte limit", MAX_PROFILE_BYTES);
+        bail!(
+            "profile content exceeds the {} byte limit",
+            MAX_PROFILE_BYTES
+        );
     }
 
     atomic_write(
@@ -269,13 +278,15 @@ fn snapshot_from_content(
 
 fn is_h2_matching(line: &str, target_lower: &str) -> bool {
     let t = line.trim();
-    t.strip_prefix("##")
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim().to_ascii_lowercase() == target_lower)
+    t.strip_prefix("##").is_some_and(|rest| {
+        rest.starts_with(char::is_whitespace) && rest.trim().to_ascii_lowercase() == target_lower
+    })
 }
 
 fn is_heading_h1_or_h2(line: &str) -> bool {
     let t = line.trim_start();
-    t.strip_prefix("##").or_else(|| t.strip_prefix('#'))
+    t.strip_prefix("##")
+        .or_else(|| t.strip_prefix('#'))
         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
@@ -324,7 +335,8 @@ fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
     }
 
     // Replace a lone template placeholder bullet (`-` / `- `) rather than leaving it empty.
-    let replace_placeholder = insert_at == start + 2 && matches!(lines[start + 1].trim(), "-" | "*");
+    let replace_placeholder =
+        insert_at == start + 2 && matches!(lines[start + 1].trim(), "-" | "*");
 
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
     if replace_placeholder {
@@ -373,14 +385,22 @@ mod tests {
         assert!(saved.word_count >= 8);
 
         // Append under existing section (case-insensitive) and under a new section.
-        let appended = append_profile_section(&paths, "focus & projects", "Dogfooding macOS app").unwrap();
+        let appended =
+            append_profile_section(&paths, "focus & projects", "Dogfooding macOS app").unwrap();
         assert!(
-            appended.content.contains("- Building Engram\n- Dogfooding macOS app\n\n## Communication"),
+            appended
+                .content
+                .contains("- Building Engram\n- Dogfooding macOS app\n\n## Communication"),
             "{}",
             appended.content
         );
-        let added = append_profile_section(&paths, "Tools & Taste", "Prefers Rust and SwiftUI").unwrap();
-        assert!(added.content.contains("## Tools & Taste\n- Prefers Rust and SwiftUI"));
+        let added =
+            append_profile_section(&paths, "Tools & Taste", "Prefers Rust and SwiftUI").unwrap();
+        assert!(
+            added
+                .content
+                .contains("## Tools & Taste\n- Prefers Rust and SwiftUI")
+        );
 
         // Blank content clears profile.md cleanly.
         let cleared = save_profile(&paths, "   \n").unwrap();
@@ -398,7 +418,9 @@ mod tests {
         assert!(save_profile(&paths, &huge).is_err());
 
         // Single-line entry guard prevents injecting new Markdown headings via append_section.
-        assert!(append_profile_section(&paths, "Focus & Projects", "ok\n## Injected\n- bad").is_err());
+        assert!(
+            append_profile_section(&paths, "Focus & Projects", "ok\n## Injected\n- bad").is_err()
+        );
 
         // Optimistic concurrency check detects stale updated_at.
         let first = save_profile(&paths, "# About Me\n- v1").unwrap();
