@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Website
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: apps/web/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - run: pnpm --dir apps/web install --frozen-lockfile --prefer-offline
+      - run: ./scripts/check.sh --lint-web
+      - run: pnpm --dir apps/web exec astro build
+
+  scripts:
+    name: Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      RUFF: 0.15.7
+      ACTIONLINT: 1.7.12
+      SHELLCHECK: 0.12.0
+      SHFMT: 3.15.0
+    steps:
+      - uses: actions/checkout@v7
+      - id: linters
+        uses: actions/cache@v6
+        with:
+          path: ~/linters
+          key: linters-ruff${{ env.RUFF }}-actionlint${{ env.ACTIONLINT }}-shellcheck${{ env.SHELLCHECK }}-shfmt${{ env.SHFMT }}
+      - name: Download linters
+        if: steps.linters.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/linters
+          curl -fsSL "https://github.com/astral-sh/ruff/releases/download/$RUFF/ruff-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz --strip-components=1 -C ~/linters ruff-x86_64-unknown-linux-gnu/ruff
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT/actionlint_${ACTIONLINT}_linux_amd64.tar.gz" \
+            | tar -xz -C ~/linters actionlint
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v$SHELLCHECK/shellcheck-v$SHELLCHECK.linux.x86_64.tar.xz" \
+            | tar -xJ --strip-components=1 -C ~/linters "shellcheck-v$SHELLCHECK/shellcheck"
+          curl -fsSL -o ~/linters/shfmt "https://github.com/mvdan/sh/releases/download/v$SHFMT/shfmt_v${SHFMT}_linux_amd64"
+          chmod +x ~/linters/shfmt
+      - run: echo "$HOME/linters" >> "$GITHUB_PATH"
+      - run: ./scripts/check.sh --lint-scripts
+      - run: python3 evals/profile-interview/eval.py --mode fixture

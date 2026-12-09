@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+ZERO_SHA="0000000000000000000000000000000000000000"
+SYNC_PATHS=(
+    crates/sync/src/lib.rs
+    crates/server/src/lib.rs
+    crates/server/src/store.rs
+    crates/protocol/src/lib.rs
+    .agents/skills/verify-engram-sync-formal
+)
+
+head_sha="$(git rev-parse HEAD)"
+changed_files=""
+checked=false
+
+while read -r local_ref local_sha _remote_ref remote_sha; do
+    [[ "$local_sha" == "$ZERO_SHA" || "$local_ref" == refs/tags/* ]] && continue
+    if [[ "$local_sha" != "$head_sha" ]]; then
+        echo "[pre-push] $local_ref is not the checked-out commit; check it out and push again, or use --no-verify." >&2
+        exit 1
+    fi
+    if [[ "$remote_sha" == "$ZERO_SHA" ]] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+        base="$(git merge-base "$local_sha" origin/main 2>/dev/null || git rev-list --max-parents=0 "$local_sha" | tail -1)"
+    else
+        base="$remote_sha"
+    fi
+    changed_files+="$(git diff --name-only "$base" "$local_sha")"$'\n'
+    checked=true
+done
+
+[[ "$checked" == true ]] || exit 0
+
+if [[ -n "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=no)" ]]; then
+    echo "[pre-push] The working tree has uncommitted changes, so the checks would not test what you push." >&2
+    echo "[pre-push] Commit or stash them and push again, or use --no-verify." >&2
+    exit 1
+fi
+
+"$ROOT_DIR/scripts/check.sh" --all
+
+for path in "${SYNC_PATHS[@]}"; do
+    if grep -q "^$path" <<<"$changed_files"; then
+        echo "==> [pre-push] sync code changed; running the TLA+ sync model"
+        tlc_out="$(mktemp -d "${TMPDIR:-/tmp}/engram-tlc.XXXXXX")"
+        if ! TLC_OUT="$tlc_out" "$ROOT_DIR/.agents/skills/verify-engram-sync-formal/run-tlc.sh"; then
+            echo "[pre-push] TLA+ sync model failed; traces are in $tlc_out" >&2
+            exit 1
+        fi
+        rm -rf "$tlc_out"
+        break
+    fi
+done

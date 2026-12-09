@@ -1,0 +1,19 @@
+root = true
+
+[*]
+end_of_line = lf
+insert_final_newline = true
+charset = utf-8
+
+[*.{py,rs,swift}]
+indent_style = space
+indent_size = 4
+
+[{*.sh,pre-push}]
+indent_style = space
+indent_size = 4
+switch_case_indent = true
+
+[*.{astro,ts,js,mjs,json,css,yml,yaml}]
+indent_style = space
+indent_size = 2

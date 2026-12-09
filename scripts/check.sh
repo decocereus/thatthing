@@ -1,72 +1,154 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Unified local verification command for Engram.
-# Usage:
-#   ./scripts/check.sh            # Run macOS lint + invariants + Swift tests (plus Rust tests if --all or crates/ dirty)
-#   ./scripts/check.sh --macos    # macOS SwiftLint + semantic invariants + Swift tests only
-#   ./scripts/check.sh --rust     # Rust workspace tests only
-#   ./scripts/check.sh --all      # Both macOS and Rust suites
-
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-MODE="${1:-auto}"
+RUFF_VERSION="0.15.7"
+SHELL_SCRIPTS=(
+    "$ROOT_DIR"/scripts/*.sh
+    "$ROOT_DIR"/scripts/pre-push
+    "$ROOT_DIR"/.agents/skills/verify-engram/scripts/*.sh
+    "$ROOT_DIR"/.agents/skills/verify-engram-sync-formal/run-tlc.sh
+)
+PYTHON_PATHS=("$ROOT_DIR/scripts" "$ROOT_DIR/evals")
+
+require() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "[$1] missing; install it with: $2" >&2
+        exit 127
+    fi
+}
+
+run_ruff() {
+    if command -v ruff >/dev/null 2>&1 && [[ "$(ruff --version)" == "ruff $RUFF_VERSION" ]]; then
+        ruff "$@"
+    else
+        require uvx "brew install uv"
+        uvx "ruff@$RUFF_VERSION" "$@"
+    fi
+}
 
 run_macos() {
     echo "==> [macos] SwiftLint (correctness + Engram custom rules)"
-    if command -v swiftlint >/dev/null 2>&1; then
-        swiftlint lint \
-            --config "$ROOT_DIR/apps/macos/.swiftlint.yml" \
-            --strict \
-            --quiet \
-            "$ROOT_DIR/apps/macos/Sources" \
-            "$ROOT_DIR/apps/macos/Tests"
-        echo "[swiftlint] OK"
-    else
-        echo "[swiftlint] WARN: swiftlint not installed; install with 'brew install swiftlint' to enforce Swift rules" >&2
-    fi
+    require swiftlint "brew install swiftlint"
+    swiftlint lint \
+        --config "$ROOT_DIR/apps/macos/.swiftlint.yml" \
+        --strict \
+        --quiet \
+        "$ROOT_DIR/apps/macos/Sources" \
+        "$ROOT_DIR/apps/macos/Tests"
+    echo "[swiftlint] OK"
 
     echo "==> [macos] Engram semantic invariants (scripts/lint-macos.py)"
     python3 "$ROOT_DIR/scripts/lint-macos.py"
 
     echo "==> [macos] Swift unit & headless UI tests"
-    if command -v xcrun >/dev/null 2>&1; then
-        (cd "$ROOT_DIR/apps/macos" && xcrun swift test)
-    else
-        (cd "$ROOT_DIR/apps/macos" && swift test)
-    fi
+    (cd "$ROOT_DIR/apps/macos" && xcrun swift test)
 }
 
 run_rust() {
     echo "==> [rust] cargo test --workspace --all-targets"
-    (cd "$ROOT_DIR" && ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets)
+    (cd "$ROOT_DIR" && ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets --locked)
 }
 
-case "$MODE" in
-    --macos)
-        run_macos
-        ;;
-    --rust)
+lint_rust() {
+    echo "==> [lint-rust] rustfmt + clippy"
+    (cd "$ROOT_DIR" && cargo fmt --all --check)
+    (cd "$ROOT_DIR" && ENGRAM_KEYCHAIN_BACKEND=none cargo clippy --workspace --all-targets --locked -- -D warnings)
+}
+
+lint_swift() {
+    echo "==> [lint-swift] swift-format"
+    (cd "$ROOT_DIR/apps/macos" && xcrun swift-format lint --strict --recursive --parallel Sources Tests Package.swift)
+}
+
+lint_web() {
+    echo "==> [lint-web] prettier + astro check"
+    require pnpm "brew install pnpm"
+    pnpm --dir "$ROOT_DIR/apps/web" exec prettier --check .
+    pnpm --dir "$ROOT_DIR/apps/web" exec astro check
+}
+
+lint_scripts() {
+    echo "==> [lint-scripts] ruff + shellcheck + shfmt + actionlint"
+    run_ruff format --check "${PYTHON_PATHS[@]}"
+    run_ruff check "${PYTHON_PATHS[@]}"
+    require shellcheck "brew install shellcheck"
+    require shfmt "brew install shfmt"
+    shellcheck "${SHELL_SCRIPTS[@]}"
+    shfmt --diff "${SHELL_SCRIPTS[@]}"
+    require actionlint "brew install actionlint"
+    (cd "$ROOT_DIR" && actionlint)
+}
+
+lint_all() {
+    lint_rust
+    lint_swift
+    lint_web
+    lint_scripts
+}
+
+fmt_all() {
+    echo "==> [fmt] applying every formatter"
+    (cd "$ROOT_DIR" && cargo fmt --all)
+    (cd "$ROOT_DIR/apps/macos" && xcrun swift-format format --in-place --recursive --parallel Sources Tests Package.swift)
+    pnpm --dir "$ROOT_DIR/apps/web" exec prettier --write .
+    run_ruff format "${PYTHON_PATHS[@]}"
+    shfmt --write "${SHELL_SCRIPTS[@]}"
+}
+
+usage() {
+    cat <<'USAGE'
+Usage: ./scripts/check.sh [mode...]
+
+  (no mode)       macOS lint, invariants and Swift tests, plus Rust tests if crates/ is dirty
+  --macos         macOS SwiftLint, invariants and Swift tests
+  --rust          Rust workspace tests
+  --lint          every formatter check and linter below
+  --lint-rust     rustfmt --check and clippy -D warnings
+  --lint-swift    swift-format lint --strict
+  --lint-web      prettier --check and astro check
+  --lint-scripts  ruff, shellcheck, shfmt and actionlint
+  --all           --lint, --macos and --rust
+  --fmt           apply every formatter in place
+USAGE
+}
+
+if [[ $# -eq 0 ]]; then
+    run_macos
+    if [[ -n "$(git -C "$ROOT_DIR" status --porcelain crates/ Cargo.toml 2>/dev/null)" ]]; then
+        echo "==> [auto] Detected Rust changes; also running Rust workspace tests..."
         run_rust
-        ;;
-    --all)
-        run_macos
-        run_rust
-        ;;
-    auto)
-        run_macos
-        if git -C "$ROOT_DIR" status --porcelain crates/ Cargo.toml 2>/dev/null | grep -q .; then
-            echo "==> [auto] Detected Rust changes; also running Rust workspace tests..."
+    fi
+fi
+
+for mode in "$@"; do
+    case "$mode" in
+        --macos) run_macos ;;
+        --rust) run_rust ;;
+        --lint) lint_all ;;
+        --lint-rust) lint_rust ;;
+        --lint-swift) lint_swift ;;
+        --lint-web) lint_web ;;
+        --lint-scripts) lint_scripts ;;
+        --all)
+            lint_all
+            run_macos
             run_rust
-        fi
-        ;;
-    -h|--help)
-        sed -n '4,10p' "$0"
-        exit 0
-        ;;
-    *)
-        echo "Unknown mode: $MODE (expected --macos | --rust | --all)" >&2
-        exit 2
-        ;;
-esac
+            ;;
+        --fmt)
+            fmt_all
+            exit 0
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown mode: $mode" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
 
 echo "==> All checks PASSED"
