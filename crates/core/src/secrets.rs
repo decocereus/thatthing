@@ -1,14 +1,11 @@
 use engram_protocol::{McpServerDef, McpTransport};
 use std::collections::BTreeMap;
 
-/// Returns `true` if `val` is a single `${...}` placeholder with no surrounding secret payload.
 fn is_single_placeholder(val: &str) -> bool {
     let v = val.trim();
     v.starts_with("${") && v.ends_with('}') && !v[2..v.len() - 1].contains('}')
 }
 
-/// Heuristic check for whether an env var or header name likely holds a secret.
-/// Splits on `_`/`-`/`.`/whitespace so `PAT` does not false-positive on `PATH` or `PYTHONPATH`.
 pub fn is_secret_key_name(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper
@@ -52,7 +49,6 @@ fn token_looks_secret(t: &str) -> bool {
         || t.starts_with("eyJ")
 }
 
-/// Heuristic check for whether a value itself looks like a raw credential.
 pub fn looks_like_secret_value(val: &str) -> bool {
     let v = val.trim();
     if v.is_empty() || is_single_placeholder(v) {
@@ -65,7 +61,11 @@ pub fn looks_like_secret_value(val: &str) -> bool {
     v.split_whitespace().any(token_looks_secret)
 }
 
-fn scrub_map_in_place(server_name: &str, map: &mut BTreeMap<String, String>, scrubbed: &mut Vec<String>) {
+fn scrub_map_in_place(
+    server_name: &str,
+    map: &mut BTreeMap<String, String>,
+    scrubbed: &mut Vec<String>,
+) {
     let server_ident = sanitize_env_ident(server_name);
     for (k, v) in map.iter_mut() {
         if (is_secret_key_name(k) || looks_like_secret_value(v)) && !is_single_placeholder(v) {
@@ -78,11 +78,16 @@ fn scrub_map_in_place(server_name: &str, map: &mut BTreeMap<String, String>, scr
 
 fn sanitize_env_ident(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
-/// Scrub secrets from an MCP server definition so it can be safely stored & synced.
 pub fn scrub_mcp_server(mut def: McpServerDef) -> McpServerDef {
     let mut scrubbed = std::mem::take(&mut def.scrubbed_secrets);
     match &mut def.transport {
@@ -95,13 +100,17 @@ pub fn scrub_mcp_server(mut def: McpServerDef) -> McpServerDef {
                     && !is_single_placeholder(val)
                 {
                     let flag_owned = flag.to_string();
-                    let next = format!("{flag_owned}=${{SECRET:{}}}", sanitize_env_ident(&flag_owned));
+                    let next = format!(
+                        "{flag_owned}=${{SECRET:{}}}",
+                        sanitize_env_ident(&flag_owned)
+                    );
                     *arg = next;
                     scrubbed.push(flag_owned);
                     prev_secret_flag = false;
                     continue;
                 }
-                if (prev_secret_flag || looks_like_secret_value(arg)) && !is_single_placeholder(arg) {
+                if (prev_secret_flag || looks_like_secret_value(arg)) && !is_single_placeholder(arg)
+                {
                     *arg = "${SECRET:ARG}".into();
                     scrubbed.push("args".into());
                     prev_secret_flag = false;
@@ -122,7 +131,9 @@ pub fn scrub_mcp_server(mut def: McpServerDef) -> McpServerDef {
                 let pairs: Vec<(String, String)> = parsed
                     .query_pairs()
                     .map(|(k, v)| {
-                        if (is_secret_key_name(&k) || looks_like_secret_value(&v)) && !is_single_placeholder(&v) {
+                        if (is_secret_key_name(&k) || looks_like_secret_value(&v))
+                            && !is_single_placeholder(&v)
+                        {
                             changed = true;
                             let ident = sanitize_env_ident(&k);
                             let key_owned = k.into_owned();
@@ -179,7 +190,9 @@ mod tests {
             scrubbed_secrets: vec![],
         };
         let scrubbed = scrub_mcp_server(def);
-        let McpTransport::Stdio { env, args, .. } = scrubbed.transport else { panic!() };
+        let McpTransport::Stdio { env, args, .. } = scrubbed.transport else {
+            panic!()
+        };
         assert_eq!(env["PATH"], "/opt/homebrew/bin:/usr/bin");
         assert_eq!(env["API_TOKEN"], "${SECRET:TOOL_API_TOKEN}");
         assert_eq!(env["SAFE"], "${SECRET:ALREADY}");

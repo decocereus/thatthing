@@ -8,11 +8,8 @@ struct GrabbedContext {
     var title: String?
     var text: String
     var sourceApp: String
-    /// PNG bytes when the capture is an image (a dropped image or screenshot).
     var clipboardImagePNG: Data?
-    /// Text highlighted in the target app, kept apart from `text`.
     var selectedText: String?
-    /// The app the context came from, for background page extraction. Nil for drops.
     var targetPID: pid_t?
     var targetBundleID: String?
 
@@ -23,7 +20,6 @@ struct GrabbedContext {
         )
     }
 
-    /// Builds a context from free text, pulling out the first web URL if there is one.
     static func text(_ raw: String, sourceApp: String) -> GrabbedContext {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return GrabbedContext(
@@ -51,16 +47,10 @@ enum ContextGrabber {
     private static var dialectCache: [String: ScriptDialect] = [:]
     private static let noWindowSentinel = "__ENGRAM_NO_WINDOW__"
 
-    /// Universally capture context from ANY frontmost macOS app with zero hardcoded app lists:
-    /// 1. Dynamic `.sdef` inspection (handles Chromium/Dew/Helium/Ardia/Arc/Safari/Orion/etc.)
-    /// 2. Accessibility (`AXUIElement`) inspection (handles Firefox/Zen `AXWebArea`/`AXURL`,
-    ///    selected text in Slack/Notion/Obsidian/PDFs, and `AXDocument` file/web URLs)
-    /// Never silently grabs stale clipboard contents; users can paste links or images with ⌘V.
     static func capture(targetApp: NSRunningApplication?) -> GrabbedContext {
         let app = targetApp
         let appName = app?.localizedName ?? "macOS"
 
-        // 1. Dynamic AppleScript dictionary (.sdef) detection — works for any scriptable browser
         if let app, let bundleId = app.bundleIdentifier {
             let dialect = detectScriptDialect(for: app, bundleId: bundleId)
             if let script = tabScript(for: dialect, bundleId: bundleId) {
@@ -70,10 +60,8 @@ enum ContextGrabber {
                     logGrab(appName: appName, strategy: "applescript", context: enriched)
                     return enriched
                 case .nonWebActiveTab:
-                    // The browser authoritatively told us the active tab is not a web page
-                    // (e.g. new tab, settings, internal URL). Only keep highlighted text,
-                    // never scrape another background tab from the Accessibility tree.
-                    let selection = AXIsProcessTrusted()
+                    let selection =
+                        AXIsProcessTrusted()
                         ? focusedSelectedText(in: AXUIElementCreateApplication(app.processIdentifier))
                         : nil
                     let ctx = GrabbedContext(
@@ -92,19 +80,20 @@ enum ContextGrabber {
                     logGrab(appName: appName, strategy: "applescript_no_window", context: ctx)
                     return ctx
                 case .failed(let errorNumber, let message):
-                    Diagnostics.log("context_grab_applescript_failed", level: "warn", fields: [
-                        "app": appName,
-                        "bundle_id": bundleId,
-                        "error_number": errorNumber.map(String.init) ?? "",
-                        "error_message": message ?? "",
-                    ])
+                    Diagnostics.log(
+                        "context_grab_applescript_failed", level: "warn",
+                        fields: [
+                            "app": appName,
+                            "bundle_id": bundleId,
+                            "error_number": errorNumber.map(String.init) ?? "",
+                            "error_message": message ?? "",
+                        ])
                 }
             }
         }
 
-        // 2. Universal Accessibility (AXUIElement) extraction for non-scriptable browsers & native/Electron apps
         if let app, AXIsProcessTrusted(),
-           let (axCtx, strategy) = captureViaAccessibility(app: app, appName: appName)
+            let (axCtx, strategy) = captureViaAccessibility(app: app, appName: appName)
         {
             let enriched = withTarget(axCtx, app: app)
             logGrab(appName: appName, strategy: strategy, context: enriched)
@@ -126,13 +115,15 @@ enum ContextGrabber {
     }
 
     private static func logGrab(appName: String, strategy: String, context: GrabbedContext) {
-        Diagnostics.log("context_grab", fields: [
-            "app": appName,
-            "strategy": strategy,
-            "has_url": context.url != nil ? "1" : "0",
-            "has_selection": context.selectedText != nil ? "1" : "0",
-            "host": Format.host(context.url) ?? "",
-        ])
+        Diagnostics.log(
+            "context_grab",
+            fields: [
+                "app": appName,
+                "strategy": strategy,
+                "has_url": context.url != nil ? "1" : "0",
+                "has_selection": context.selectedText != nil ? "1" : "0",
+                "host": Format.host(context.url) ?? "",
+            ])
     }
 
     private static func tabScript(for dialect: ScriptDialect, bundleId: String) -> String? {
@@ -140,64 +131,62 @@ enum ContextGrabber {
         switch dialect {
         case .activeTabBrowser:
             return """
-            tell application id \(escapedBundleId)
-                if (count of windows) = 0 then return "\(noWindowSentinel)"
-                set activeTab to active tab of front window
-                set u to ""
-                set t to ""
-                try
-                    set rawU to URL of activeTab
-                    if rawU is not missing value then set u to (rawU as text)
-                end try
-                try
-                    set rawT to title of activeTab
-                    if rawT is not missing value then set t to (rawT as text)
-                end try
-                return u & linefeed & t
-            end tell
-            """
+                tell application id \(escapedBundleId)
+                    if (count of windows) = 0 then return "\(noWindowSentinel)"
+                    set activeTab to active tab of front window
+                    set u to ""
+                    set t to ""
+                    try
+                        set rawU to URL of activeTab
+                        if rawU is not missing value then set u to (rawU as text)
+                    end try
+                    try
+                        set rawT to title of activeTab
+                        if rawT is not missing value then set t to (rawT as text)
+                    end try
+                    return u & linefeed & t
+                end tell
+                """
         case .currentTabBrowser:
             return """
-            tell application id \(escapedBundleId)
-                if (count of windows) = 0 then return "\(noWindowSentinel)"
-                set activeTab to current tab of front window
-                set u to ""
-                set t to ""
-                try
-                    set rawU to URL of activeTab
-                    if rawU is not missing value then set u to (rawU as text)
-                end try
-                try
-                    set rawT to name of activeTab
-                    if rawT is not missing value then set t to (rawT as text)
-                end try
-                return u & linefeed & t
-            end tell
-            """
+                tell application id \(escapedBundleId)
+                    if (count of windows) = 0 then return "\(noWindowSentinel)"
+                    set activeTab to current tab of front window
+                    set u to ""
+                    set t to ""
+                    try
+                        set rawU to URL of activeTab
+                        if rawU is not missing value then set u to (rawU as text)
+                    end try
+                    try
+                        set rawT to name of activeTab
+                        if rawT is not missing value then set t to (rawT as text)
+                    end try
+                    return u & linefeed & t
+                end tell
+                """
         case .documentUrlBrowser:
             return """
-            tell application id \(escapedBundleId)
-                if (count of documents) = 0 then return "\(noWindowSentinel)"
-                set u to ""
-                set t to ""
-                try
-                    set rawU to URL of front document
-                    if rawU is not missing value then set u to (rawU as text)
-                end try
-                try
-                    set rawT to name of front document
-                    if rawT is not missing value then set t to (rawT as text)
-                end try
-                return u & linefeed & t
-            end tell
-            """
+                tell application id \(escapedBundleId)
+                    if (count of documents) = 0 then return "\(noWindowSentinel)"
+                    set u to ""
+                    set t to ""
+                    try
+                        set rawU to URL of front document
+                        if rawU is not missing value then set u to (rawU as text)
+                    end try
+                    try
+                        set rawT to name of front document
+                        if rawT is not missing value then set t to (rawT as text)
+                    end try
+                    return u & linefeed & t
+                end tell
+                """
         case .none:
             return nil
         }
     }
 
-    /// Adds the target app and, when Accessibility is granted, the highlighted text.
-    /// The `.sdef` path only reads the URL and title, so the highlight comes from one AX call.
     private static func withTarget(_ context: GrabbedContext, app: NSRunningApplication) -> GrabbedContext {
         var context = context
         context.targetPID = app.processIdentifier
@@ -211,14 +200,12 @@ enum ContextGrabber {
     private static func focusedSelectedText(in axApp: AXUIElement) -> String? {
         AXUIElementSetMessagingTimeout(axApp, 0.25)
         guard let focused = axElementAttr(axApp, kAXFocusedUIElementAttribute),
-              let selection = axStringAttr(focused, kAXSelectedTextAttribute)?
-                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              !selection.isEmpty
+            let selection = axStringAttr(focused, kAXSelectedTextAttribute)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            !selection.isEmpty
         else { return nil }
         return selection
     }
-
-    // MARK: - Clipboard Images
 
     /// PNG bytes for an image on the general pasteboard, or nil.
     /// A copied file only counts when the file itself is an image, because Finder also
@@ -244,7 +231,7 @@ enum ContextGrabber {
 
     static func imagePNG(fromFile url: URL) -> Data? {
         guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
-              let data = try? Data(contentsOf: url)
+            let data = try? Data(contentsOf: url)
         else { return nil }
         if type == .png { return data }
         return NSImage(data: data).flatMap(pngData(from:))
@@ -260,8 +247,6 @@ enum ContextGrabber {
         _ = AXIsProcessTrustedWithOptions(opts)
     }
 
-    // MARK: - Dynamic .sdef Inspection
-
     private static func detectScriptDialect(for app: NSRunningApplication, bundleId: String) -> ScriptDialect {
         if let cached = dialectCache[bundleId] {
             return cached
@@ -271,16 +256,15 @@ enum ContextGrabber {
         return dialect
     }
 
-    /// The app's AppleScript dictionary (`.sdef`) XML, or nil when it isn't scriptable.
     static func scriptingDefinitionXML(bundleURL: URL) -> String? {
         guard let bundle = Bundle(url: bundleURL),
-              let sdefName = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String
+            let sdefName = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String
         else { return nil }
 
         let resourcesDir = bundleURL.appendingPathComponent("Contents/Resources")
         var sdefURL = resourcesDir.appendingPathComponent(sdefName)
         if !FileManager.default.fileExists(atPath: sdefURL.path),
-           !sdefName.hasSuffix(".sdef")
+            !sdefName.hasSuffix(".sdef")
         {
             sdefURL = resourcesDir.appendingPathComponent("\(sdefName).sdef")
         }
@@ -295,17 +279,14 @@ enum ContextGrabber {
     }
 
     static func parseScriptDialect(sdefXML xml: String) -> ScriptDialect {
-        // Chromium / Dew / Helium / Ardia / Arc / Brave / Edge / etc.
         if xml.contains("name=\"active tab\"") && xml.contains("name=\"URL\"") {
             return .activeTabBrowser
         }
 
-        // Safari / Orion / WebKit browsers exposing `current tab` on `window`
         if xml.contains("name=\"current tab\"") && xml.contains("name=\"URL\"") {
             return .currentTabBrowser
         }
 
-        // Fallback WebKit browsers exposing `URL` (`pURL`) on `document`
         if (xml.contains("name=\"document\"") || xml.contains("extends=\"document\""))
             && xml.contains("name=\"URL\"")
             && xml.contains("code=\"pURL\"")
@@ -324,7 +305,8 @@ enum ContextGrabber {
         let descriptor = script.executeAndReturnError(&error)
         if let error {
             let number = (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue
-            let message = error[NSAppleScript.errorBriefMessage] as? String
+            let message =
+                error[NSAppleScript.errorBriefMessage] as? String
                 ?? error[NSAppleScript.errorMessage] as? String
             return .failed(errorNumber: number, message: message)
         }
@@ -343,15 +325,14 @@ enum ContextGrabber {
         guard let normalized = PageExtractor.normalizedWebURL(url) else {
             return .nonWebActiveTab(rawURL: url)
         }
-        return .webPage(GrabbedContext(
-            url: normalized,
-            title: title,
-            text: normalized,
-            sourceApp: appName
-        ))
+        return .webPage(
+            GrabbedContext(
+                url: normalized,
+                title: title,
+                text: normalized,
+                sourceApp: appName
+            ))
     }
-
-    // MARK: - Universal Accessibility (AXUIElement) Extraction
 
     private struct WebAreaHit {
         var url: String
@@ -367,7 +348,8 @@ enum ContextGrabber {
 
         let windowTitle: String?
         var windowDocURL: String?
-        let frontWindow = axElementAttr(axApp, kAXFocusedWindowAttribute)
+        let frontWindow =
+            axElementAttr(axApp, kAXFocusedWindowAttribute)
             ?? axElementAttr(axApp, kAXMainWindowAttribute)
 
         if let win = frontWindow {
@@ -379,22 +361,16 @@ enum ContextGrabber {
             windowTitle = nil
         }
 
-        // 1. Check currently selected text in focused element (works in Slack, Notion, Obsidian, PDFs, browsers, editors)
         let focused = axElementAttr(axApp, kAXFocusedUIElementAttribute)
         var selectedText: String?
         if let focused,
-           let sel = axStringAttr(focused, kAXSelectedTextAttribute)?
-               .trimmingCharacters(in: .whitespacesAndNewlines),
-           !sel.isEmpty
+            let sel = axStringAttr(focused, kAXSelectedTextAttribute)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            !sel.isEmpty
         {
             selectedText = sel
         }
 
-        // 2. Find active web URL in strict priority order so inactive/background tabs never win:
-        //    (a) AXDocument web URL
-        //    (b) Outermost AXWebArea ancestor of the focused element (exact active tab/pane)
-        //    (c) Largest visible on-screen AXWebArea in frontWindow (BFS skipping chrome)
-        //    (d) Explicit browser address bar (never arbitrary form inputs inside pages)
         var webHit: WebAreaHit?
         var focusedIsNonWeb = false
         if let docURL = windowDocURL.flatMap(PageExtractor.normalizedWebURL) {
@@ -414,7 +390,6 @@ enum ContextGrabber {
             enableManualAccessibilityIfSupported(axApp)
         }
 
-        // Prefer selected text + URL if both exist (e.g. highlighted quote in Firefox/Zen or Notion/Slack)
         if let sel = selectedText {
             let url = webHit?.url ?? extractFirstURL(from: sel)
             let context = GrabbedContext(
@@ -446,7 +421,6 @@ enum ContextGrabber {
         case none
     }
 
-    /// Walks up from the focused AX element to its outermost `AXWebArea` (avoiding nested iframes).
     private static func focusedWebAreaLookup(from focused: AXUIElement, fallbackTitle: String?) -> FocusedWebAreaResult {
         var current: AXUIElement? = focused
         var outermostWebArea: AXUIElement?
@@ -461,8 +435,8 @@ enum ContextGrabber {
             current = next
         }
         guard let webArea = outermostWebArea,
-              let rawURL = axStringAttr(webArea, "AXURL")?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawURL.isEmpty
+            let rawURL = axStringAttr(webArea, "AXURL")?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawURL.isEmpty
         else { return .none }
         guard let url = PageExtractor.normalizedWebURL(rawURL) else {
             return .nonWebPage
@@ -475,8 +449,6 @@ enum ContextGrabber {
         "AXMenuBar", "AXMenu", "AXMenuItem", "AXScrollBar", "AXTabGroup", "AXSheet", "AXDrawer",
     ]
 
-    /// Breadth-first scan of the front window for the largest visible top-level `AXWebArea` (never
-    /// returning hidden/zero-size background tabs), falling back to an explicit browser address bar.
     private static func findActiveWebURLInWindow(_ window: AXUIElement, windowTitle: String?) -> WebAreaHit? {
         let windowFrame = axFrame(window)
         var queue: [(element: AXUIElement, depth: Int, inToolbar: Bool)] = [(window, 0, false)]
@@ -496,7 +468,7 @@ enum ContextGrabber {
 
             if role == "AXWebArea" {
                 if let rawURL = axStringAttr(element, "AXURL"),
-                   let norm = PageExtractor.normalizedWebURL(rawURL)
+                    let norm = PageExtractor.normalizedWebURL(rawURL)
                 {
                     let frame = axFrame(element)
                     if let visibleArea = visibleAreaScore(elementFrame: frame, windowFrame: windowFrame) {
@@ -514,10 +486,10 @@ enum ContextGrabber {
             }
 
             if addressBarURL == nil,
-               (role == kAXTextFieldRole || role == kAXComboBoxRole),
-               isLikelyAddressBar(element, inToolbar: inToolbar),
-               let val = axStringAttr(element, kAXValueAttribute),
-               let norm = normalizeAddressBarURL(val)
+                role == kAXTextFieldRole || role == kAXComboBoxRole,
+                isLikelyAddressBar(element, inToolbar: inToolbar),
+                let val = axStringAttr(element, kAXValueAttribute),
+                let norm = normalizeAddressBarURL(val)
             {
                 addressBarURL = norm
             }
@@ -541,7 +513,6 @@ enum ContextGrabber {
         return nil
     }
 
-    /// Returns a positive area score when an `AXWebArea` is plausibly visible on screen inside the window.
     static func visibleAreaScore(elementFrame: CGRect?, windowFrame: CGRect?) -> CGFloat? {
         guard let frame = elementFrame else { return nil }
         guard frame.width >= 100, frame.height >= 100 else { return nil }
@@ -567,30 +538,26 @@ enum ContextGrabber {
         }
     }
 
-    /// Normalizes a value read from an explicit browser address bar (supporting both `https://...`
-    /// and scheme-less display strings like `youtube.com/watch?v=...`, while rejecting search text
-    /// and internal browser schemes).
     static func normalizeAddressBarURL(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
         if let direct = PageExtractor.normalizedWebURL(trimmed),
-           let host = URLComponents(string: direct)?.host, !host.isEmpty
+            let host = URLComponents(string: direct)?.host, !host.isEmpty
         {
             return direct
         }
-        // Reject explicit non-http(s) schemes (about:, chrome:, dew:, file:, javascript:, etc.).
         if trimmed.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) != nil {
             return nil
         }
         let candidate = "https://\(trimmed)"
         guard let comps = URLComponents(string: candidate),
-              let host = comps.host?.lowercased(),
-              host.contains("."),
-              !host.hasPrefix("."), !host.hasSuffix(".")
+            let host = comps.host?.lowercased(),
+            host.contains("."),
+            !host.hasPrefix("."), !host.hasSuffix(".")
         else { return nil }
         let labels = host.split(separator: ".")
         guard labels.count >= 2,
-              let tld = labels.last, tld.count >= 2, tld.allSatisfy(\.isLetter)
+            let tld = labels.last, tld.count >= 2, tld.allSatisfy(\.isLetter)
         else { return nil }
         return candidate
     }
@@ -599,7 +566,7 @@ enum ContextGrabber {
         let attr = "AXManualAccessibility" as CFString
         var current: CFTypeRef?
         if AXUIElementCopyAttributeValue(axApp, attr, &current) == .success,
-           (current as? Bool) == false
+            (current as? Bool) == false
         {
             _ = AXUIElementSetAttributeValue(axApp, attr, kCFBooleanTrue)
         }
@@ -609,15 +576,15 @@ enum ContextGrabber {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posRef, let sizeRef,
-              CFGetTypeID(posRef) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRef) == AXValueGetTypeID()
+            AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+            let posRef, let sizeRef,
+            CFGetTypeID(posRef) == AXValueGetTypeID(),
+            CFGetTypeID(sizeRef) == AXValueGetTypeID()
         else { return nil }
         var pos = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
-              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+            AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
         else { return nil }
         return CGRect(origin: pos, size: size)
     }
@@ -625,8 +592,8 @@ enum ContextGrabber {
     private static func axElementAttr(_ element: AXUIElement, _ attr: String) -> AXUIElement? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
-              let ref,
-              CFGetTypeID(ref) == AXUIElementGetTypeID()
+            let ref,
+            CFGetTypeID(ref) == AXUIElementGetTypeID()
         else { return nil }
         return (ref as! AXUIElement)
     }
@@ -634,7 +601,7 @@ enum ContextGrabber {
     private static func axStringAttr(_ element: AXUIElement, _ attr: String) -> String? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
-              let ref
+            let ref
         else { return nil }
         if let str = ref as? String { return str }
         if let url = ref as? URL { return url.absoluteString }
@@ -644,8 +611,8 @@ enum ContextGrabber {
 
     static func extractFirstURL(from text: String) -> String? {
         for token in text.components(separatedBy: .whitespacesAndNewlines) {
-            if (token.hasPrefix("http://") || token.hasPrefix("https://")),
-               URL(string: token) != nil
+            if token.hasPrefix("http://") || token.hasPrefix("https://"),
+                URL(string: token) != nil
             {
                 return token
             }

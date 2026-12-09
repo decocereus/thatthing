@@ -1,11 +1,9 @@
-/* Graphite Quiet, the Mac app's design tokens. Dark is the default and light
-   follows the system. */
 :root {
   --bg: #1e1e1e;
   --panel: #2a2a2c;
   --raise: #3a3a3c;
-  --line: rgba(255, 255, 255, .1);
-  --line2: rgba(255, 255, 255, .15);
+  --line: rgba(255, 255, 255, 0.1);
+  --line2: rgba(255, 255, 255, 0.15);
   --tx: #e8e8e8;
   --tx2: #98989d;
   --tx3: #6c6c70;
@@ -21,10 +19,10 @@
   --segbg: #2a2a2c;
   --segon: #48484a;
   --detbg: #232325;
-  --hover: rgba(255, 255, 255, .05);
-  --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 16px 32px -16px rgba(0, 0, 0, .7);
-  --lift: 0 24px 60px -20px rgba(0, 0, 0, .7), 0 2px 6px rgba(0, 0, 0, .3);
-  --drop: rgba(0, 0, 0, .55);
+  --hover: rgba(255, 255, 255, 0.05);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 16px 32px -16px rgba(0, 0, 0, 0.7);
+  --lift: 0 24px 60px -20px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.3);
+  --drop: rgba(0, 0, 0, 0.55);
 
   --rc: 10px;
   --rk: 16px;
@@ -37,7 +35,7 @@
   --hfont: "Bricolage Grotesque Variable", "Bricolage Grotesque", var(--font);
   --mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
   --hw: 600;
-  --ht: -.03em;
+  --ht: -0.03em;
   --h1: 28px;
   --ls: 11.5px;
   --lt: none;
@@ -45,9 +43,9 @@
   --pad: 11px;
   --dw: 280px;
 
-  --ease-out: cubic-bezier(.19, 1, .22, 1);
-  --ease-in-out: cubic-bezier(.645, .045, .355, 1);
-  --ease-drawer: cubic-bezier(.32, .72, 0, 1);
+  --ease-out: cubic-bezier(0.19, 1, 0.22, 1);
+  --ease-in-out: cubic-bezier(0.645, 0.045, 0.355, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 @media (prefers-color-scheme: light) {
@@ -55,8 +53,8 @@
     --bg: #f5f5f7;
     --panel: #fff;
     --raise: #e1e1e6;
-    --line: rgba(0, 0, 0, .09);
-    --line2: rgba(0, 0, 0, .15);
+    --line: rgba(0, 0, 0, 0.09);
+    --line2: rgba(0, 0, 0, 0.15);
     --tx: #1d1d1f;
     --tx2: #6e6e73;
     --tx3: #8e8e93;
@@ -71,9 +69,9 @@
     --segbg: #e6e6eb;
     --segon: #fff;
     --detbg: #fbfbfd;
-    --hover: rgba(0, 0, 0, .04);
-    --shadow: 0 1px 2px rgba(0, 0, 0, .06), 0 16px 32px -16px rgba(0, 0, 0, .2);
-    --lift: 0 24px 60px -20px rgba(0, 0, 0, .32), 0 2px 6px rgba(0, 0, 0, .08);
-    --drop: rgba(0, 0, 0, .2);
+    --hover: rgba(0, 0, 0, 0.04);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 16px 32px -16px rgba(0, 0, 0, 0.2);
+    --lift: 0 24px 60px -20px rgba(0, 0, 0, 0.32), 0 2px 6px rgba(0, 0, 0, 0.08);
+    --drop: rgba(0, 0, 0, 0.2);
   }
 }

@@ -5,8 +5,8 @@ use engram_protocol::{
     PullChangesResponse, PushCommitRequest, PushCommitResponse, RegisterDeviceRequest,
     RegisterDeviceResponse, SyncEntryMeta,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sqlx::{postgres::PgRow, PgPool, Row};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sqlx::{PgPool, Row, postgres::PgRow};
 use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -47,7 +47,11 @@ fn is_commit_conflict(server_entry: &SyncEntryMeta, req: &PushCommitRequest) -> 
     server_entry.rev != req.base_rev && server_entry.plaintext_hash != req.plaintext_hash
 }
 
-fn committed_meta(req: PushCommitRequest, rev: i64, updated_at: DateTime<Utc>) -> PushCommitResponse {
+fn committed_meta(
+    req: PushCommitRequest,
+    rev: i64,
+    updated_at: DateTime<Utc>,
+) -> PushCommitResponse {
     PushCommitResponse::Committed {
         entry: SyncEntryMeta {
             rel_path: req.rel_path,
@@ -80,10 +84,6 @@ pub trait MetadataStore: Send + Sync {
         req: PushCommitRequest,
     ) -> Result<PushCommitResponse>;
 }
-
-// ============================================================================
-// Local SQLite Metadata Store (zero-config dev & self-hosting)
-// ============================================================================
 
 pub struct SqliteMetadataStore {
     conn: Mutex<Connection>,
@@ -240,10 +240,10 @@ impl MetadataStore for SqliteMetadataStore {
             )
             .optional()?;
 
-        if let Some(server_entry) = existing {
-            if is_commit_conflict(&server_entry, &req) {
-                return Ok(PushCommitResponse::Conflict { server_entry });
-            }
+        if let Some(server_entry) = existing
+            && is_commit_conflict(&server_entry, &req)
+        {
+            return Ok(PushCommitResponse::Conflict { server_entry });
         }
 
         tx.execute(
@@ -292,10 +292,6 @@ impl MetadataStore for SqliteMetadataStore {
         Ok(committed_meta(req, new_rev, updated_at))
     }
 }
-
-// ============================================================================
-// Neon / Postgres Metadata Store (activated automatically via DATABASE_URL)
-// ============================================================================
 
 pub struct PostgresMetadataStore {
     pool: PgPool,
@@ -406,11 +402,12 @@ impl MetadataStore for PostgresMetadataStore {
             .execute(&mut *tx)
             .await?;
 
-        let latest_rev: i64 = sqlx::query_scalar("SELECT latest_rev FROM vaults WHERE vault_id = $1")
-            .bind(vault_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .unwrap_or(0);
+        let latest_rev: i64 =
+            sqlx::query_scalar("SELECT latest_rev FROM vaults WHERE vault_id = $1")
+                .bind(vault_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(0);
 
         let rows = sqlx::query(
             "SELECT rel_path, rev, blob_key, ciphertext_hash, plaintext_hash, size_bytes, deleted, device_id, updated_at

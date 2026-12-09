@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -9,20 +9,19 @@ use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Validate a vault identifier before using it in filesystem or R2 object keys.
-/// Strictly `[A-Za-z0-9_-]{1,128}` so `.` and `..` path escapes are impossible.
 pub fn validate_vault_id(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 128 {
         bail!("invalid vault_id length");
     }
-    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         bail!("invalid vault_id characters");
     }
     Ok(())
 }
 
-/// Validate a blob key (`<blake3>.enc`) before using it in filesystem or R2 object keys.
-/// Strictly `[A-Za-z0-9_.-]{1,128}`, never starting with `.` and never containing `..`.
 pub fn validate_blob_key(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > 128 || s.starts_with('.') || s.contains("..") {
         bail!("invalid blob_key");
@@ -36,10 +35,9 @@ pub fn validate_blob_key(s: &str) -> Result<()> {
     Ok(())
 }
 
-/// S3-compatible Cloudflare R2 configuration for presigned PUT/GET URLs.
 #[derive(Debug, Clone)]
 pub struct R2Config {
-    pub endpoint: String, // e.g. https://<account_id>.r2.cloudflarestorage.com
+    pub endpoint: String,
     pub bucket: String,
     pub access_key_id: String,
     pub secret_access_key: String,
@@ -68,7 +66,6 @@ impl R2Config {
         })
     }
 
-    /// Generate an AWS Signature Version 4 presigned URL (PUT or GET) for Cloudflare R2.
     pub fn presign_url(&self, method: &str, object_key: &str, expires_secs: u64) -> Result<String> {
         self.presign_url_at(method, object_key, expires_secs, Utc::now())
     }
@@ -110,7 +107,7 @@ impl R2Config {
         let credential_scope = format!("{}/{}/s3/aws4_request", date_stamp, self.region);
         let credential = format!("{}/{}", self.access_key_id, credential_scope);
 
-        let mut query_params = vec![
+        let mut query_params = [
             ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
             ("X-Amz-Credential", credential),
             ("X-Amz-Date", amz_date.clone()),
@@ -199,7 +196,6 @@ impl BlobBackend {
         Ok(dir.join(blob_key))
     }
 
-    /// Atomically write a local blob using a sibling temp file + rename.
     pub fn write_local_blob(&self, vault_id: &str, blob_key: &str, bytes: &[u8]) -> Result<()> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dest = self.local_blob_path(vault_id, blob_key)?;

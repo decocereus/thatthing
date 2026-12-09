@@ -31,25 +31,34 @@ JRE_JAVA="$CACHE/jre-21.0.9_10/jdk-21.0.9+10-jre/Contents/Home/bin/java"
 sha_ok() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2" ]; }
 
 fetch() { # path url sha
-  if sha_ok "$1" "$3"; then return; fi
-  mkdir -p "$CACHE"
-  echo "downloading $(basename "$1") ..." >&2
-  curl -fsSL -o "$1.part" "$2"
-  mv "$1.part" "$1"
-  sha_ok "$1" "$3" || { echo "SHA-256 mismatch for $1" >&2; rm -f "$1"; exit 2; }
+    if sha_ok "$1" "$3"; then return; fi
+    mkdir -p "$CACHE"
+    echo "downloading $(basename "$1") ..." >&2
+    curl -fsSL -o "$1.part" "$2"
+    mv "$1.part" "$1"
+    sha_ok "$1" "$3" || {
+        echo "SHA-256 mismatch for $1" >&2
+        rm -f "$1"; exit 2
+    }
 }
 
 pick_java() {
-  if [ -n "${ENGRAM_TLC_JAVA:-}" ]; then echo "$ENGRAM_TLC_JAVA"; return; fi
-  if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then echo java; return; fi
-  if [ -x "$JRE_JAVA" ]; then echo "$JRE_JAVA"; return; fi
-  if [ "$(uname -s)-$(uname -m)" != "Darwin-arm64" ]; then
-    echo "No Java found. Install Java 11+ or set ENGRAM_TLC_JAVA." >&2; exit 2
-  fi
-  fetch "$JRE_TGZ" "$JRE_URL" "$JRE_SHA"
-  mkdir -p "$CACHE/jre-21.0.9_10"
-  tar -xzf "$JRE_TGZ" -C "$CACHE/jre-21.0.9_10"
-  echo "$JRE_JAVA"
+    if [ -n "${ENGRAM_TLC_JAVA:-}" ]; then
+        echo "$ENGRAM_TLC_JAVA"; return
+    fi
+    if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+        echo java; return
+    fi
+    if [ -x "$JRE_JAVA" ]; then
+        echo "$JRE_JAVA"; return
+    fi
+    if [ "$(uname -s)-$(uname -m)" != "Darwin-arm64" ]; then
+        echo "No Java found. Install Java 11+ or set ENGRAM_TLC_JAVA." >&2; exit 2
+    fi
+    fetch "$JRE_TGZ" "$JRE_URL" "$JRE_SHA"
+    mkdir -p "$CACHE/jre-21.0.9_10"
+    tar -xzf "$JRE_TGZ" -C "$CACHE/jre-21.0.9_10"
+    echo "$JRE_JAVA"
 }
 
 fetch "$TLA_JAR" "$TLA_URL" "$TLA_SHA"
@@ -59,33 +68,40 @@ OUT="${TLC_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/engram-tlc.XXXXXX")}"
 mkdir -p "$OUT"
 
 if [ $# -gt 0 ]; then
-  CFGS=(); for n in "$@"; do CFGS+=("$SPEC_DIR/${n%.cfg}.cfg"); done
+    CFGS=()
+    for n in "$@"; do CFGS+=("$SPEC_DIR/${n%.cfg}.cfg"); done
 else
-  CFGS=("$SPEC_DIR"/*.cfg)
+    CFGS=("$SPEC_DIR"/*.cfg)
 fi
 
 status=0
 printf '%-30s %-22s %-22s %6s  %s\n' CONFIG EXPECTED GOT TIME RESULT
 for cfg in "${CFGS[@]}"; do
-  name="$(basename "$cfg" .cfg)"
-  [ -f "$cfg" ] || { echo "no such config: $cfg" >&2; status=1; continue; }
-  expected="$(head -1 "$cfg" | sed -E 's/^\\\* Expected: ([A-Za-z]+).*/\1/')"
-  log="$OUT/$name.log"
-  start=$(date +%s)
-  (cd "$SPEC_DIR" && "$JAVA" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
-      -workers auto -cleanup -metadir "$OUT/$name.states" \
-      -config "$name.cfg" EngramSync.tla) > "$log" 2>&1 || true
-  secs=$(( $(date +%s) - start ))
-  rm -rf "$OUT/$name.states"
-  if grep -q "Model checking completed. No error has been found." "$log"; then
-    got=PASS
-  elif got="$(grep -oE '(Invariant|Action property|Temporal properties?) [A-Za-z]* ?(is|were) violated' "$log" | head -1)" && [ -n "$got" ]; then
-    got="$(echo "$got" | sed -E 's/^(Invariant|Action property) ([A-Za-z]+) is violated/\2/; s/^Temporal.*/TemporalViolation/')"
-  else
-    got=ERROR
-  fi
-  if [ "$got" = "$expected" ]; then verdict=ok; else verdict="UNEXPECTED"; status=1; fi
-  printf '%-30s %-22s %-22s %5ss  %s\n' "$name" "$expected" "$got" "$secs" "$verdict"
+    name="$(basename "$cfg" .cfg)"
+    [ -f "$cfg" ] || {
+        echo "no such config: $cfg" >&2
+        status=1; continue
+    }
+    expected="$(head -1 "$cfg" | sed -E 's/^\\\* Expected: ([A-Za-z]+).*/\1/')"
+    log="$OUT/$name.log"
+    start=$(date +%s)
+    (cd "$SPEC_DIR" && "$JAVA" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
+        -workers auto -cleanup -metadir "$OUT/$name.states" \
+        -config "$name.cfg" EngramSync.tla) >"$log" 2>&1 || true
+    secs=$(($(date +%s) - start))
+    rm -rf "$OUT/$name.states"
+    if grep -q "Model checking completed. No error has been found." "$log"; then
+        got=PASS
+    elif got="$(grep -oE '(Invariant|Action property|Temporal properties?) [A-Za-z]* ?(is|were) violated' "$log" | head -1)" && [ -n "$got" ]; then
+        got="$(echo "$got" | sed -E 's/^(Invariant|Action property) ([A-Za-z]+) is violated/\2/; s/^Temporal.*/TemporalViolation/')"
+    else
+        got=ERROR
+    fi
+    if [ "$got" = "$expected" ]; then verdict=ok; else
+        verdict="UNEXPECTED"
+        status=1
+    fi
+    printf '%-30s %-22s %-22s %5ss  %s\n' "$name" "$expected" "$got" "$secs" "$verdict"
 done
 echo "TLC logs and counterexample traces: $OUT"
 exit $status

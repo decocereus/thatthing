@@ -2,9 +2,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// Helpers kept from the first app: colours from hex, capture kinds, formatting,
-// the clipboard, image loading, the agent catalog and drag-and-drop capture.
-
 extension NSColor {
     convenience init(hex: UInt32, alpha: CGFloat = 1) {
         self.init(
@@ -32,7 +29,6 @@ enum CaptureKind: String, CaseIterable, Identifiable {
         }
     }
 
-    /// The value sent to the daemon's `type` filter.
     var apiValue: String { rawValue }
 
     var singular: String {
@@ -60,7 +56,6 @@ enum Format {
         isoFractional.date(from: raw) ?? iso.date(from: raw)
     }
 
-    /// `7:05` or `1:02:09`.
     static func duration(_ seconds: Int) -> String {
         let s = max(0, seconds)
         let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60)
@@ -97,11 +92,8 @@ enum Clipboard {
     }
 }
 
-/// Runs a shell command in a new Terminal window by opening a `.command` script that deletes
-/// itself first. Opening a file needs no Automation permission, unlike scripting Terminal.
+/// Opening a file needs no Automation permission, unlike scripting Terminal.
 enum TerminalLauncher {
-    /// `command` must already be shell-quoted (the daemon's `launch_command` is). Returns false
-    /// when nothing was opened, including in test runs, which never open Terminal.
     @discardableResult
     static func launch(command: String) -> Bool {
         guard !DevSpace.isOn else { return false }
@@ -141,8 +133,8 @@ final class ImageCache {
             var request = URLRequest(url: url)
             request.timeoutInterval = 20
             guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
-                  let image = NSImage(data: data)
+                (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
+                let image = NSImage(data: data)
             else { return nil }
             let cost = max(data.count, Int(image.size.width * image.size.height * 4))
             cache.setObject(image, forKey: url as NSURL, cost: cost)
@@ -194,7 +186,6 @@ struct CachedImage<Placeholder: View>: View {
 struct AgentInfo: Identifiable, Equatable {
     let slug: String
     let name: String
-    /// Matching daemon agent-bridge id when this harness also supports Ask / Handoff.
     let bridgeID: String?
 
     var id: String { slug }
@@ -207,7 +198,6 @@ struct AgentInfo: Identifiable, Equatable {
 }
 
 enum AgentCatalog {
-    /// The agents shown even before the daemon has scanned for them (mirrors `HARNESS_DESCRIPTORS`).
     static let supported: [AgentInfo] = [
         AgentInfo(slug: "claude-desktop", name: "Claude Desktop"),
         AgentInfo(slug: "claude-code", name: "Claude Code", bridgeID: "claude"),
@@ -229,23 +219,19 @@ enum AgentCatalog {
             .joined(separator: "-")
     }
 
-    /// MCP client names that don't start with their agent's slug.
     private static let clientAliases = ["claudeai": "claude-desktop"]
 
-    /// The agent slug an MCP read was recorded under (`claude-code`, `codex-mcp-client`,
-    /// `cursor-vscode`), or nil when it isn't one Engram knows.
     static func slug(forAgent raw: String) -> String? {
         let k = key(raw)
         guard !k.isEmpty else { return nil }
         if let alias = clientAliases.first(where: { k.hasPrefix($0.key) }) { return alias.value }
-        return supported
+        return
+            supported
             .sorted { key($0.slug).count > key($1.slug).count }
             .first { k.hasPrefix(key($0.slug)) }?
             .slug
     }
 
-    /// A readable name for the agent an MCP read was recorded under. Nil when the client never
-    /// named itself (recorded as `mcp`).
     static func displayName(agent raw: String) -> String? {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.lowercased() != "mcp" else { return nil }
@@ -253,7 +239,6 @@ enum AgentCatalog {
         return supported.first { $0.slug == slug }?.name ?? name
     }
 
-    /// Compares slugs without case or punctuation, so `ClaudeCode` matches `claude-code`.
     static func key(_ slug: String) -> String {
         slug.lowercased().filter { $0.isLetter || $0.isNumber }
     }
@@ -262,7 +247,6 @@ enum AgentCatalog {
 enum DropCapture {
     static let acceptedTypes: [UTType] = [.fileURL, .url, .image, .plainText]
 
-    /// Returns true when the drop holds something capturable. `deliver` runs on the main actor.
     static func context(
         from providers: [NSItemProvider], deliver: @escaping @MainActor (GrabbedContext) -> Void
     ) -> Bool {
@@ -294,7 +278,7 @@ enum DropCapture {
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
             _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                 guard let data, let image = NSImage(data: data),
-                      let png = ContextGrabber.pngData(from: image)
+                    let png = ContextGrabber.pngData(from: image)
                 else { return }
                 let context = GrabbedContext.image(png, sourceApp: "Dropped Image")
                 Task { @MainActor in deliver(context) }

@@ -1,14 +1,11 @@
-//! Live filesystem watcher for `<vault>/captures/` and `<vault>/profile.md`.
-
 use crate::state::DaemonState;
 use anyhow::Result;
-use engram_core::{capture_write_lock, parse_capture_markdown, VaultPaths};
+use engram_core::{VaultPaths, capture_write_lock, parse_capture_markdown};
 use engram_index::{BrainIndex, VaultStore};
 use engram_protocol::DaemonEventKind;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// What reconciling a changed path did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PathChange {
     Ignored,
@@ -17,8 +14,6 @@ pub(crate) enum PathChange {
     Removed(Vec<String>),
 }
 
-/// Watch `<vault>/captures/` (and `<vault>/profile.md`), reconcile external edits through
-/// `state.store`'s pooled SQLite writer, then emit SSE events and queue embeddings.
 pub(crate) fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Result<()> {
     use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
 
@@ -43,8 +38,10 @@ pub(crate) fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Re
             for res in rx {
                 match res {
                     Ok(events) => {
-                        let raw_paths: Vec<PathBuf> = events.into_iter().map(|ev| ev.path).collect();
-                        let changes = sync_capture_batch_on(&state.store, canon_root.as_deref(), raw_paths);
+                        let raw_paths: Vec<PathBuf> =
+                            events.into_iter().map(|ev| ev.path).collect();
+                        let changes =
+                            sync_capture_batch_on(&state.store, canon_root.as_deref(), raw_paths);
                         for change in changes {
                             match change {
                                 PathChange::Ignored => {}
@@ -87,13 +84,17 @@ pub(crate) fn sync_capture_batch_on(
     raw_paths: impl IntoIterator<Item = PathBuf>,
 ) -> Vec<PathChange> {
     store
-        .write(|idx| Ok(sync_capture_batch(store.paths(), idx, canon_root, raw_paths)))
+        .write(|idx| {
+            Ok(sync_capture_batch(
+                store.paths(),
+                idx,
+                canon_root,
+                raw_paths,
+            ))
+        })
         .unwrap_or_default()
 }
 
-/// Reconcile a debounced batch of filesystem paths. Existing paths are processed BEFORE missing
-/// paths so a rename (`old.md` -> `new.md`) updates `rel_path` in place instead of deleting the
-/// capture row and wiping its embeddings and activity (`RenamePreservesTelemetry`).
 pub(crate) fn sync_capture_batch(
     paths: &VaultPaths,
     idx: &BrainIndex,
@@ -125,7 +126,11 @@ pub(crate) fn sync_capture_batch(
 }
 
 #[cfg(test)]
-pub(crate) fn sync_capture_path(paths: &VaultPaths, idx: &BrainIndex, abs: &Path) -> Result<PathChange> {
+pub(crate) fn sync_capture_path(
+    paths: &VaultPaths,
+    idx: &BrainIndex,
+    abs: &Path,
+) -> Result<PathChange> {
     let canon = std::fs::canonicalize(&paths.root).ok();
     sync_capture_path_with_root(paths, idx, canon.as_deref(), abs)
 }

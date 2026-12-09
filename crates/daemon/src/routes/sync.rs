@@ -1,11 +1,13 @@
-//! E2EE sync trigger and device registration routes.
-
 use crate::state::{ApiError, ApiResult, DaemonState};
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{Json, extract::State, http::StatusCode};
 use engram_crypto::VaultKey;
-use engram_protocol::{SyncRegisterRequest, SyncRegisterResponse};
+use engram_protocol::{
+    EngramConfig, RegisterDeviceResponse, SyncRegisterRequest, SyncRegisterResponse,
+};
 use engram_sync::SyncCycleReport;
 use serde::Deserialize;
+use std::path::PathBuf;
+use tokio::sync::OwnedMutexGuard;
 
 #[derive(Deserialize)]
 pub(crate) struct SyncTriggerRequest {
@@ -26,18 +28,22 @@ pub(crate) async fn api_sync(
     })?;
     let key = if let Some(pass) = req.passphrase.filter(|s| !s.is_empty()) {
         let salt = salt.to_string();
-        let derived = tokio::task::spawn_blocking(move || VaultKey::derive_from_passphrase(&pass, &salt))
-            .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid passphrase: {e}")))?;
+        let derived =
+            tokio::task::spawn_blocking(move || VaultKey::derive_from_passphrase(&pass, &salt))
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| {
+                    ApiError::new(StatusCode::BAD_REQUEST, format!("invalid passphrase: {e}"))
+                })?;
         *st.vault_key.lock().await = Some(derived.clone());
         derived
     } else {
-        st.vault_key
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "enter your vault passphrase to sync"))?
+        st.vault_key.lock().await.clone().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "enter your vault passphrase to sync",
+            )
+        })?
     };
     let rep = st
         .sync_engine
@@ -51,6 +57,33 @@ pub(crate) async fn api_sync(
 /// `POST /api/sync/register`: connect this device to a sync server from the app, unlock the
 /// vault key in memory, and run a first sync. The passphrase is never stored, logged or echoed.
 /// A first sync that fails after registration succeeded still answers 200 with a `warning`.
+async fn commit_registration_surviving_cancellation(
+    st: DaemonState,
+    sync_state_file: PathBuf,
+    server_url: String,
+    reg: RegisterDeviceResponse,
+    key: VaultKey,
+    target_changed: bool,
+    sync_guard: OwnedMutexGuard<()>,
+) -> Result<(EngramConfig, OwnedMutexGuard<()>), ApiError> {
+    let committed = tokio::spawn(async move {
+        let _config = st.config_lock.lock().await;
+        let cfg = st
+            .sync_engine
+            .commit_registration(&server_url, &reg)
+            .await?;
+        if target_changed {
+            let _cross_lock = st.sync_engine.acquire_sync_lock().await?;
+            let _ = std::fs::remove_file(&sync_state_file);
+        }
+        *st.vault_key.lock().await = Some(key);
+        Ok::<_, anyhow::Error>((cfg, sync_guard))
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(committed?)
+}
+
 pub(crate) async fn api_sync_register(
     State(st): State<DaemonState>,
     Json(req): Json<SyncRegisterRequest>,
@@ -59,7 +92,10 @@ pub(crate) async fn api_sync_register(
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let server_url = server_url.as_str().trim_end_matches('/').to_string();
     if req.passphrase.trim().is_empty() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "passphrase is required"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "passphrase is required",
+        ));
     }
     let vault_id = req
         .vault_id
@@ -75,49 +111,35 @@ pub(crate) async fn api_sync_register(
         && (initial_cfg.sync.server_url.as_deref() != Some(server_url.as_str())
             || (vault_id.is_some() && initial_cfg.sync.vault_id != vault_id));
 
-    // 1. Network registration runs outside `config_lock` so slow servers never block Settings/Spaces.
     let reg = st
         .sync_engine
         .request_registration(&initial_cfg, &server_url, vault_id, target_changed)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
 
-    // 2. Derive and validate the VaultKey BEFORE mutating Keychain or `engram.toml` (zero rollback needed).
     let passphrase = req.passphrase;
     let salt = reg.key_salt_b64.clone();
-    let key = tokio::task::spawn_blocking(move || VaultKey::derive_from_passphrase(&passphrase, &salt))
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "could not derive the vault key from this passphrase",
-            )
-        })?;
+    let key =
+        tokio::task::spawn_blocking(move || VaultKey::derive_from_passphrase(&passphrase, &salt))
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "could not derive the vault key from this passphrase",
+                )
+            })?;
 
-    // 3. Run token write, `engram.toml` commit, cursor reset, and in-memory key update in one
-    //    spawned task owning `sync_guard` so request cancellation cannot leave the daemon with
-    //    a new config/token paired against a stale cursor or stale key.
-    let st_commit = st.clone();
-    let paths_commit = paths.clone();
-    let server_commit = server_url.clone();
-    let reg_commit = reg.clone();
-    let key_commit = key.clone();
-    let (cfg, _sync_guard) = tokio::spawn(async move {
-        let _config = st_commit.config_lock.lock().await;
-        let cfg = st_commit
-            .sync_engine
-            .commit_registration(&server_commit, &reg_commit)
-            .await?;
-        if target_changed {
-            let _cross_lock = st_commit.sync_engine.acquire_sync_lock().await?;
-            let _ = std::fs::remove_file(&paths_commit.sync_state_file);
-        }
-        *st_commit.vault_key.lock().await = Some(key_commit);
-        Ok::<_, anyhow::Error>((cfg, sync_guard))
-    })
-    .await
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let (cfg, _sync_guard) = commit_registration_surviving_cancellation(
+        st.clone(),
+        paths.sync_state_file.clone(),
+        server_url.clone(),
+        reg.clone(),
+        key.clone(),
+        target_changed,
+        sync_guard,
+    )
+    .await?;
 
     let (synced, latest_rev, warning) = match st.sync_engine.sync_once(&cfg, &key).await {
         Ok(rep) => {
@@ -129,7 +151,9 @@ pub(crate) async fn api_sync_register(
             (
                 false,
                 Some(reg.latest_rev),
-                Some(format!("device registered, but the first sync failed: {e:#}")),
+                Some(format!(
+                    "device registered, but the first sync failed: {e:#}"
+                )),
             )
         }
     };

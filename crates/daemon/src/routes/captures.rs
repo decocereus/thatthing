@@ -1,17 +1,15 @@
-//! Capture CRUD, search, enrichment, analysis, preview, and attachment routes.
-
-use super::{cursor_error, paginated_response, resolve_capture_on, SearchParams};
+use super::{SearchParams, cursor_error, paginated_response, resolve_capture_on};
 use crate::state::{ApiError, ApiResult, DaemonState, SEARCH_EMBED_TIMEOUT};
 use axum::{
-    extract::{Path as AxPath, Query, State},
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
     Json,
+    extract::{Path as AxPath, Query, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
 };
-use engram_core::{extract_domain, extract_url_from_content, MAX_ATTACHMENT_BYTES};
+use engram_core::{MAX_ATTACHMENT_BYTES, extract_domain, extract_url_from_content};
 use engram_index::{
-    enrichment_target, initial_capture_type, preview_url, ClassifyInput, LocalClassifier,
-    ENRICHMENT_PENDING,
+    ClassifyInput, ENRICHMENT_PENDING, LocalClassifier, enrichment_target, initial_capture_type,
+    preview_url,
 };
 use engram_protocol::{
     CaptureItem, CapturePatchRequest, CaptureRequest, DaemonEventKind, DeleteCaptureResponse,
@@ -163,7 +161,10 @@ pub(crate) async fn api_capture(
     }
     if req.content.trim().is_empty()
         && req.intent.trim().is_empty()
-        && req.source_url.as_deref().is_none_or(|u| u.trim().is_empty())
+        && req
+            .source_url
+            .as_deref()
+            .is_none_or(|u| u.trim().is_empty())
         && req.attachment_base64.is_none()
     {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "nothing to capture"));
@@ -220,16 +221,15 @@ pub(crate) async fn api_preview(
         capture_type = t;
     }
 
-    let classification = LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(
-        &ClassifyInput {
+    let classification =
+        LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
             content: enriched.body.clone().unwrap_or_else(|| url.clone()),
             intent: String::new(),
             title: enriched.title.clone(),
             source_url: Some(url.clone()),
             capture_type: capture_type.clone(),
             spaces: cfg.spaces.clone(),
-        },
-    );
+        });
     let already_saved_id = st
         .store
         .read(|idx| idx.find_by_source_url(&url))
@@ -295,7 +295,12 @@ pub(crate) async fn api_attachment(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ApiError::not_found("attachment"));
         }
-        Err(e) => return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            ));
+        }
     };
     if !meta.file_type().is_file() {
         return Err(ApiError::new(
@@ -324,9 +329,14 @@ pub(crate) async fn api_attachment(
     let bytes = match tokio::fs::read(&canon_file).await {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ApiError::not_found("attachment"))
+            return Err(ApiError::not_found("attachment"));
         }
-        Err(e) => return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            ));
+        }
     };
     Ok((
         [

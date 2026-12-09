@@ -6,13 +6,12 @@ import SwiftUI
 /// Geist for everything else. Both ship as variable fonts under the SIL Open Font License
 /// (see Resources/Fonts/*-OFL.txt), so weights are set on the `wght` axis directly.
 enum Typeface {
-    private static let wght = 0x7767_6874 // 'wght'
-    private static let opsz = 0x6F70_737A // 'opsz'
+    private static let wght = 0x7767_6874
+    private static let opsz = 0x6F70_737A
 
     private static var registered = false
     private static var cache: [String: NSFont] = [:]
 
-    /// Registers the bundled fonts for this process. Safe to call more than once.
     static func registerBundledFonts() {
         guard !registered else { return }
         registered = true
@@ -21,7 +20,6 @@ enum Typeface {
         }
     }
 
-    /// The bundled Fonts folder: the .app's Resources/Fonts, or SwiftPM's resource bundle next to a dev build.
     static let fontsDirectory: URL? = {
         var dirs: [URL] = []
         if let resources = Bundle.main.resourceURL {
@@ -69,10 +67,11 @@ enum Typeface {
         if let cached = cache[key] { return cached }
         var variations: [Int: CGFloat] = [wght: weight]
         if opticalSize { variations[opsz] = min(96, max(12, size)) }
-        let descriptor = CTFontDescriptorCreateWithAttributes([
-            kCTFontFamilyNameAttribute: family,
-            kCTFontVariationAttribute: variations as CFDictionary,
-        ] as CFDictionary)
+        let descriptor = CTFontDescriptorCreateWithAttributes(
+            [
+                kCTFontFamilyNameAttribute: family,
+                kCTFontVariationAttribute: variations as CFDictionary,
+            ] as CFDictionary)
         let ct = CTFontCreateWithFontDescriptor(descriptor, size, nil)
         let resolved = CTFontCopyFamilyName(ct) as String
         guard resolved == family else { return nil }
@@ -90,19 +89,18 @@ enum Typeface {
     }
 }
 
-/// The type scale from kit.css, with the Quiet overrides.
 enum TextStyle {
-    case display      // "What do you need?" 28 Bricolage 600
-    case title        // pane titles, 20
-    case heading      // item card title, 16
-    case cardTitle    // onboarding steps, 19
-    case captureInput // 17 Bricolage 500
-    case body         // 13
+    case display
+    case title
+    case heading
+    case cardTitle
+    case captureInput
+    case body
     case bodyMedium
-    case bodyLarge    // 14, answers
-    case secondary    // 12
-    case label        // 11.5 medium, tertiary colour
-    case small        // 11
+    case bodyLarge
+    case secondary
+    case label
+    case small
 
     var font: Font {
         switch self {
@@ -135,7 +133,6 @@ enum TextStyle {
         }
     }
 
-    /// Headlines track at -0.03em, capture input at -0.02em, body text at -0.011em.
     var tracking: CGFloat {
         switch self {
         case .display, .title, .heading, .cardTitle: -0.03 * size

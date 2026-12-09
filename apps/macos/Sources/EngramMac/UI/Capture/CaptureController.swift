@@ -2,13 +2,11 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-/// A borderless panel that takes keys without activating Engram, so the app you were in stays in front.
 final class CapturePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
 
-/// Opens, drives and closes the capture panel. The draft (CaptureModel) outlives each opening.
 @MainActor
 final class CaptureController {
     private let app: AppModel
@@ -22,7 +20,6 @@ final class CaptureController {
     private var isSuspended = false
     private var saveGeneration = 0
 
-    /// Shows the menu bar confirmation. Set by the app delegate.
     var confirm: (_ message: String, _ area: String?, _ count: Int?, _ tint: Color) -> Void = { _, _, _, _ in }
 
     init(app: AppModel) {
@@ -36,7 +33,8 @@ final class CaptureController {
         if isVisible {
             hide()
         } else {
-            let context: GrabbedContext? = CaptureSettings.attachContext
+            let context: GrabbedContext? =
+                CaptureSettings.attachContext
                 ? targetApp.map { ContextGrabber.capture(targetApp: $0) }
                 : nil
             show(context: context)
@@ -70,14 +68,16 @@ final class CaptureController {
         ensureKeyFocus(panel)
     }
 
-    /// Esc or click-away: the panel leaves. User-authored drafts stay; untouched auto-attached
-    /// context is cleared so the next opening reflects whatever app or tab you are on then.
     func hide(restoreApp: Bool = true) {
         guard let panel, presentation.shown else { return }
         presentation.shown = false
         removeMonitors()
-        if restoreApp, let app = appToRestore { appToRestore = nil; app.activate() }
-        else { appToRestore = nil }
+        if restoreApp, let app = appToRestore {
+            appToRestore = nil
+            app.activate()
+        } else {
+            appToRestore = nil
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.presentation.shown else { return }
             panel.orderOut(nil)
@@ -88,8 +88,6 @@ final class CaptureController {
             }
         }
     }
-
-    // MARK: - Save
 
     func save(ask: Bool) {
         guard model.view == .compose, !model.isSaving else { return }
@@ -106,12 +104,9 @@ final class CaptureController {
         let tint = Palette.area(guess)
         if let guess { model.fileLabel = .saved(slug: guess) }
 
-        // If screenshot OCR is still running when the user hits Enter, detach the recognition task
-        // so `clearDraft()` doesn't cancel it and attach the text via PATCH once the capture saves.
         let pendingOCR = model.detachOCRTask()
         let request = Task { try await client.submitCapture(model.payload()) }
 
-        // Gather: wipe the text and fly a dot from where it ends into the mark.
         let from = flyOrigin()
         let to = CGPoint(x: 16 + CaptureMetrics.markSize / 2, y: 14 + CaptureMetrics.markSize / 2)
         let duration = 0.3 + min(0.18, abs(from.x - to.x) * 0.5 / 1000)
@@ -155,7 +150,6 @@ final class CaptureController {
         }
     }
 
-    /// Where the typed text ends, in panel coordinates: the dot starts there.
     private func flyOrigin() -> CGPoint {
         let fieldWidth = CaptureMetrics.width - CaptureMetrics.textInset - 16
         if !model.text.isEmpty {
@@ -167,20 +161,21 @@ final class CaptureController {
         return CGPoint(x: CaptureMetrics.textInset + 22, y: 14 + 30 + 13 + 22)
     }
 
-    // MARK: - Hand-off after save
-
     func choose(_ target: HandoffTarget) {
         guard case .ask(_, let id) = model.view, model.handoffChoice == nil else { return }
         model.handoffChoice = target
         Task {
             do {
-                let result = try await client.handoff(captureIDs: [id], instruction: "Pick up this thought I just saved in Engram and help me take it further.", harness: target.rawValue)
+                let result = try await client.handoff(
+                    captureIDs: [id], instruction: "Pick up this thought I just saved in Engram and help me take it further.",
+                    harness: target.rawValue)
                 if result.launched {
                     model.handoffResult = "Thread started in \(target.name)"
                     if let raw = result.threadURL, let url = URL(string: raw) { NSWorkspace.shared.open(url) }
                 } else if let command = result.launchCommand {
                     Clipboard.copy(command)
-                    model.handoffResult = TerminalLauncher.launch(command: command)
+                    model.handoffResult =
+                        TerminalLauncher.launch(command: command)
                         ? "Opened in Terminal (command also copied)"
                         : "Command copied for \(target.name)"
                 }
@@ -195,8 +190,6 @@ final class CaptureController {
             }
         }
     }
-
-    // MARK: - Window
 
     private func makePanel() -> CapturePanel {
         let panel = CapturePanel(
@@ -215,9 +208,10 @@ final class CaptureController {
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = true
 
-        let root = CaptureView(model: model, presentation: presentation, app: app,
-                               choose: { [weak self] in self?.choose($0) },
-                               notNow: { [weak self] in self?.hide() })
+        let root = CaptureView(
+            model: model, presentation: presentation, app: app,
+            choose: { [weak self] in self?.choose($0) },
+            notNow: { [weak self] in self?.hide() })
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
         panel.contentView = hosting
@@ -229,7 +223,6 @@ final class CaptureController {
         return NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
     }
 
-    /// Centred, with the panel's top about a fifth of the way down the screen.
     private func frame(on screen: NSScreen?) -> NSRect {
         let size = NSSize(width: CaptureMetrics.width + CaptureMetrics.margin * 2, height: 440)
         guard let visible = screen?.visibleFrame else { return NSRect(origin: .zero, size: size) }
@@ -247,8 +240,6 @@ final class CaptureController {
             panel.makeKeyAndOrderFront(nil)
         }
     }
-
-    // MARK: - Keys
 
     private func installMonitors(for panel: CapturePanel) {
         removeMonitors()
@@ -283,7 +274,10 @@ final class CaptureController {
             return true
         case kVK_Return, kVK_ANSI_KeypadEnter:
             guard flags.isEmpty || flags == .command else { return false }
-            if case .ask = model.view { choose(app.handoffTarget ?? .claudeCode); return true }
+            if case .ask = model.view {
+                choose(app.handoffTarget ?? .claudeCode)
+                return true
+            }
             save(ask: flags == .command)
             return true
         case kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4:
@@ -297,7 +291,6 @@ final class CaptureController {
             model.removeLastAttachment()
             return true
         case kVK_ANSI_V where flags == .command:
-            // Explicit user paste (⌘V): attach a clipboard image when no text is on the pasteboard.
             // swiftlint:disable:next no_direct_pasteboard_in_ui
             if NSPasteboard.general.string(forType: .string) == nil, let png = ContextGrabber.clipboardImagePNG() {
                 model.attachImage(png, source: "Pasted image")
@@ -312,9 +305,6 @@ final class CaptureController {
         }
     }
 
-    // MARK: - Screenshot
-
-    /// ⌘⇧S: hides the panel, runs the system's region capture, and attaches the result.
     private func takeScreenshot() {
         guard let panel else { return }
         isSuspended = true
@@ -334,6 +324,9 @@ final class CaptureController {
                 self.isSuspended = false
             }
         }
-        do { try process.run() } catch { isSuspended = false; panel.orderFrontRegardless() }
+        do { try process.run() } catch {
+            isSuspended = false
+            panel.orderFrontRegardless()
+        }
     }
 }

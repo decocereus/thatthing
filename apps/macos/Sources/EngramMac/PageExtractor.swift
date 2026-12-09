@@ -6,7 +6,6 @@ enum ExtractionSource: String, Sendable {
     case appleScriptJS, accessibility, none
 }
 
-/// What the HUD read from the page or document open in the target app.
 struct ExtractedPageContext: Sendable, Equatable {
     var bodyMarkdown: String?
     var wordCount: Int = 0
@@ -14,20 +13,16 @@ struct ExtractedPageContext: Sendable, Equatable {
     var author: String?
     var thumbnailURL: String?
     var selectedText: String?
-    /// `video`, `tweet`, `article`, or `link`.
     var captureTypeHint: String?
     var source: ExtractionSource = .none
 
     static let empty = ExtractedPageContext()
 
-    /// Enough text to save in place of a server-side fetch.
     var hasRichBody: Bool {
         wordCount >= 40 || (bodyMarkdown?.count ?? 0) >= 200
     }
 }
 
-/// Reads the live page from the target app without a browser extension.
-///
 /// Tier A runs a script in the active tab through Apple Events. Browsers ship with that off
 /// ("Allow JavaScript from Apple Events"), so Tier B walks the Accessibility tree instead,
 /// which needs no browser setting.
@@ -44,7 +39,6 @@ enum PageExtractor {
         }
     }
 
-    /// Blocks for up to a couple of seconds. Call off the main thread.
     static func extractBlocking(pid: pid_t, bundleID: String?, url: String?) -> ExtractedPageContext {
         let webURL = url.flatMap(normalizedWebURL)
         if let bundleID, let webURL, let page = JavaScriptTier.run(bundleID: bundleID, url: webURL) {
@@ -56,14 +50,13 @@ enum PageExtractor {
         return .empty
     }
 
-    /// Caps the body, counts words, and fills in what the URL alone can tell.
     static func finalize(_ raw: ExtractedPageContext, url: String?) -> ExtractedPageContext {
         var page = raw
         if var body = page.bodyMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty {
             if body.count > maxBodyChars {
                 body = String(body.prefix(maxBodyChars))
                 if let cut = body.range(of: "\n", options: .backwards),
-                   body.distance(from: body.startIndex, to: cut.lowerBound) > maxBodyChars / 2
+                    body.distance(from: body.startIndex, to: cut.lowerBound) > maxBodyChars / 2
                 {
                     body = String(body[..<cut.lowerBound])
                 }
@@ -89,8 +82,6 @@ enum PageExtractor {
         }
         return page
     }
-
-    // MARK: - URL helpers
 
     static func normalizedWebURL(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -132,7 +123,6 @@ enum PageExtractor {
         return host == "x.com" || host == "twitter.com"
     }
 
-    /// The account in `x.com/<handle>/status/...` or `x.com/<handle>/article/...`.
     static func xHandle(_ url: String?) -> String? {
         guard isXURL(url), let url, let comps = URLComponents(string: url) else { return nil }
         let path = comps.path.split(separator: "/").map(String.init)
@@ -140,7 +130,6 @@ enum PageExtractor {
         return path[0]
     }
 
-    /// Whether two web URLs point to the same page (ignoring scheme, `www.`, trailing slash, and fragment).
     static func samePageURL(_ lhs: String, _ rhs: String) -> Bool {
         guard let a = pageKey(lhs), let b = pageKey(rhs) else { return false }
         return a == b
@@ -155,18 +144,15 @@ enum PageExtractor {
         return "\(h)\(path)\(query)"
     }
 
-    // MARK: - Text helpers
-
-    /// Words that contain at least one letter or digit, so `#` and `-` markers don't count.
     static func wordCount(_ text: String) -> Int {
         text.split(whereSeparator: \.isWhitespace)
             .filter { $0.contains { $0.isLetter || $0.isNumber } }
             .count
     }
 
-    /// An AppleScript string literal, quotes included.
     static func appleScriptStringLiteral(_ text: String) -> String {
-        let escaped = text
+        let escaped =
+            text
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         return "\"\(escaped)\""
@@ -178,20 +164,15 @@ enum PageExtractor {
     }
 }
 
-// MARK: - Tier A: JavaScript in the active tab
-
 private enum JavaScriptTier {
     enum Dialect {
-        /// Chromium-based: `execute <tab> javascript "..."`.
         case chromium
-        /// Safari and Orion: `do JavaScript "..." in <document>`.
         case webKit
         case unsupported
     }
 
     private static let lock = NSLock()
     private static var dialects: [String: Dialect] = [:]
-    /// Browsers that refused recently, so the next capture skips straight to Tier B.
     private static var refusedUntil: [String: Date] = [:]
     private static let refusalBackoff: TimeInterval = 120
     private static let timeout: TimeInterval = 2.5
@@ -233,10 +214,9 @@ private enum JavaScriptTier {
             return nil
         }
         guard let data = output.data(using: .utf8),
-              let payload = try? JSONDecoder().decode(Payload.self, from: data)
+            let payload = try? JSONDecoder().decode(Payload.self, from: data)
         else { return nil }
 
-        // The user may have switched tabs since the HUD opened. Don't save another page's text.
         if let href = payload.href, !PageExtractor.samePageURL(href, url) {
             return nil
         }
@@ -254,7 +234,7 @@ private enum JavaScriptTier {
 
     private static func detectDialect(bundleID: String) -> Dialect {
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-              let xml = ContextGrabber.scriptingDefinitionXML(bundleURL: appURL)
+            let xml = ContextGrabber.scriptingDefinitionXML(bundleURL: appURL)
         else { return .unsupported }
         if xml.contains("name=\"execute\""), xml.contains("name=\"javascript\"") {
             return .chromium
@@ -266,7 +246,6 @@ private enum JavaScriptTier {
     }
 
     /// Runs AppleScript in a child `osascript`, since `NSAppleScript` is main-thread only.
-    /// Returns stdout, or nil on a non-zero exit or timeout.
     private static func runOSAScript(_ source: String) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -299,67 +278,64 @@ private enum JavaScriptTier {
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Self-contained; returns `JSON.stringify` of the fields `Payload` decodes.
     private static let script = #"""
-    (function(){
-    var d=document,loc=location,host=loc.hostname.replace(/^(www|m|mobile)\./,'');
-    function meta(s){var e=d.querySelector(s);return e?(e.getAttribute('content')||'').trim():''}
-    function txt(e){return e?(e.innerText||e.textContent||'').trim():''}
-    function flat(s){return String(s||'').split('\n').map(function(l){return l.replace(/[ \t ]+/g,' ').trim()}).filter(Boolean).join('\n')}
-    function md(root){
-    var c=root.cloneNode(true);
-    [].forEach.call(c.querySelectorAll('nav,aside,footer,header,script,style,noscript,svg,iframe,form,button'),function(e){e.remove()});
-    var out=[],seen={};
-    [].forEach.call(c.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre'),function(e){
-    if(e.parentElement&&e.parentElement.closest('li,blockquote,pre'))return;
-    var g=e.tagName,t=g==='PRE'?String(e.textContent||'').replace(/\s+$/,''):flat(e.textContent).replace(/\n/g,' ');
-    if(!t||seen[t])return;seen[t]=1;
-    if(g==='H1')t='# '+t;else if(g==='H2')t='## '+t;else if(/^H[3-6]$/.test(g))t='### '+t;
-    else if(g==='LI')t='- '+t;else if(g==='BLOCKQUOTE')t='> '+t;else if(g==='PRE')t='```\n'+t+'\n```';
-    out.push(t)});
-    var s='';out.forEach(function(t,i){s+=(i?(t.slice(0,2)==='- '&&out[i-1].slice(0,2)==='- '?'\n':'\n\n'):'')+t});
-    if(s.length<200){var f=flat(c.textContent);if(f.length>s.length)s=f}
-    return s}
-    var r={href:loc.href,title:'',author:'',thumbnailUrl:'',selectedText:'',captureType:'link',bodyMarkdown:''};
-    try{r.selectedText=String(window.getSelection()||'').trim().slice(0,10000)}catch(e){}
-    r.title=meta('meta[property="og:title"]')||d.title||'';
-    r.author=meta('meta[name="author"]')||meta('meta[property="article:author"]');
-    r.thumbnailUrl=meta('meta[property="og:image"]');
-    if(/(^|\.)youtube\.com$/.test(host)||host==='youtu.be'){
-    r.captureType='video';
-    var h=txt(d.querySelector('h1.ytd-watch-metadata,#title h1'));if(h)r.title=h;
-    var ch=txt(d.querySelector('ytd-video-owner-renderer #channel-name a,#owner #channel-name a'));if(ch)r.author=ch;
-    var id=new URLSearchParams(loc.search).get('v');if(id)r.thumbnailUrl='https://i.ytimg.com/vi/'+id+'/hqdefault.jpg';
-    r.bodyMarkdown=flat(txt(d.querySelector('ytd-watch-metadata #description-inline-expander,#description-inline-expander')));
-    }else if(/^(x|twitter)\.com$/.test(host)){
-    var pm=loc.pathname.match(/^\/([^\/]+)\/(status|article)\//),primary=pm&&pm[1]!=='i'?pm[1]:'';
-    var art=d.querySelector('[data-testid="twitterArticleReadView"]');
-    if(art){r.captureType='article';r.bodyMarkdown=md(art)}
-    else{
-    r.captureType='tweet';
-    function who(el){var a=el.querySelector('[data-testid="User-Name"] a[href^="/"]');return a?(a.getAttribute('href').split('/')[1]||''):''}
-    var tw=[].slice.call(d.querySelectorAll('article[data-testid="tweet"]'));
-    if(!primary&&tw.length)primary=who(tw[0]);
-    var parts=[];
-    tw.forEach(function(el){
-    if(primary&&who(el).toLowerCase()!==primary.toLowerCase())return;
-    var s=flat(txt(el.querySelector('[data-testid="tweetText"]')));
-    if(s&&parts.indexOf(s)<0)parts.push(s)});
-    r.bodyMarkdown=parts.join('\n\n---\n\n');
-    }
-    if(primary)r.author='@'+primary;
-    }else{
-    var root=d.querySelector('article')||d.querySelector('main')||d.querySelector('[role="main"]')||d.body;
-    r.bodyMarkdown=root?md(root):'';
-    r.captureType=r.bodyMarkdown.split(/\s+/).length>=180?'article':'link';
-    }
-    r.bodyMarkdown=String(r.bodyMarkdown||'').slice(0,28000);
-    return JSON.stringify(r);
-    })()
-    """#
+        (function(){
+        var d=document,loc=location,host=loc.hostname.replace(/^(www|m|mobile)\./,'');
+        function meta(s){var e=d.querySelector(s);return e?(e.getAttribute('content')||'').trim():''}
+        function txt(e){return e?(e.innerText||e.textContent||'').trim():''}
+        function flat(s){return String(s||'').split('\n').map(function(l){return l.replace(/[ \t ]+/g,' ').trim()}).filter(Boolean).join('\n')}
+        function md(root){
+        var c=root.cloneNode(true);
+        [].forEach.call(c.querySelectorAll('nav,aside,footer,header,script,style,noscript,svg,iframe,form,button'),function(e){e.remove()});
+        var out=[],seen={};
+        [].forEach.call(c.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre'),function(e){
+        if(e.parentElement&&e.parentElement.closest('li,blockquote,pre'))return;
+        var g=e.tagName,t=g==='PRE'?String(e.textContent||'').replace(/\s+$/,''):flat(e.textContent).replace(/\n/g,' ');
+        if(!t||seen[t])return;seen[t]=1;
+        if(g==='H1')t='# '+t;else if(g==='H2')t='## '+t;else if(/^H[3-6]$/.test(g))t='### '+t;
+        else if(g==='LI')t='- '+t;else if(g==='BLOCKQUOTE')t='> '+t;else if(g==='PRE')t='```\n'+t+'\n```';
+        out.push(t)});
+        var s='';out.forEach(function(t,i){s+=(i?(t.slice(0,2)==='- '&&out[i-1].slice(0,2)==='- '?'\n':'\n\n'):'')+t});
+        if(s.length<200){var f=flat(c.textContent);if(f.length>s.length)s=f}
+        return s}
+        var r={href:loc.href,title:'',author:'',thumbnailUrl:'',selectedText:'',captureType:'link',bodyMarkdown:''};
+        try{r.selectedText=String(window.getSelection()||'').trim().slice(0,10000)}catch(e){}
+        r.title=meta('meta[property="og:title"]')||d.title||'';
+        r.author=meta('meta[name="author"]')||meta('meta[property="article:author"]');
+        r.thumbnailUrl=meta('meta[property="og:image"]');
+        if(/(^|\.)youtube\.com$/.test(host)||host==='youtu.be'){
+        r.captureType='video';
+        var h=txt(d.querySelector('h1.ytd-watch-metadata,#title h1'));if(h)r.title=h;
+        var ch=txt(d.querySelector('ytd-video-owner-renderer #channel-name a,#owner #channel-name a'));if(ch)r.author=ch;
+        var id=new URLSearchParams(loc.search).get('v');if(id)r.thumbnailUrl='https://i.ytimg.com/vi/'+id+'/hqdefault.jpg';
+        r.bodyMarkdown=flat(txt(d.querySelector('ytd-watch-metadata #description-inline-expander,#description-inline-expander')));
+        }else if(/^(x|twitter)\.com$/.test(host)){
+        var pm=loc.pathname.match(/^\/([^\/]+)\/(status|article)\//),primary=pm&&pm[1]!=='i'?pm[1]:'';
+        var art=d.querySelector('[data-testid="twitterArticleReadView"]');
+        if(art){r.captureType='article';r.bodyMarkdown=md(art)}
+        else{
+        r.captureType='tweet';
+        function who(el){var a=el.querySelector('[data-testid="User-Name"] a[href^="/"]');return a?(a.getAttribute('href').split('/')[1]||''):''}
+        var tw=[].slice.call(d.querySelectorAll('article[data-testid="tweet"]'));
+        if(!primary&&tw.length)primary=who(tw[0]);
+        var parts=[];
+        tw.forEach(function(el){
+        if(primary&&who(el).toLowerCase()!==primary.toLowerCase())return;
+        var s=flat(txt(el.querySelector('[data-testid="tweetText"]')));
+        if(s&&parts.indexOf(s)<0)parts.push(s)});
+        r.bodyMarkdown=parts.join('\n\n---\n\n');
+        }
+        if(primary)r.author='@'+primary;
+        }else{
+        var root=d.querySelector('article')||d.querySelector('main')||d.querySelector('[role="main"]')||d.body;
+        r.bodyMarkdown=root?md(root):'';
+        r.captureType=r.bodyMarkdown.split(/\s+/).length>=180?'article':'link';
+        }
+        r.bodyMarkdown=String(r.bodyMarkdown||'').slice(0,28000);
+        return JSON.stringify(r);
+        })()
+        """#
 }
-
-// MARK: - Tier B: Accessibility tree
 
 private enum AccessibilityTier {
     static let nodeBudget = 2_800
@@ -376,9 +352,10 @@ private enum AccessibilityTier {
             _ = enableManualAccessibility(app)
         }
 
-        guard let window = AX.element(app, kAXFocusedWindowAttribute)
-            ?? AX.element(app, kAXMainWindowAttribute)
-            ?? AX.elements(app, kAXWindowsAttribute).first
+        guard
+            let window = AX.element(app, kAXFocusedWindowAttribute)
+                ?? AX.element(app, kAXMainWindowAttribute)
+                ?? AX.elements(app, kAXWindowsAttribute).first
         else { return nil }
 
         // WebKit and Chromium build the web tree on the first AX query, so it can start out empty.
@@ -403,7 +380,7 @@ private enum AccessibilityTier {
         let attribute = "AXManualAccessibility" as CFString
         var current: CFTypeRef?
         if AXUIElementCopyAttributeValue(app, attribute, &current) == .success,
-           (current as? Bool) == true
+            (current as? Bool) == true
         {
             return false
         }
@@ -411,9 +388,8 @@ private enum AccessibilityTier {
     }
 
     private static func extractWeb(webArea: AXUIElement, windowTitle: String?, url: String?) -> ExtractedPageContext? {
-        // Skip a web area showing another page than the one captured.
         if let url, let areaURL = AX.urlString(webArea, "AXURL"),
-           areaURL.hasPrefix("http"), !PageExtractor.samePageURL(areaURL, url)
+            areaURL.hasPrefix("http"), !PageExtractor.samePageURL(areaURL, url)
         {
             return nil
         }
@@ -448,14 +424,15 @@ private enum AccessibilityTier {
         }
 
         let words = PageExtractor.wordCount(markdown)
-        let hint: String? = if isX {
-            (url?.contains("/article/") == true || (walker.headingCount > 0 && words >= 180))
-                ? CaptureKind.article.apiValue : CaptureKind.tweet.apiValue
-        } else if url != nil {
-            words >= 180 ? CaptureKind.article.apiValue : CaptureKind.link.apiValue
-        } else {
-            nil
-        }
+        let hint: String? =
+            if isX {
+                (url?.contains("/article/") == true || (walker.headingCount > 0 && words >= 180))
+                    ? CaptureKind.article.apiValue : CaptureKind.tweet.apiValue
+            } else if url != nil {
+                words >= 180 ? CaptureKind.article.apiValue : CaptureKind.link.apiValue
+            } else {
+                nil
+            }
         return ExtractedPageContext(
             bodyMarkdown: markdown,
             title: pageTitle,
@@ -464,7 +441,6 @@ private enum AccessibilityTier {
         )
     }
 
-    /// Notes, TextEdit, Xcode: a text area holds the whole document. Otherwise walk the main scroll area.
     private static func extractNative(targets: ContentTargets, windowTitle: String?) -> ExtractedPageContext? {
         if let text = targets.textAreaValue, PageExtractor.wordCount(text) >= 5 {
             return ExtractedPageContext(bodyMarkdown: text, title: windowTitle, source: .accessibility)
@@ -479,7 +455,6 @@ private enum AccessibilityTier {
     }
 }
 
-/// The content-bearing elements of a window: its largest web area, text area, and scroll area.
 private struct ContentTargets {
     var webArea: AXUIElement?
     var webAreaIsEmpty = true
@@ -509,7 +484,7 @@ private struct ContentTargets {
                     targets.webArea = element
                     targets.webAreaIsEmpty = node.children.isEmpty
                 }
-                continue // nested web areas are iframes
+                continue  // nested web areas are iframes
             case kAXTextAreaRole:
                 if let value = node.value as? String, value.count > (targets.textAreaValue?.count ?? 0) {
                     targets.textAreaValue = value
@@ -532,7 +507,6 @@ private struct ContentTargets {
     }
 }
 
-/// One AX element's attributes, fetched in a single IPC round trip.
 private struct AXNode {
     var role = ""
     var subrole = ""
@@ -541,15 +515,16 @@ private struct AXNode {
     var detail: String?
     var children: [AXUIElement] = []
 
-    private static let attributes = [
-        kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute,
-        kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute,
-    ] as CFArray
+    private static let attributes =
+        [
+            kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute,
+            kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute,
+        ] as CFArray
 
     static func fetch(_ element: AXUIElement) -> AXNode {
         var raw: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &raw) == .success,
-              let values = raw as? [Any], values.count == 6
+            let values = raw as? [Any], values.count == 6
         else { return AXNode() }
         let usable = values.map { isError($0) ? nil : $0 }
         return AXNode(
@@ -579,7 +554,6 @@ private struct AXNode {
         "AXLandmarkContentInfo", "AXLandmarkSearch",
     ]
 
-    /// Navigation, toolbars, and controls: never page content.
     static func isChrome(_ node: AXNode) -> Bool {
         skippedRoles.contains(node.role) || skippedSubroles.contains(node.subrole)
     }
@@ -597,7 +571,6 @@ private struct AXNode {
     }
 }
 
-/// Builds reading-order Markdown from an AX subtree within a node budget and a deadline.
 private final class MarkdownWalker {
     private var budget: Int
     private let deadline: UInt64
@@ -613,7 +586,6 @@ private final class MarkdownWalker {
         self.xHandle = xHandle?.lowercased()
     }
 
-    /// Blocks separated by blank lines; consecutive list items stay a tight list.
     var markdown: String {
         var out = ""
         for (index, line) in lines.enumerated() {
@@ -625,7 +597,6 @@ private final class MarkdownWalker {
         return out
     }
 
-    /// Clears the output but keeps spending the same budget and deadline.
     func reset() {
         lines = []
         headingCount = 0
@@ -635,14 +606,12 @@ private final class MarkdownWalker {
         budget <= 0 || DispatchTime.now().uptimeNanoseconds >= deadline
     }
 
-    /// nil once the budget or deadline runs out, which unwinds every caller.
     private func fetch(_ element: AXUIElement) -> AXNode? {
         guard !isExhausted else { return nil }
         budget -= 1
         return AXNode.fetch(element)
     }
 
-    /// The first main landmark or article, breadth first.
     func findPreferredRoot(in root: AXUIElement) -> AXUIElement? {
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var index = 0
@@ -705,7 +674,6 @@ private final class MarkdownWalker {
         emit(inline.take())
     }
 
-    /// On an X status page, keeps only the posts by the account in the URL.
     private func walkPost(_ node: AXNode) {
         let before = lines.count
         walkChildren(of: node)
@@ -721,11 +689,12 @@ private final class MarkdownWalker {
 
     private func emitHeading(_ node: AXNode) {
         let text = PageExtractor.nonEmpty(node.title) ?? deepText(of: node, depth: 0)
-        let level: Int = if let number = node.value as? NSNumber, number.intValue > 0 {
-            min(number.intValue, 3)
-        } else {
-            2
-        }
+        let level: Int =
+            if let number = node.value as? NSNumber, number.intValue > 0 {
+                min(number.intValue, 3)
+            } else {
+                2
+            }
         if emit(text, prefix: String(repeating: "#", count: level) + " ") {
             headingCount += 1
         }
@@ -747,7 +716,6 @@ private final class MarkdownWalker {
         emit(deepText(of: node, depth: 0), prefix: "- ")
     }
 
-    /// A link's text when it holds only text, nil when it wraps headings or blocks.
     private func inlineText(of node: AXNode, depth: Int) -> String? {
         var run = InlineRun()
         for child in node.children {
@@ -768,7 +736,6 @@ private final class MarkdownWalker {
         return text.isEmpty ? PageExtractor.nonEmpty(node.title ?? node.detail) : text
     }
 
-    /// All text under a node on one line, for headings and list items.
     private func deepText(of node: AXNode, depth: Int) -> String {
         var run = InlineRun()
         collectText(node, depth: depth, into: &run)
@@ -790,7 +757,8 @@ private final class MarkdownWalker {
 
     @discardableResult
     private func emit(_ raw: String, prefix: String = "") -> Bool {
-        let text = raw
+        let text =
+            raw
             .replacingOccurrences(of: #"[ \t\u{00A0}]+"#, with: " ", options: .regularExpression)
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -820,13 +788,14 @@ private final class MarkdownWalker {
         if Self.noise.contains(lower) { return true }
         guard isX else { return false }
         if Self.xNoise.contains(lower) { return true }
-        // Engagement counts (`1.2K`, `340`), relative times (`2h`), and labels like `12 Likes`.
         if lower.range(of: #"^[\d.,]+[kmb]?$"#, options: .regularExpression) != nil { return true }
         if lower.range(of: #"^\d+[smhd]$"#, options: .regularExpression) != nil { return true }
         if lower.range(
             of: #"^[\d.,]+[kmb]? (replies|reply|reposts|repost|likes|like|views|view|bookmarks|bookmark|quotes)$"#,
             options: .regularExpression
-        ) != nil { return true }
+        ) != nil {
+            return true
+        }
         return false
     }
 }
@@ -852,12 +821,11 @@ private struct InlineRun {
     }
 }
 
-/// Single-attribute AX reads.
 private enum AX {
     static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success,
-              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID()
+            let ref, CFGetTypeID(ref) == AXUIElementGetTypeID()
         else { return nil }
         return (ref as! AXUIElement)
     }
@@ -884,7 +852,7 @@ private enum AX {
     static func area(_ element: AXUIElement) -> CGFloat {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &ref) == .success,
-              let ref, CFGetTypeID(ref) == AXValueGetTypeID()
+            let ref, CFGetTypeID(ref) == AXValueGetTypeID()
         else { return 0 }
         var size = CGSize.zero
         guard AXValueGetValue(ref as! AXValue, .cgSize, &size) else { return 0 }

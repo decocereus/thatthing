@@ -1,17 +1,12 @@
-//! Streamable HTTP MCP endpoint (`POST/GET/DELETE /mcp`).
-//!
-//! Authentication is strictly `Authorization: Bearer <token>` (query-string `?token=` is
-//! deliberately unsupported so secrets never leak into URLs, shell history, or proxy logs).
-
-use crate::state::{is_loopback_host_header, DaemonState};
+use crate::state::{DaemonState, is_loopback_host_header};
 use axum::{
+    Json,
     extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
-    Json,
 };
 use engram_core::load_or_init_config;
 use engram_mcp::McpServer;
@@ -27,7 +22,6 @@ use uuid::Uuid;
 
 #[derive(Deserialize, Default)]
 pub(crate) struct McpQuery {
-    /// Names the agent behind this endpoint for read telemetry (`?agent=claude-code`).
     agent: Option<String>,
 }
 
@@ -36,11 +30,9 @@ pub(crate) const MAX_MCP_SESSIONS: usize = 256;
 struct McpSessionEntry {
     agent: String,
     last_seen: u64,
-    /// Closing or setting `true` ends any `GET /mcp` SSE streams attached to this session.
     cancel: watch::Sender<bool>,
 }
 
-/// Bounded LRU session map for Streamable HTTP MCP (`Mcp-Session-Id -> entry`).
 #[derive(Default)]
 pub(crate) struct McpSessions {
     entries: HashMap<String, McpSessionEntry>,
@@ -63,7 +55,14 @@ impl McpSessions {
             let _ = evicted.cancel.send(true);
         }
         let (cancel, _) = watch::channel(false);
-        self.entries.insert(id, McpSessionEntry { agent, last_seen: seq, cancel });
+        self.entries.insert(
+            id,
+            McpSessionEntry {
+                agent,
+                last_seen: seq,
+                cancel,
+            },
+        );
     }
 
     pub(crate) fn touch(&mut self, id: &str) -> Option<(String, watch::Receiver<bool>)> {
@@ -101,18 +100,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn check_mcp_http_auth(vault_root: &Path, headers: &HeaderMap) -> Result<(), StatusCode> {
-    let (_, cfg) = load_or_init_config(vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (_, cfg) =
+        load_or_init_config(vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(secret) = effective_mcp_token(&cfg) {
         let provided = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            });
         let ok = provided.is_some_and(|p| constant_time_eq(p.as_bytes(), secret.as_bytes()));
         if !ok {
             return Err(StatusCode::UNAUTHORIZED);
         }
     } else if !is_loopback_host_header(headers) {
-        // Without a bearer token, `/mcp` is local-only: fail closed on foreign/missing `Host`.
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
@@ -134,7 +136,9 @@ fn extract_initialize_client_name(payload: &serde_json::Value) -> Option<String>
         if v.get("method").and_then(|m| m.as_str()) != Some("initialize") {
             return None;
         }
-        let raw = v.pointer("/params/clientInfo/name").and_then(|n| n.as_str())?;
+        let raw = v
+            .pointer("/params/clientInfo/name")
+            .and_then(|n| n.as_str())?;
         let cleaned: String = raw.trim().chars().take(64).collect();
         let cleaned = cleaned.trim().to_string();
         (!cleaned.is_empty()).then_some(cleaned)
@@ -280,7 +284,9 @@ pub(crate) async fn mcp_http_get(
             }
         },
     );
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 pub(crate) async fn mcp_http_delete(

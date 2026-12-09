@@ -1,10 +1,8 @@
-//! Space CRUD and loopback stdio-MCP notify routes.
-
-use crate::state::{emit_if_loopback, ApiError, ApiResult, DaemonState};
+use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
 use axum::{
+    Json,
     extract::{Path as AxPath, State},
     http::StatusCode,
-    Json,
 };
 use engram_protocol::{DaemonEventKind, SpaceCount};
 use serde::Deserialize;
@@ -30,12 +28,14 @@ pub(crate) async fn api_add_space(
 ) -> ApiResult<Vec<SpaceCount>> {
     let _config = st.config_lock.lock().await;
     let store = st.store.clone();
-    let counts = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<SpaceCount>, ApiError> {
-        let (_created, spaces) = store.create_space(&req.name, req.slug.as_deref(), &req.description)?;
-        Ok(store.read(|idx| idx.space_counts(&spaces))?)
-    })
-    .await
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let counts =
+        tokio::task::spawn_blocking(move || -> std::result::Result<Vec<SpaceCount>, ApiError> {
+            let (_created, spaces) =
+                store.create_space(&req.name, req.slug.as_deref(), &req.description)?;
+            Ok(store.read(|idx| idx.space_counts(&spaces))?)
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     st.emit(DaemonEventKind::SpacesChanged, None);
     Ok(Json(counts))
 }

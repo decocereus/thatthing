@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Library: one tab per kind, a list on the left, the item card on the right.
 struct LibraryView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -24,7 +23,10 @@ struct LibraryView: View {
         .task(id: LoadKey(kind: app.libraryKind, revision: client.revision)) { await load() }
     }
 
-    private struct LoadKey: Equatable { let kind: LibraryKind; let revision: Int }
+    private struct LoadKey: Equatable {
+        let kind: LibraryKind
+        let revision: Int
+    }
 
     private var list: some View {
         ScrollViewReader { proxy in
@@ -48,8 +50,14 @@ struct LibraryView: View {
             .focusable()
             .focusEffectDisabled()
             .focused($listFocused)
-            .onKeyPress(.downArrow) { move(1, proxy); return .handled }
-            .onKeyPress(.upArrow) { move(-1, proxy); return .handled }
+            .onKeyPress(.downArrow) {
+                move(1, proxy)
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                move(-1, proxy)
+                return .handled
+            }
             .onChange(of: app.selectedCaptureID) { _, id in
                 if let id { withAnimation(Motion.shift) { proxy.scrollTo(id) } }
             }
@@ -83,7 +91,6 @@ struct LibraryView: View {
     }
 }
 
-/// Underlined kind tabs with counts (.tabs).
 private struct KindTabs: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -124,7 +131,6 @@ private struct KindTabs: View {
     }
 }
 
-/// A list row (.li): kind icon, title over a one-line description, area chip.
 private struct LibraryRow: View {
     @ObservedObject var app: AppModel
     let hit: SearchHit
@@ -132,7 +138,9 @@ private struct LibraryRow: View {
     @State private var hovering = false
 
     var body: some View {
-        Button { app.selectedCaptureID = hit.id } label: {
+        Button {
+            app.selectedCaptureID = hit.id
+        } label: {
             HStack(spacing: 10) {
                 KindIcon(kind: LibraryKind(type: hit.type), size: 16).frame(width: 16)
                 VStack(alignment: .leading, spacing: 1) {
@@ -165,9 +173,7 @@ private struct LibraryRow: View {
     }
 }
 
-/// Shared descriptions for rows and the card.
 enum ItemText {
-    /// "Essay · 8 min read", "youtube.com · 12:04", "UI Design", "Screenshot", "Note".
     static func subtitle(_ c: any CaptureDescribing) -> String {
         var parts: [String] = []
         switch LibraryKind(type: c.type) {
@@ -183,7 +189,6 @@ enum ItemText {
         return parts.joined(separator: " · ")
     }
 
-    /// The small line above the card title: "Article · 8 min read", "Image · Receipt".
     static func kindLine(_ c: any CaptureDescribing) -> String {
         var parts = [LibraryKind(type: c.type).singular]
         if LibraryKind(type: c.type) == .images, let label = imageLabel(c) { parts.append(label) }
@@ -192,13 +197,15 @@ enum ItemText {
         return parts.joined(separator: " · ")
     }
 
-    /// What Engram decided an image shows: `ui-design` reads "UI Design", `receipt` "Receipt".
     static func imageLabel(_ c: any CaptureDescribing) -> String? {
         guard let raw = c.mediaCategory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         let acronyms: Set<String> = ["ui", "ux", "ai", "api", "pdf", "qr"]
-        return raw
+        return
+            raw
             .split { $0 == "-" || $0 == "_" || $0 == " " }
-            .map { word in acronyms.contains(word.lowercased()) ? word.uppercased() : word.prefix(1).uppercased() + word.dropFirst().lowercased() }
+            .map { word in
+                acronyms.contains(word.lowercased()) ? word.uppercased() : word.prefix(1).uppercased() + word.dropFirst().lowercased()
+            }
             .joined(separator: " ")
     }
 }

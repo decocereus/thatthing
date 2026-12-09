@@ -78,8 +78,6 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Frame
-
 private struct SettingsSidebar: View {
     @Binding var selection: SettingsPane
 
@@ -87,7 +85,9 @@ private struct SettingsSidebar: View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(SettingsPane.allCases) { pane in
                 let on = pane == selection
-                Button { selection = pane } label: {
+                Button {
+                    selection = pane
+                } label: {
                     Text(pane.title)
                         .textStyle(.bodyMedium, on ? Palette.text : Palette.text2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -118,7 +118,6 @@ private struct PaneHeader: View {
     }
 }
 
-/// A settings row: label and optional detail on the left, a control on the right, hairline on top.
 struct SettingRow<Trailing: View>: View {
     let title: String
     var detail: String? = nil
@@ -148,14 +147,12 @@ extension SettingRow where Trailing == EmptyView {
     }
 }
 
-/// Plain value on the right of a row.
 private struct RowValue: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View { Text(text).textStyle(.body, Palette.text2).lineLimit(1).truncationMode(.middle) }
 }
 
-/// Marks a control that the backend doesn't support yet.
 private struct NotWiredNote: View {
     let text: String
     var body: some View {
@@ -166,8 +163,6 @@ private struct NotWiredNote: View {
         .padding(.top, 10)
     }
 }
-
-// MARK: - General
 
 private struct GeneralPane: View {
     @ObservedObject var app: AppModel
@@ -187,8 +182,12 @@ private struct GeneralPane: View {
             .padding(.bottom, 18)
 
             SettingRow(title: "Capture shortcut", detail: "Change it in Capture") {
-                Button { app.settingsPane = .capture } label: { Kbd(app.captureShortcut.display) }
-                    .buttonStyle(PlainPressStyle())
+                Button {
+                    app.settingsPane = .capture
+                } label: {
+                    Kbd(app.captureShortcut.display)
+                }
+                .buttonStyle(PlainPressStyle())
             }
             SettingRow(title: "Open at login", detail: loginError, detailColor: Palette.text3) {
                 Toggle("", isOn: $openAtLogin).toggleStyle(QuietToggleStyle())
@@ -239,7 +238,10 @@ private struct ThemeSwatch: View {
                     case .light: Color(hex: 0xF5F5F7)
                     case .dark: Color(hex: 0x1E1E1E)
                     case .system:
-                        HStack(spacing: 0) { Color(hex: 0xF5F5F7); Color(hex: 0x1E1E1E) }
+                        HStack(spacing: 0) {
+                            Color(hex: 0xF5F5F7)
+                            Color(hex: 0x1E1E1E)
+                        }
                     }
                     miniWindow
                 }
@@ -258,7 +260,6 @@ private struct ThemeSwatch: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    /// A tiny pill bar so the swatch reads as the app, not a colour chip.
     private var miniWindow: some View {
         VStack(spacing: 5) {
             Capsule().fill(Color.gray.opacity(0.35)).frame(width: 34, height: 6)
@@ -267,8 +268,8 @@ private struct ThemeSwatch: View {
     }
 }
 
-private extension Color {
-    init(hex: UInt32) {
+extension Color {
+    fileprivate init(hex: UInt32) {
         self.init(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }
 }
@@ -277,7 +278,6 @@ private extension Color {
 enum LoginItem {
     static var isOn: Bool { SMAppService.mainApp.status == .enabled }
 
-    /// Returns an error message, or nil on success.
     static func set(_ on: Bool) -> String? {
         if DevSpace.isOn { return "Not changed in test runs" }
         guard Bundle.main.bundleURL.pathExtension == "app" else { return "Works in the installed app, not the dev build" }
@@ -289,8 +289,6 @@ enum LoginItem {
         }
     }
 }
-
-// MARK: - Capture
 
 private struct CapturePane: View {
     @ObservedObject var app: AppModel
@@ -310,7 +308,10 @@ private struct CapturePane: View {
             SettingRow(title: "Ask from anywhere", detail: "Opens Engram on Ask") {
                 Kbd(HotkeyShortcut.recall.display)
             }
-            SettingRow(title: "Attach what you're looking at", detail: "The page or selection in the app you were in. Remove it before saving if you don't want it.") {
+            SettingRow(
+                title: "Attach what you're looking at",
+                detail: "The page or selection in the app you were in. Remove it before saving if you don't want it."
+            ) {
                 Toggle("", isOn: $attachContext).toggleStyle(QuietToggleStyle())
             }
             SettingRow(title: "Save and ask", detail: "Saves, then offers to hand the thought to an agent") {
@@ -330,7 +331,6 @@ enum CaptureSettings {
     }
 }
 
-/// Click, then press the new combination. Esc cancels.
 struct ShortcutRecorder: View {
     @ObservedObject var app: AppModel
     @State private var recording = false
@@ -339,7 +339,9 @@ struct ShortcutRecorder: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
-            Button { recording ? stop() : start() } label: {
+            Button {
+                recording ? stop() : start()
+            } label: {
                 Text(recording ? "Type a shortcut" : app.captureShortcut.display)
                     .font(Typeface.geist(12.5, weight: 500))
                     .foregroundStyle(recording ? Palette.accent : Palette.text)
@@ -366,7 +368,10 @@ struct ShortcutRecorder: View {
         hint = "Use ⌘, ⌥ or ⌃ with a key"
         app.pauseShortcuts(true)
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 { stop(); return nil }
+            if event.keyCode == 53 {
+                stop()
+                return nil
+            }
             guard let shortcut = HotkeyShortcut(event: event) else {
                 hint = "Add ⌘, ⌥ or ⌃"
                 return nil
@@ -385,8 +390,6 @@ struct ShortcutRecorder: View {
         hint = nil
     }
 }
-
-// MARK: - Agents
 
 private struct AgentsPane: View {
     @ObservedObject var app: AppModel
@@ -421,7 +424,10 @@ private struct AgentsPane: View {
                 Button(copied ? "Copied" : "Copy config") {
                     Clipboard.copy(AgentsPane.mcpConfig(client))
                     copied = true
-                    Task { try? await Task.sleep(for: .seconds(1.6)); copied = false }
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.6))
+                        copied = false
+                    }
                 }
                 .buttonStyle(.outlineSmall)
             }
@@ -455,16 +461,15 @@ private struct AgentsPane: View {
         let name: String
         let detected: Bool
         let connected: Bool
-        /// T3 Code takes hand-offs but has no MCP entry to turn on or off.
         var usesMcp = true
         let detail: String
     }
 
-    /// Agents found by the scan, in catalog order, plus T3 Code from the harness check.
     private var rows: [AgentRow] {
         let scanned = client.scan?.harnesses ?? []
         let order = AgentCatalog.supported.map(\.slug)
-        return scanned
+        return
+            scanned
             .sorted { a, b in
                 if a.detected != b.detected { return a.detected }
                 return (order.firstIndex(of: a.slug) ?? 99) < (order.firstIndex(of: b.slug) ?? 99)
@@ -494,8 +499,6 @@ private struct AgentsPane: View {
         return parts.joined(separator: " · ")
     }
 
-    /// Per-agent read totals from `capture_agent_reads`. Any remaining reads (such as reads from
-    /// unnamed MCP clients) stay in `unattributedReads` instead of being dropped or reassigned.
     private func loadReads() async {
         guard let activity = try? await client.fetchActivity(limit: 1000) else { return }
         var totals: [String: Int] = [:]
@@ -529,7 +532,6 @@ private struct AgentsPane: View {
         }
     }
 
-    /// Removes only Engram's entry from the agent's MCP config. Its other servers stay.
     private func disconnect(_ row: AgentRow) {
         busy = row.id
         Task {
@@ -543,7 +545,6 @@ private struct AgentsPane: View {
         }
     }
 
-    /// Probes sign-in again, so a fresh `claude auth login` or `codex login` shows at once.
     private func recheck() {
         rechecking = true
         Task {
@@ -571,8 +572,6 @@ private struct AgentsPane: View {
     }
 }
 
-/// Shared T3 Code connection row used in Settings → Agents and Onboarding Step 4.
-/// Detects `/Applications/T3 Code*.app` and lets the user paste or clear `t3_code_mcp_url`.
 struct T3CodeSetupRow: View {
     @ObservedObject var client: DaemonClient
     @Binding var harnesses: [HarnessStatus]
@@ -699,7 +698,8 @@ struct T3CodeSetupRow: View {
                 let stillActiveFromEnv = rechecked?.first { $0.id == "t3-code" }?.installed == true
                 let msg: String
                 if trimmed.isEmpty {
-                    msg = stillActiveFromEnv
+                    msg =
+                        stillActiveFromEnv
                         ? "Cleared saved URL · still active via ENGRAM_T3_MCP_URL"
                         : "Cleared T3 Code MCP URL"
                 } else {
@@ -714,14 +714,11 @@ struct T3CodeSetupRow: View {
     }
 }
 
-/// The scan and the harness check name agents differently.
 enum HarnessID {
     static func status(forScan slug: String) -> String {
         slug == "claude-code" ? "claude" : slug
     }
 }
-
-// MARK: - Profile
 
 private struct ProfilePane: View {
     @ObservedObject var client: DaemonClient
@@ -816,7 +813,7 @@ private struct ProfilePane: View {
                         .buttonStyle(.primarySmall)
                         .disabled(saving || !isDirty || changedExternally)
                     if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       let template = profile?.template, !template.isEmpty
+                        let template = profile?.template, !template.isEmpty
                     {
                         Button("Use template") { draft = template }
                             .buttonStyle(.outlineSmall)
@@ -937,8 +934,6 @@ private struct ProfilePane: View {
     }
 }
 
-// MARK: - Sync
-
 private struct SyncPane: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -982,8 +977,12 @@ private struct SyncPane: View {
                             Button(syncing ? "Unlocking…" : "Unlock & sync") { syncNow(passphrase: unlockPassphrase) }
                                 .buttonStyle(.primary)
                                 .disabled(unlockPassphrase.isEmpty || syncing)
-                            Button("Cancel") { needsUnlock = false; unlockPassphrase = ""; error = nil }
-                                .buttonStyle(.outline)
+                            Button("Cancel") {
+                                needsUnlock = false
+                                unlockPassphrase = ""
+                                error = nil
+                            }
+                            .buttonStyle(.outline)
                         }
                     }
                     .padding(.top, 14)
@@ -1081,8 +1080,6 @@ private struct SyncPane: View {
     }
 }
 
-// MARK: - Vault
-
 private struct VaultPane: View {
     @ObservedObject var client: DaemonClient
 
@@ -1108,8 +1105,6 @@ private struct VaultPane: View {
     }
 }
 
-/// The engine that files each save. Custom asks for an endpoint and the name of the
-/// environment variable holding its key; the key itself never passes through the app.
 private struct FilingSettings: View {
     @ObservedObject var client: DaemonClient
     @State private var settings: SettingsResponse?
@@ -1181,7 +1176,10 @@ private struct FilingSettings: View {
                 .padding(.horizontal, 10).frame(height: 30)
                 .ringed(Palette.panel, radius: 8, ring: Palette.line2)
             HStack {
-                Button("Cancel") { editingCustom = false; error = nil }.buttonStyle(.outline)
+                Button("Cancel") {
+                    editingCustom = false
+                    error = nil
+                }.buttonStyle(.outline)
                 Button("Use this endpoint") { saveCustom() }
                     .buttonStyle(.primary)
                     .disabled(endpoint.trimmingCharacters(in: .whitespaces).isEmpty || saving)
@@ -1220,8 +1218,6 @@ private struct FilingSettings: View {
         save(DecisionsPatch(provider: provider))
     }
 
-    /// Sends the endpoint only when it was edited: the daemon shows it without credentials, so
-    /// echoing it back unchanged could drop them.
     private func saveCustom() {
         let typed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let env = keyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1245,8 +1241,6 @@ private struct FilingSettings: View {
     }
 }
 
-/// Opt-in on-device video speech-to-text. Reuses an already-downloaded model on disk immediately,
-/// or explicitly asks the user before downloading Cohere Transcribe 2 (~2.4 GB).
 struct VideoTranscriptionSettingsView: View {
     @ObservedObject var client: DaemonClient
     @State private var settings: SettingsResponse?
@@ -1391,12 +1385,14 @@ struct VideoTranscriptionSettingsView: View {
         if status.cohereModelPresent && !status.cohereRuntimeReady {
             return "Cohere Transcribe 2 is already cached on this Mac. Install mlx-audio to run it locally with zero extra model downloads."
         }
-        return "Runs locally on Apple Silicon (Apache 2.0) and is stored in the shared HuggingFace cache so other apps can reuse it. Nothing leaves this Mac."
+        return
+            "Runs locally on Apple Silicon (Apache 2.0) and is stored in the shared HuggingFace cache so other apps can reuse it. Nothing leaves this Mac."
     }
 
     private var missingDownloadPrereq: String? {
         if !status.appleSilicon {
-            return "Cohere Transcribe 2 MLX requires an Apple Silicon Mac. You can still place a ggml Whisper model on disk with whisper-cli."
+            return
+                "Cohere Transcribe 2 MLX requires an Apple Silicon Mac. You can still place a ggml Whisper model on disk with whisper-cli."
         }
         if !status.cohereRuntimeReady && status.missingTools.contains("uv") {
             return "Install uv first (brew install uv) so Engram can set up the MLX runtime."
@@ -1497,12 +1493,10 @@ struct VideoTranscriptionSettingsView: View {
             }
             return
         }
-        // If a reusable model & runtime are already on disk, turn on immediately with zero download.
         if status.ready {
             confirmingDownload = false
             patch(VideoTranscriptionPatch(enabled: true))
         } else {
-            // Otherwise ask the user explicitly before downloading anything.
             confirmingDownload = true
         }
     }
@@ -1561,8 +1555,6 @@ struct VideoTranscriptionSettingsView: View {
     }
 }
 
-// MARK: - Updates
-
 private struct UpdatesPane: View {
     @ObservedObject var app: AppModel
     @AppStorage("updateChannel") private var channel = "stable"
@@ -1596,8 +1588,6 @@ enum AppVersion {
         return build.map { "\(short) (\($0))" } ?? short
     }
 }
-
-// MARK: - About
 
 private struct AboutPane: View {
     @ObservedObject var client: DaemonClient

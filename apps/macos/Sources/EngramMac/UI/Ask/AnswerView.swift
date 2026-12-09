@@ -1,8 +1,5 @@
 import SwiftUI
 
-/// The Ask conversation: earlier exchanges from this session above the latest one, each with
-/// the question bubble, who answered, the answer laid out as Markdown with clickable `[n]`
-/// sources, and the sources as ruled rows. The latest turn ends with the hand-off row.
 struct AnswerView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
@@ -12,9 +9,14 @@ struct AnswerView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        Button { model.backHome() } label: {
-                            HStack(spacing: 4) { IconView(.left, size: 13); Text("Ask") }
-                                .textStyle(.secondary, Palette.text2)
+                        Button {
+                            model.backHome()
+                        } label: {
+                            HStack(spacing: 4) {
+                                IconView(.left, size: 13)
+                                Text("Ask")
+                            }
+                            .textStyle(.secondary, Palette.text2)
                         }
                         .buttonStyle(PlainPressStyle())
                         .keyboardShortcut(.escape, modifiers: [])
@@ -60,12 +62,12 @@ struct AnswerView: View {
     private static let latest = "latest-turn"
 
     private var current: Turn {
-        Turn(question: model.question, answer: model.answer, sources: model.sources,
-             harness: model.activeHarness, error: model.answerError, answering: model.answering)
+        Turn(
+            question: model.question, answer: model.answer, sources: model.sources,
+            harness: model.activeHarness, error: model.answerError, answering: model.answering)
     }
 }
 
-/// What one exchange shows, for the live turn and the ones above it.
 private struct Turn {
     let question: String
     let answer: String
@@ -135,13 +137,15 @@ private struct TurnView: View {
                 .hairline(.bottom)
             }
         }
-        .environment(\.openURL, OpenURLAction { url in
-            guard url.scheme == AnswerInline.citeScheme else { return .systemAction }
-            if let n = Int(url.host ?? ""), turn.sources.indices.contains(n - 1) {
-                withAnimation(Motion.shift) { app.reveal(captureID: turn.sources[n - 1].id) }
-            }
-            return .handled
-        })
+        .environment(
+            \.openURL,
+            OpenURLAction { url in
+                guard url.scheme == AnswerInline.citeScheme else { return .systemAction }
+                if let n = Int(url.host ?? ""), turn.sources.indices.contains(n - 1) {
+                    withAnimation(Motion.shift) { app.reveal(captureID: turn.sources[n - 1].id) }
+                }
+                return .handled
+            })
     }
 
     @ViewBuilder private var answerBody: some View {
@@ -166,7 +170,6 @@ private struct TurnView: View {
     }
 }
 
-/// "Answered by Claude Code", or a pulsing dot with what is happening while the answer streams.
 private struct Attribution: View {
     let turn: Turn
 
@@ -205,7 +208,10 @@ private struct PulseDot: View {
         Dot(color: Palette.accent, size: 6)
             .opacity(lit ? 1 : 0.25)
             .onAppear {
-                guard !Motion.reduceMotion else { lit = true; return }
+                guard !Motion.reduceMotion else {
+                    lit = true
+                    return
+                }
                 withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { lit = true }
             }
     }
@@ -243,7 +249,6 @@ private struct SourceRow: View {
     }
 }
 
-/// "Start a thread with this" (.hand).
 private struct HandoffRow: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
@@ -274,7 +279,6 @@ private struct HandoffRow: View {
         .ringed(Palette.panel, radius: Radius.card)
     }
 
-    /// "the 1 save" or "the N saves", capped at the 20 the hand-off sends.
     private var savesPhrase: String {
         let n = min(model.sources.count, 20)
         return n == 1 ? "the 1 save" : "the \(n) saves"

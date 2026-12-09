@@ -1,16 +1,16 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use engram_core::{
-    default_vault_dir, init_vault, list_captures, load_or_init_config, lock_config,
-    read_capture_by_id, save_config, scan_machine, VaultPaths,
+    VaultPaths, default_vault_dir, init_vault, list_captures, load_or_init_config, lock_config,
+    read_capture_by_id, save_config, scan_machine,
 };
 use engram_crypto::VaultKey;
 use engram_daemon::{
-    build_status, connect_harnesses, resolve_stdio_daemon_url, run_daemon, VaultStoreIndexSink,
+    VaultStoreIndexSink, build_status, connect_harnesses, resolve_stdio_daemon_url, run_daemon,
 };
 use engram_index::{
-    capture_with_enrichment, enrich_capture_by_id, update_capture, BrainIndex, CaptureFilter,
-    ClassifyInput, LocalClassifier, SemanticEngine, VaultStore,
+    BrainIndex, CaptureFilter, ClassifyInput, LocalClassifier, SemanticEngine, VaultStore,
+    capture_with_enrichment, enrich_capture_by_id, update_capture,
 };
 use engram_mcp::McpServer;
 use engram_protocol::{CaptureItem, CaptureRequest, CaptureType};
@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// The one-shot CLI can wait longer than the daemon HTTP search route (e.g. for Ollama to load).
 const CLI_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
@@ -210,7 +209,9 @@ async fn main() -> Result<()> {
             let bin = std::env::current_exe()?.to_string_lossy().to_string();
             let results = connect_harnesses(&home, &harness, &bin, &paths.root.to_string_lossy());
             if results.is_empty() {
-                println!("No supported AI apps detected. Install one (Claude Desktop, Cursor, …) or name it explicitly, e.g. `engram connect cursor`.");
+                println!(
+                    "No supported AI apps detected. Install one (Claude Desktop, Cursor, …) or name it explicitly, e.g. `engram connect cursor`."
+                );
             }
             for r in results {
                 match (&r.file, &r.error) {
@@ -289,7 +290,10 @@ async fn main() -> Result<()> {
                 Some(e) => e.query_vector_within(&query, CLI_EMBED_TIMEOUT).await,
                 None => None,
             };
-            let semantic = engine.as_deref().zip(vector.as_deref()).map(|(e, v)| e.semantic_query(v));
+            let semantic = engine
+                .as_deref()
+                .zip(vector.as_deref())
+                .map(|(e, v)| e.semantic_query(v));
             let hits = BrainIndex::open(&paths.index_db)?.search_hybrid(
                 &query,
                 &CaptureFilter {
@@ -388,10 +392,12 @@ async fn main() -> Result<()> {
                 let Some(url) = item.frontmatter.source_url.clone() else {
                     continue;
                 };
-                let body_is_bare_url = item.body.trim() == url.trim() || item.body.trim().len() < 120;
+                let body_is_bare_url =
+                    item.body.trim() == url.trim() || item.body.trim().len() < 120;
                 let needs_enrich = body_is_bare_url || item.frontmatter.author.is_none();
-                let needs_reclassify =
-                    reclassify && item.frontmatter.space == "inbox" && item.frontmatter.confidence < 1.0;
+                let needs_reclassify = reclassify
+                    && item.frontmatter.space == "inbox"
+                    && item.frontmatter.confidence < 1.0;
                 if !needs_enrich && !needs_reclassify {
                     continue;
                 }
@@ -482,16 +488,23 @@ async fn main() -> Result<()> {
                 let url = format!("{base}{path}");
                 let handle = tokio::spawn(async move {
                     let req = http.post(url);
-                    let req = if let Some(b) = body { req.json(&b) } else { req };
+                    let req = if let Some(b) = body {
+                        req.json(&b)
+                    } else {
+                        req
+                    };
                     let _ = req.send().await;
                 });
                 let mut list = pending.lock().unwrap_or_else(|p| p.into_inner());
                 list.retain(|h| !h.is_finished());
                 list.push(handle);
             };
-            let (read_http, read_vault, read_pending) = (http.clone(), vault_root.clone(), pending.clone());
-            let (space_http, space_vault, space_pending) = (http.clone(), vault_root.clone(), pending.clone());
-            let (profile_http, profile_vault, profile_pending) = (http, vault_root.clone(), pending.clone());
+            let (read_http, read_vault, read_pending) =
+                (http.clone(), vault_root.clone(), pending.clone());
+            let (space_http, space_vault, space_pending) =
+                (http.clone(), vault_root.clone(), pending.clone());
+            let (profile_http, profile_vault, profile_pending) =
+                (http, vault_root.clone(), pending.clone());
             let server = McpServer::new(vault_root)
                 .with_read_observer(Arc::new(move |capture_id, agent| {
                     notify(
@@ -560,7 +573,8 @@ async fn main() -> Result<()> {
                 .context("vault key salt missing (run `engram login` first)")?;
             let key = VaultKey::derive_from_passphrase(&passphrase, salt)?;
             let store = Arc::new(VaultStore::open(&vault_root)?);
-            let engine = SyncEngine::new(paths).with_index_sink(Arc::new(VaultStoreIndexSink(store)));
+            let engine =
+                SyncEngine::new(paths).with_index_sink(Arc::new(VaultStoreIndexSink(store)));
             let rep = engine.sync_once(&cfg, &key).await?;
             println!(
                 "Synced vault (rev {}): pulled {}, pushed {}, conflicts {}",
@@ -578,7 +592,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Load the configured embedder on a blocking thread (Apple's model takes a moment).
 async fn load_semantic(cfg: &engram_protocol::EngramConfig) -> Option<Arc<SemanticEngine>> {
     let embeddings = cfg.embeddings.clone();
     tokio::task::spawn_blocking(move || SemanticEngine::from_config(&embeddings))

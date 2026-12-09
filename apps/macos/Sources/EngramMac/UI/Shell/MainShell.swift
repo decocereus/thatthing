@@ -2,11 +2,9 @@ import AppKit
 import SwiftUI
 
 enum ShellMetrics {
-    /// The title bar strip (.bar): traffic lights, the tabs, sync status and settings.
     static let barHeight: CGFloat = 42
 }
 
-/// The main window's root: a 42pt bar with centred pill tabs over the current tab.
 struct MainShell: View {
     @ObservedObject var app: AppModel
     let client: DaemonClient
@@ -45,7 +43,9 @@ private struct TitleBar: View {
             HStack(spacing: 12) {
                 Spacer()
                 SyncBadge(client: client)
-                Button { app.openSettings(nil) } label: {
+                Button {
+                    app.openSettings(nil)
+                } label: {
                     IconView(.settings, size: 16).foregroundStyle(Palette.text2)
                         .frame(width: 26, height: 26)
                 }
@@ -60,7 +60,6 @@ private struct TitleBar: View {
     }
 }
 
-/// "● Synced" in the title bar.
 struct SyncBadge: View {
     @ObservedObject var client: DaemonClient
 
@@ -96,7 +95,6 @@ struct ToastPill: View {
     }
 }
 
-/// Lets the empty parts of the bar drag the window, like a normal title bar.
 struct BarDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { DragView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
@@ -113,15 +111,20 @@ struct BarDragArea: NSViewRepresentable {
     }
 }
 
-/// ⌘1–⌘3 switch tabs. Hidden buttons so the shortcuts work whatever has focus.
 private struct KeyboardShortcuts: View {
     @ObservedObject var app: AppModel
     var body: some View {
         ZStack {
-            Button("") { app.tab = .ask; app.focusAskTrigger += 1 }.keyboardShortcut("1", modifiers: .command)
+            Button("") {
+                app.tab = .ask
+                app.focusAskTrigger += 1
+            }.keyboardShortcut("1", modifiers: .command)
             Button("") { app.tab = .brain }.keyboardShortcut("2", modifiers: .command)
             Button("") { app.tab = .library }.keyboardShortcut("3", modifiers: .command)
-            Button("") { app.tab = .ask; app.focusAskTrigger += 1 }.keyboardShortcut("k", modifiers: .command)
+            Button("") {
+                app.tab = .ask
+                app.focusAskTrigger += 1
+            }.keyboardShortcut("k", modifiers: .command)
         }
         .opacity(0)
         .frame(width: 0, height: 0)

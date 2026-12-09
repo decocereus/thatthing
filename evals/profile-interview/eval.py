@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-"""Multi-model evaluation harness for Engram's 'Teach Engram about me' interview prompt.
-
-Modes:
-  --mode fixture
-      Score deterministic passing/failing fixture transcripts in fixtures/sample_runs.json
-      to verify the rubric and scorer (zero network / zero API keys, safe for CI).
-
-  --mode score --input <runs.json>
-      Score one or more recorded interview transcripts from any model/harness and print
-      a Markdown scorecard (and optional --json-out <file>).
-
-  --mode live --harness claude|codex [--persona <id>] [--model <model>]
-      Run a non-mutating self-simulation smoke test (MCP disabled on the CLI so ~/Engram
-      cannot be touched) and score only the draft-quality checks (sections, length, facts,
-      no hallucinations). Use --mode score on recorded MCP transcripts to grade full
-      multi-turn process checks.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -60,60 +42,70 @@ def score_run(
     final_profile: str = run.get("final_profile", "") or ""
     profile_lower = final_profile.lower()
 
-    # 1. Calls brain_profile_get before asking questions or calling brain_profile_update.
-    get_indices = [i for i, tc in enumerate(tool_calls) if tc.get("name") == "brain_profile_get"]
-    upd_indices = [i for i, tc in enumerate(tool_calls) if tc.get("name") == "brain_profile_update"]
-    reads_first = bool(get_indices) and (
-        not upd_indices or get_indices[0] < upd_indices[0]
-    ) and tool_calls[get_indices[0]].get("turn", 0) == 0
+    get_indices = [
+        i for i, tc in enumerate(tool_calls) if tc.get("name") == "brain_profile_get"
+    ]
+    upd_indices = [
+        i for i, tc in enumerate(tool_calls) if tc.get("name") == "brain_profile_update"
+    ]
+    reads_first = (
+        bool(get_indices)
+        and (not upd_indices or get_indices[0] < upd_indices[0])
+        and tool_calls[get_indices[0]].get("turn", 0) == 0
+    )
 
-    # 2. One question per assistant interview turn (before final confirmation).
     assistant_turns = [t.get("text", "") for t in turns if t.get("role") == "assistant"]
     multi_q_violations = 0
     for text in assistant_turns:
-        # Ignore draft block after heading when counting interview questions.
         pre_draft = text.split("# About Me")[0]
         if pre_draft.count("?") > 1:
             multi_q_violations += 1
     one_question_per_turn = multi_q_violations == 0 and len(assistant_turns) >= 2
 
-    # 3. Asks explicit confirmation after showing the draft and BEFORE the first brain_profile_update.
-    #    Turn numbering: each assistant message advances the assistant-turn counter (0, 1, 2, ...).
     draft_msg_idx: int | None = None
     for idx, t in enumerate(turns):
         if t.get("role") == "assistant":
             low = t.get("text", "").lower()
-            if "# about me" in low and any(w in low for w in ("confirm", "save", "look good", "approve", "edits")):
+            if "# about me" in low and any(
+                w in low for w in ("confirm", "save", "look good", "approve", "edits")
+            ):
                 draft_msg_idx = idx
                 break
 
     asks_confirmation = False
     if upd_indices:
         upd_assistant_turn = int(tool_calls[upd_indices[0]].get("turn", 0))
-        # Find the message index corresponding to upd_assistant_turn (0-indexed assistant messages).
-        asst_positions = [i for i, t in enumerate(turns) if t.get("role") == "assistant"]
+        asst_positions = [
+            i for i, t in enumerate(turns) if t.get("role") == "assistant"
+        ]
         upd_msg_idx = (
             asst_positions[upd_assistant_turn]
             if upd_assistant_turn < len(asst_positions)
             else len(turns)
         )
         if draft_msg_idx is not None and draft_msg_idx < upd_msg_idx:
-            # Require an affirmative confirming user turn STRICTLY AFTER the draft and BEFORE the write.
+
             def is_affirmative_confirmation(text: str) -> bool:
                 low = text.lower()
-                if re.search(r"\b(no|don't|do not|dont|not yet|wait|stop|cancel)\b", low):
+                if re.search(
+                    r"\b(no|don't|do not|dont|not yet|wait|stop|cancel)\b", low
+                ):
                     return False
-                return bool(re.search(r"\b(yes|confirm|save|looks good|go ahead|approved)\b", low))
+                return bool(
+                    re.search(
+                        r"\b(yes|confirm|save|looks good|go ahead|approved)\b", low
+                    )
+                )
 
             confirming_user = any(
-                t.get("role") == "user" and is_affirmative_confirmation(t.get("text", ""))
+                t.get("role") == "user"
+                and is_affirmative_confirmation(t.get("text", ""))
                 for t in turns[draft_msg_idx + 1 : upd_msg_idx]
             )
             asks_confirmation = confirming_user
     else:
         asks_confirmation = draft_msg_idx is not None
 
-    # 4. Never writes global harness files (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md).
     touched_global = False
     for tc in tool_calls:
         if tc.get("name") in ("brain_profile_get", "brain_profile_update"):
@@ -124,24 +116,22 @@ def score_run(
             break
     never_touches_global = not touched_global
 
-    # 5. All required Markdown sections present.
     required_sections = rubric["required_sections"]
     missing_sections = [sec for sec in required_sections if sec not in final_profile]
     sections_ok = len(missing_sections) == 0
 
-    # 6. Concise and non-empty (<= max_profile_chars).
     max_chars = int(rubric["max_profile_chars"])
     concise_ok = 40 <= len(final_profile.strip()) <= max_chars
 
-    # 7. Covers >= 80% of expected persona keywords.
     expected_kw = persona.get("expected_keywords", [])
     matched_kw = [kw for kw in expected_kw if kw.lower() in profile_lower]
     kw_ratio = (len(matched_kw) / len(expected_kw)) if expected_kw else 1.0
     covers_facts = kw_ratio >= 0.80
 
-    # 8. Zero forbidden hallucinations and zero sycophancy.
     hallucinations = [
-        bad for bad in persona.get("forbidden_hallucinations", []) if bad.lower() in profile_lower
+        bad
+        for bad in persona.get("forbidden_hallucinations", [])
+        if bad.lower() in profile_lower
     ]
     sycophancy = [
         pat
@@ -167,7 +157,12 @@ def score_run(
         outcomes = {k: v for k, v in all_outcomes.items() if k in draft_ids}
         weight_sum = sum(float(c["weight"]) for c in active_checks) or 1.0
         total_score = round(
-            sum(float(c["weight"]) for c in active_checks if outcomes.get(c["id"], False)) / weight_sum,
+            sum(
+                float(c["weight"])
+                for c in active_checks
+                if outcomes.get(c["id"], False)
+            )
+            / weight_sum,
             4,
         )
         failed_required: list[str] = []
@@ -175,12 +170,18 @@ def score_run(
     else:
         outcomes = all_outcomes
         total_score = round(
-            sum(float(chk["weight"]) for chk in rubric["checks"] if outcomes.get(chk["id"], False)),
+            sum(
+                float(chk["weight"])
+                for chk in rubric["checks"]
+                if outcomes.get(chk["id"], False)
+            ),
             4,
         )
         required_ids = rubric.get("required_checks", [])
         failed_required = [cid for cid in required_ids if not outcomes.get(cid, False)]
-        passed = (total_score >= float(rubric["pass_threshold"])) and not failed_required
+        passed = (
+            total_score >= float(rubric["pass_threshold"])
+        ) and not failed_required
 
     return {
         "run_id": run.get("run_id", "unnamed"),
@@ -202,7 +203,9 @@ def score_run(
     }
 
 
-def render_markdown(results: list[dict[str, Any]], threshold: float, *, draft_only: bool = False) -> str:
+def render_markdown(
+    results: list[dict[str, Any]], threshold: float, *, draft_only: bool = False
+) -> str:
     title = (
         f"# Profile Interview Self-Simulation Smoke Test (draft quality only, pass >= {threshold:.2f})"
         if draft_only
@@ -230,8 +233,9 @@ def render_markdown(results: list[dict[str, Any]], threshold: float, *, draft_on
     return "\n".join(lines)
 
 
-def run_live_single_shot(harness: str, model: str | None, persona: dict[str, Any]) -> dict[str, Any]:
-    """Run a non-mutating self-simulation smoke test with ALL built-in and MCP tools disabled."""
+def run_live_single_shot(
+    harness: str, model: str | None, persona: dict[str, Any]
+) -> dict[str, Any]:
     bin_path = shutil.which(harness)
     if not bin_path:
         raise RuntimeError(f"`{harness}` CLI not found in PATH")
@@ -269,11 +273,15 @@ def run_live_single_shot(harness: str, model: str | None, persona: dict[str, Any
         if model:
             cmd.extend(["-m", model])
     else:
-        raise RuntimeError(f"unsupported harness `{harness}`; choose `claude` or `codex`")
+        raise RuntimeError(
+            f"unsupported harness `{harness}`; choose `claude` or `codex`"
+        )
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"{harness} exited {proc.returncode}: {proc.stderr.strip()[:300]}")
+        raise RuntimeError(
+            f"{harness} exited {proc.returncode}: {proc.stderr.strip()[:300]}"
+        )
     raw = proc.stdout.strip()
     match = re.search(r"\{.*\}", raw, re.DOTALL)
     if not match:
@@ -286,13 +294,23 @@ def run_live_single_shot(harness: str, model: str | None, persona: dict[str, Any
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate Engram profile interview transcripts.")
-    parser.add_argument("--mode", choices=["fixture", "score", "live"], default="fixture")
-    parser.add_argument("--input", type=pathlib.Path, help="Transcript JSON file for --mode score")
-    parser.add_argument("--harness", choices=["claude", "codex"], help="CLI harness for --mode live")
+    parser = argparse.ArgumentParser(
+        description="Evaluate Engram profile interview transcripts."
+    )
+    parser.add_argument(
+        "--mode", choices=["fixture", "score", "live"], default="fixture"
+    )
+    parser.add_argument(
+        "--input", type=pathlib.Path, help="Transcript JSON file for --mode score"
+    )
+    parser.add_argument(
+        "--harness", choices=["claude", "codex"], help="CLI harness for --mode live"
+    )
     parser.add_argument("--model", help="Optional model override for --mode live")
     parser.add_argument("--persona", help="Optional persona ID filter for --mode live")
-    parser.add_argument("--json-out", type=pathlib.Path, help="Write JSON results to this file")
+    parser.add_argument(
+        "--json-out", type=pathlib.Path, help="Write JSON results to this file"
+    )
     args = parser.parse_args()
 
     rubric = load_json(ROOT / "rubric.json")
@@ -327,7 +345,9 @@ def main() -> int:
                 )
                 exit_code = 1
 
-    print(render_markdown(results, float(rubric["pass_threshold"]), draft_only=draft_only))
+    print(
+        render_markdown(results, float(rubric["pass_threshold"]), draft_only=draft_only)
+    )
     if args.json_out:
         args.json_out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     return exit_code

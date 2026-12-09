@@ -1,15 +1,10 @@
 import Foundation
 
-// MARK: - Defensive decoding
-
-/// Value provider for `@Default` so missing, `null`, or mistyped fields never fail a daemon decode.
 protocol DefaultValue {
     associatedtype Value: Decodable
     static var defaultValue: Value { get }
 }
 
-/// Decodes a value defensively, falling back to `Provider.defaultValue` when the key is missing,
-/// `null`, or has an unexpected JSON type.
 @propertyWrapper
 struct Default<Provider: DefaultValue>: Decodable {
     var wrappedValue: Provider.Value
@@ -27,7 +22,6 @@ struct Default<Provider: DefaultValue>: Decodable {
 extension Default: Equatable where Provider.Value: Equatable {}
 extension Default: Hashable where Provider.Value: Hashable {}
 
-/// Decodes a non-blank string, treating missing, `null`, whitespace-only, or mistyped values as `Provider.defaultValue`.
 @propertyWrapper
 struct NonBlankDefault<Provider: DefaultValue>: Decodable where Provider.Value == String {
     var wrappedValue: String
@@ -39,7 +33,7 @@ struct NonBlankDefault<Provider: DefaultValue>: Decodable where Provider.Value =
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let raw = try? c.decode(String.self),
-           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             wrappedValue = raw
         } else {
@@ -50,7 +44,6 @@ struct NonBlankDefault<Provider: DefaultValue>: Decodable where Provider.Value =
 
 extension NonBlankDefault: Equatable, Hashable {}
 
-/// Decodes an optional string where missing, `null`, blank/whitespace-only, or mistyped values become `nil`.
 @propertyWrapper
 struct NonBlank: Decodable, Equatable, Hashable {
     var wrappedValue: String?
@@ -62,7 +55,7 @@ struct NonBlank: Decodable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let raw = try? c.decode(String.self),
-           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             wrappedValue = raw
         } else {
@@ -71,7 +64,6 @@ struct NonBlank: Decodable, Equatable, Hashable {
     }
 }
 
-/// Decodes an integer that may arrive as a JSON integer or float, defaulting to `0`.
 @propertyWrapper
 struct LossyInt: Decodable, Equatable, Hashable {
     var wrappedValue: Int
@@ -92,7 +84,6 @@ struct LossyInt: Decodable, Equatable, Hashable {
     }
 }
 
-/// Decodes an optional integer that may arrive as a JSON integer or float, defaulting to `nil`.
 @propertyWrapper
 struct OptionalLossyInt: Decodable, Equatable, Hashable {
     var wrappedValue: Int?
@@ -113,7 +104,6 @@ struct OptionalLossyInt: Decodable, Equatable, Hashable {
     }
 }
 
-/// Decodes an optional value defensively, treating missing, `null`, or mistyped values as `nil`.
 @propertyWrapper
 struct LossyOptional<T: Decodable>: Decodable {
     var wrappedValue: T?
@@ -187,21 +177,15 @@ enum Defaults {
     enum DefaultVideoModelDownload: DefaultValue { static var defaultValue: VideoModelDownloadState { VideoModelDownloadState() } }
 }
 
-// MARK: - API error envelope
-
 struct ApiErrorBody: Decodable, Equatable {
     @NonBlank var code: String?
     @NonBlank var error: String?
     @NonBlank var details: String?
 }
 
-// MARK: - Status
-
-/// One event from the daemon's `GET /api/events` stream. `revision` grows by one per vault change.
 struct DaemonEvent: Decodable, Equatable {
     let kind: String
     let id: String?
-    /// The agent behind an `agent_read` event.
     let agent: String?
     let revision: UInt64
 }
@@ -290,10 +274,6 @@ struct SpaceCount: Decodable, Identifiable, Equatable {
     }
 }
 
-// MARK: - Captures
-
-/// The fields a list row and a full capture share, so cards, the HUD, and the
-/// reader use the same derived values.
 protocol CaptureDescribing {
     var id: String { get }
     var type: String { get }
@@ -314,7 +294,6 @@ protocol CaptureDescribing {
     var status: String { get }
     var pinned: Bool { get }
     var enrichmentStatus: String? { get }
-    /// What an image shows ("ui-design", "receipt"), set when Engram files a screenshot.
     var mediaCategory: String? { get }
 }
 
@@ -352,21 +331,15 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
     @LossyOptional var confidence: Double?
     @NonBlankDefault<Defaults.ActiveStatus> var status: String
     @Default<Defaults.False> var pinned: Bool
-    /// Background enrichment state: "pending", "done", "failed", or nil.
     @NonBlank var enrichmentStatus: String?
     @Default<Defaults.ZeroDouble> var score: Double
     @Default<Defaults.EmptyString> var snippet: String
     @NonBlank var group: String?
     @NonBlank var mediaCategory: String?
-    /// Links in and out. Zero when the daemon omits it.
     @LossyInt var linkCount: Int
-    /// Opens from the app and agents combined.
     @LossyInt var accessCount: Int
-    /// Reads by agents over MCP. Zero when the daemon omits it.
     @LossyInt var agentReads: Int
-    /// The agent that read it last, as it named itself ("claude-code").
     @NonBlank var lastAgent: String?
-    /// Most recent handoff recorded on this capture, avoiding N+1 detail fetches in Ask.
     @LossyOptional var lastHandoff: CaptureHandoff?
 
     enum CodingKeys: String, CodingKey {
@@ -410,7 +383,6 @@ struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
     @LossyOptional var confidence: Double?
     @NonBlankDefault<Defaults.ActiveStatus> var status: String
     @Default<Defaults.False> var pinned: Bool
-    /// Background enrichment state: "pending", "done", "failed", or nil.
     @NonBlank var enrichmentStatus: String?
     @NonBlank var group: String?
     @NonBlank var mediaCategory: String?
@@ -440,13 +412,11 @@ struct CaptureItemResponse: Decodable, Equatable {
     @Default<Defaults.EmptyString> var body: String
 }
 
-/// One cursor-paginated slice of captures returned from `GET /api/v1/captures`.
 struct CapturePage: Equatable {
     let items: [SearchHit]
     let nextCursor: String?
 }
 
-/// Encoded with `.convertToSnakeCase`; nil fields are omitted.
 struct CaptureRequestPayload: Encodable {
     var content: String
     var intent: String
@@ -459,15 +429,11 @@ struct CaptureRequestPayload: Encodable {
     var tags: [String] = []
     var attachmentBase64: String?
     var attachmentExt: String?
-    /// True keeps `content` exactly as sent; the daemon skips its network fetch.
     var skipEnrich: Bool?
-    /// True saves right away and lets the daemon fetch the link in the background.
     var asyncEnrich: Bool?
-    /// Text Vision read out of the attached image. The daemon saves it under `## Text in Image`.
     var ocrText: String? = nil
 }
 
-/// A partial update. Only the fields that are set reach the daemon.
 struct CapturePatch: Encodable {
     var title: String?
     var space: String?
@@ -477,7 +443,6 @@ struct CapturePatch: Encodable {
     var pinned: Bool?
     var type: String?
     var body: String?
-    /// Adds a `## Text in Image` section below the note, once. The rest of the body is kept.
     var ocrText: String?
 }
 
@@ -505,8 +470,6 @@ struct PreviewResponse: Decodable, Equatable {
     }
 }
 
-// MARK: - Agents
-
 struct ScanReport: Decodable, Equatable {
     @Default<Defaults.EmptyArray<HarnessReport>> var harnesses: [HarnessReport]
 }
@@ -527,8 +490,6 @@ struct HarnessReport: Decodable, Identifiable, Equatable {
         case isEngramConnected = "engram_connected"
     }
 }
-
-// MARK: - Sync
 
 struct SyncCycleReport: Decodable, Equatable {
     @LossyInt var pulled: Int

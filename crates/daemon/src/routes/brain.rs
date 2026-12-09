@@ -1,14 +1,12 @@
-//! Brain graph, explicit links, related captures, and activity telemetry routes.
-
 use super::{cursor_error, paginated_response, resolve_capture_on};
-use crate::state::{is_loopback_peer, ApiError, ApiResult, DaemonState};
+use crate::state::{ApiError, ApiResult, DaemonState, is_loopback_peer};
 use axum::{
+    Json,
     extract::{Path as AxPath, Query, State},
     http::StatusCode,
     response::Response,
-    Json,
 };
-use engram_index::{resolve_link_target, BrainGraphOptions, BrainRoot, MAX_BRAIN_POINTS};
+use engram_index::{BrainGraphOptions, BrainRoot, MAX_BRAIN_POINTS, resolve_link_target};
 use engram_protocol::{
     AccessReportResponse, BrainGraph, CaptureItem, CaptureLink, DaemonEventKind, LinkSource,
     LinkTargetKind, RelatedHit,
@@ -156,7 +154,12 @@ pub(crate) async fn api_activity(
     State(st): State<DaemonState>,
     Query(q): Query<ActivityQuery>,
 ) -> Result<Response, ApiError> {
-    let capture_id = match q.capture_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let capture_id = match q
+        .capture_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(resolve_capture_on(&st, raw)?),
         None => None,
     };
@@ -180,13 +183,15 @@ pub(crate) async fn api_record_access(
     AxPath(id): AxPath<String>,
 ) -> ApiResult<AccessReportResponse> {
     let id = resolve_capture_on(&st, &id)?;
-    let (access_count, agent_reads) = st.store.write(|idx| {
-        if !idx.record_access(&id, false, None)? {
-            return Ok(None);
-        }
-        Ok(Some(idx.activity(&id)?))
-    })?
-    .ok_or_else(|| ApiError::not_found("capture"))?;
+    let (access_count, agent_reads) = st
+        .store
+        .write(|idx| {
+            if !idx.record_access(&id, false, None)? {
+                return Ok(None);
+            }
+            Ok(Some(idx.activity(&id)?))
+        })?
+        .ok_or_else(|| ApiError::not_found("capture"))?;
     Ok(Json(AccessReportResponse {
         id,
         access_count,

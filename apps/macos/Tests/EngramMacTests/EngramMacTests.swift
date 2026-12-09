@@ -1,29 +1,32 @@
 import XCTest
+
 @testable import EngramMac
 
 final class EngramMacTests: XCTestCase {
     func testAnswerParserPreservesTabsInFencesAndParsesPipeOptionalTables() {
         let md = """
-        ## Findings [1]
+            ## Findings [1]
 
-        Col A | Col B
-        --- | ---
-        foo | B\\|C
-        tail | D\\|
+            Col A | Col B
+            --- | ---
+            foo | B\\|C
+            tail | D\\|
 
-        ```makefile
-        build:
-        \tcargo test
-        ```
-        """
+            ```makefile
+            build:
+            \tcargo test
+            ```
+            """
         let blocks = AnswerParser.blocks(md)
         XCTAssertEqual(blocks.count, 3)
         XCTAssertEqual(blocks[0], .heading(level: 2, text: "Findings [1]"))
-        XCTAssertEqual(blocks[1], .table([
-            ["Col A", "Col B"],
-            ["foo", "B|C"],
-            ["tail", "D|"],
-        ]))
+        XCTAssertEqual(
+            blocks[1],
+            .table([
+                ["Col A", "Col B"],
+                ["foo", "B|C"],
+                ["tail", "D|"],
+            ]))
         XCTAssertEqual(blocks[2], .code(language: "makefile", text: "build:\n\tcargo test"))
     }
 
@@ -35,14 +38,14 @@ final class EngramMacTests: XCTestCase {
 
     func testActivityRowAndHarnessStatusDecoding() throws {
         let activityJSON = """
-        {
-          "capture_id": "01ABC",
-          "access_count": 4,
-          "agent_reads": 3,
-          "last_agent": "codex",
-          "agent_counts": { "claude-code": 2, "codex": 1 }
-        }
-        """.data(using: .utf8)!
+            {
+              "capture_id": "01ABC",
+              "access_count": 4,
+              "agent_reads": 3,
+              "last_agent": "codex",
+              "agent_counts": { "claude-code": 2, "codex": 1 }
+            }
+            """.data(using: .utf8)!
         let row = try JSONDecoder().decode(ActivityRow.self, from: activityJSON)
         XCTAssertEqual(row.captureID, "01ABC")
         XCTAssertEqual(row.agentReads, 3)
@@ -50,16 +53,16 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(row.agentCounts["codex"], 1)
 
         let harnessJSON = """
-        {
-          "id": "t3-code",
-          "name": "T3 Code",
-          "installed": true,
-          "auth_state": "unknown",
-          "auth_detail": "endpoint unreachable",
-          "supports_ask": false,
-          "supports_handoff": true
-        }
-        """.data(using: .utf8)!
+            {
+              "id": "t3-code",
+              "name": "T3 Code",
+              "installed": true,
+              "auth_state": "unknown",
+              "auth_detail": "endpoint unreachable",
+              "supports_ask": false,
+              "supports_handoff": true
+            }
+            """.data(using: .utf8)!
         let h = try JSONDecoder().decode(HarnessStatus.self, from: harnessJSON)
         XCTAssertEqual(h.id, "t3-code")
         XCTAssertEqual(h.authDetail, "endpoint unreachable")
@@ -80,12 +83,10 @@ final class EngramMacTests: XCTestCase {
         XCTAssertTrue(content.contains("\"event\":\"unit_test_event\""), content)
         XCTAssertTrue(content.contains("\"k\":\"v\""), content)
 
-        // Rotation triggers when size >= limit.
         Diagnostics.rotateIfOversized(appLog, limit: 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: appLog.appendingPathExtension("1").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: appLog.path))
 
-        // Daemon log sink rotates mid-stream as chunks arrive.
         let sink = Diagnostics.makeDaemonLogSink(in: dir, limit: 32)
         let daemonLog = dir.appendingPathComponent("daemon.log")
         let daemonBackup = daemonLog.appendingPathExtension("1")
@@ -110,19 +111,19 @@ final class EngramMacTests: XCTestCase {
 
     func testProfileResponseDecoding() throws {
         let json = """
-        {
-          "exists": true,
-          "path": "/Users/test/Engram/profile.md",
-          "updated_at": "2026-12-08T12:00:00Z",
-          "content": "# About Me\\n\\n## Focus & Projects\\n- Engram\\n",
-          "char_count": 43,
-          "word_count": 7,
-          "interview_prompt_version": "v1",
-          "interview_prompt": "Call brain_profile_get first.",
-          "harness_snippet": "Use brain_profile_get.",
-          "template": "# About Me\\n"
-        }
-        """.data(using: .utf8)!
+            {
+              "exists": true,
+              "path": "/Users/test/Engram/profile.md",
+              "updated_at": "2026-12-08T12:00:00Z",
+              "content": "# About Me\\n\\n## Focus & Projects\\n- Engram\\n",
+              "char_count": 43,
+              "word_count": 7,
+              "interview_prompt_version": "v1",
+              "interview_prompt": "Call brain_profile_get first.",
+              "harness_snippet": "Use brain_profile_get.",
+              "template": "# About Me\\n"
+            }
+            """.data(using: .utf8)!
         let profile = try JSONDecoder().decode(ProfileResponse.self, from: json)
         XCTAssertTrue(profile.exists)
         XCTAssertEqual(profile.wordCount, 7)
@@ -132,26 +133,26 @@ final class EngramMacTests: XCTestCase {
 
     func testSearchHitLastHandoffSamePageURLZeroRectSVGAndFractionalDates() throws {
         let hitJSON = """
-        {
-          "id": "01HIT",
-          "type": "article",
-          "title": "Latency Guide",
-          "space": "building",
-          "intent": "perf",
-          "tags": [],
-          "captured_at": "2026-12-08T12:00:00.123456Z",
-          "status": "active",
-          "pinned": false,
-          "score": 1.0,
-          "snippet": "",
-          "last_handoff": {
-            "harness": "t3-code",
-            "thread_id": "thr_9",
-            "thread_url": "t3code://thread/thr_9",
-            "started_at": "2026-12-08T12:05:00.987Z"
-          }
-        }
-        """.data(using: .utf8)!
+            {
+              "id": "01HIT",
+              "type": "article",
+              "title": "Latency Guide",
+              "space": "building",
+              "intent": "perf",
+              "tags": [],
+              "captured_at": "2026-12-08T12:00:00.123456Z",
+              "status": "active",
+              "pinned": false,
+              "score": 1.0,
+              "snippet": "",
+              "last_handoff": {
+                "harness": "t3-code",
+                "thread_id": "thr_9",
+                "thread_url": "t3code://thread/thr_9",
+                "started_at": "2026-12-08T12:05:00.987Z"
+              }
+            }
+            """.data(using: .utf8)!
         let hit = try JSONDecoder().decode(SearchHit.self, from: hitJSON)
         XCTAssertEqual(hit.lastHandoff?.harness, "t3-code")
         XCTAssertEqual(hit.lastHandoff?.threadID, "thr_9")
@@ -187,26 +188,22 @@ final class EngramMacTests: XCTestCase {
             sourceApp: "Dew"
         )
 
-        // 1. Auto-attaching a tab does not create a sticky user draft.
         XCTAssertFalse(model.prepareForOpen(with: drawContext))
         XCTAssertEqual(model.link?.url, drawContext.url)
         XCTAssertEqual(model.link?.initialTitle, "Draw")
         XCTAssertEqual(model.link?.origin, .autoContext)
         XCTAssertFalse(model.hasUserDraft)
 
-        // 2. Switching to YouTube and reopening replaces the stale auto-attached tab.
         XCTAssertFalse(model.prepareForOpen(with: youtubeContext))
         XCTAssertEqual(model.link?.url, youtubeContext.url)
         XCTAssertEqual(model.link?.initialTitle, "All Code Is Slop")
         XCTAssertEqual(model.payload().captureType, "video")
         XCTAssertEqual(model.payload().title, "All Code Is Slop")
 
-        // 3. Reopening with no context clears untouched auto-attached state.
         XCTAssertFalse(model.prepareForOpen(with: nil))
         XCTAssertNil(model.link)
         XCTAssertTrue(model.isEmpty)
 
-        // 4. Typing a note turns the session into a user draft that survives reopen.
         XCTAssertFalse(model.prepareForOpen(with: drawContext))
         model.text = "Review this architecture diagram"
         XCTAssertTrue(model.hasUserDraft)
@@ -214,19 +211,16 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(model.link?.url, drawContext.url)
         XCTAssertEqual(model.text, "Review this architecture diagram")
 
-        // 5. Explicitly removing an auto-attached link prevents it from re-attaching onto the same draft.
         model.removeLink()
         XCTAssertNil(model.link)
         XCTAssertTrue(model.prepareForOpen(with: youtubeContext))
         XCTAssertNil(model.link)
 
-        // 6. Clearing the user draft allows fresh auto-context again.
         model.text = ""
         XCTAssertFalse(model.hasUserDraft)
         XCTAssertFalse(model.prepareForOpen(with: youtubeContext))
         XCTAssertEqual(model.link?.url, youtubeContext.url)
 
-        // 7. Pasting a lone URL replaces an auto-attached link and marks it user-owned.
         model.text = "https://example.com/article"
         XCTAssertEqual(model.text, "")
         XCTAssertEqual(model.link?.url, "https://example.com/article")
@@ -235,7 +229,6 @@ final class EngramMacTests: XCTestCase {
         XCTAssertTrue(model.prepareForOpen(with: drawContext))
         XCTAssertEqual(model.link?.url, "https://example.com/article")
 
-        // 8. Dropping a link replaces an existing link, and dropping plain text appends text.
         let droppedLink = GrabbedContext.text("https://youtu.be/abc123", sourceApp: "Dropped Link")
         model.apply(droppedLink, origin: .user)
         XCTAssertEqual(model.link?.url, "https://youtu.be/abc123")
@@ -245,7 +238,6 @@ final class EngramMacTests: XCTestCase {
         model.apply(droppedText, origin: .user)
         XCTAssertEqual(model.text, "Follow up with agents")
 
-        // 9. Entering Ask view after Save-and-Ask clears compose state and resets dismissedAutoContext.
         model.highlight = "Selected snippet"
         model.enterAskView(spaceSlug: "building", captureID: "01CAP")
         XCTAssertEqual(model.view, .ask(spaceSlug: "building", captureID: "01CAP"))
@@ -255,7 +247,6 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(model.text, "")
         XCTAssertFalse(model.hasUserDraft)
 
-        // 10. removeLastAttachment pops image -> link -> highlight in order.
         model.clearDraft()
         model.highlight = "Quote"
         model.attachLink("https://example.com", title: "Example", origin: .autoContext)
@@ -282,7 +273,8 @@ final class EngramMacTests: XCTestCase {
             .currentTabBrowser
         )
         XCTAssertEqual(
-            ContextGrabber.parseScriptDialect(sdefXML: #"<class-extension extends="document"><property name="URL" code="pURL"/></class-extension>"#),
+            ContextGrabber.parseScriptDialect(
+                sdefXML: #"<class-extension extends="document"><property name="URL" code="pURL"/></class-extension>"#),
             .documentUrlBrowser
         )
         XCTAssertEqual(ContextGrabber.parseScriptDialect(sdefXML: #"<class name="window"/>"#), .none)
@@ -309,8 +301,10 @@ final class EngramMacTests: XCTestCase {
         XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 0, width: 0, height: 0), windowFrame: window))
         XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 0, width: 40, height: 40), windowFrame: window))
         XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: -2000, y: 0, width: 1200, height: 800), windowFrame: window))
-        let sidebarScore = ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 50, width: 300, height: 800), windowFrame: window) ?? 0
-        let mainScore = ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 300, y: 50, width: 1100, height: 850), windowFrame: window) ?? 0
+        let sidebarScore =
+            ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 50, width: 300, height: 800), windowFrame: window) ?? 0
+        let mainScore =
+            ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 300, y: 50, width: 1100, height: 850), windowFrame: window) ?? 0
         XCTAssertGreaterThan(mainScore, sidebarScore)
 
         let empty = ContextGrabber.capture(targetApp: nil)

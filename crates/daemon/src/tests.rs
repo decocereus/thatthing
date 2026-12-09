@@ -1,7 +1,7 @@
 use crate::mcp_http::MAX_MCP_SESSIONS;
 use crate::routes::captures::safe_attachment_name;
 use crate::state::{DaemonState, EVENT_BUFFER, MAX_BACKGROUND_DECISIONS};
-use crate::watcher::{sync_capture_batch, sync_capture_path, PathChange};
+use crate::watcher::{PathChange, sync_capture_batch, sync_capture_path};
 use crate::{build_app, connect_harnesses};
 use anyhow::Result;
 use axum::body::Body;
@@ -11,10 +11,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use engram_agent_bridge::{AgentBridge, BridgeOptions};
-use engram_core::{init_vault, read_capture_by_id, save_config, SecretStore, VaultPaths};
+use engram_core::{SecretStore, VaultPaths, init_vault, read_capture_by_id, save_config};
 use engram_crypto::VaultKey;
 use engram_index::{BrainIndex, LocalDecisionsEngine, SemanticEngine};
-use engram_protocol::{DaemonEvent, DaemonEventKind, HarnessId, LinkSource, LinkTargetKind, SpaceDef};
+use engram_protocol::{
+    DaemonEvent, DaemonEventKind, HarnessId, LinkSource, LinkTargetKind, SpaceDef,
+};
 use engram_sync::SyncEngine;
 use futures_util::StreamExt;
 use std::path::PathBuf;
@@ -23,8 +25,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-/// Daemon state with offline Decisions whatever API keys the environment holds, no secret
-/// store (the real Keychain is never touched), and an agent bridge that finds no harness.
 pub(crate) fn test_state(vault_root: PathBuf, key: Option<VaultKey>) -> DaemonState {
     let mut bridge = BridgeOptions::new(Default::default(), &vault_root);
     bridge.search_dirs = Some(Vec::new());
@@ -41,7 +41,6 @@ fn test_app() -> (TempDir, Router, VaultPaths) {
     (tmp, app, paths)
 }
 
-/// [`test_app`] plus the daemon state behind it.
 pub(crate) fn test_app_with_state() -> (TempDir, Router, VaultPaths, DaemonState) {
     let tmp = TempDir::new().unwrap();
     let cfg = init_vault(tmp.path()).unwrap();
@@ -84,7 +83,9 @@ async fn send_with_headers(
     let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     (status, bytes.to_vec(), headers)
 }
 
@@ -95,7 +96,10 @@ pub(crate) async fn send_json(
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
     let (status, bytes, _) = send(app, method, uri, body).await;
-    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 #[tokio::test]
@@ -119,7 +123,10 @@ async fn capture_crud_pin_search_and_attachments() {
     assert_eq!(st, StatusCode::OK, "{item}");
     let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
     assert_eq!(item["frontmatter"]["type"], "screenshot");
-    let att = item["frontmatter"]["attachment_path"].as_str().unwrap().to_string();
+    let att = item["frontmatter"]["attachment_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let file_name = att.strip_prefix("attachments/").unwrap();
 
     let (st, bytes, ct) = send(&app, "GET", &format!("/api/attachments/{file_name}"), None).await;
@@ -128,7 +135,10 @@ async fn capture_crud_pin_search_and_attachments() {
     assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G']);
     for bad in ["..%2Fengram.toml", ".hidden", "a%2Fb.png"] {
         let (st, _, _) = send(&app, "GET", &format!("/api/attachments/{bad}"), None).await;
-        assert!(st == StatusCode::BAD_REQUEST || st == StatusCode::NOT_FOUND, "{bad} -> {st}");
+        assert!(
+            st == StatusCode::BAD_REQUEST || st == StatusCode::NOT_FOUND,
+            "{bad} -> {st}"
+        );
     }
 
     let (st, got) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
@@ -150,7 +160,10 @@ async fn capture_crud_pin_search_and_attachments() {
     .await;
     assert_eq!(st, StatusCode::OK, "{patched}");
     assert_eq!(patched["frontmatter"]["pinned"], true);
-    assert_eq!(patched["frontmatter"]["tags"], serde_json::json!(["design", "onboarding"]));
+    assert_eq!(
+        patched["frontmatter"]["tags"],
+        serde_json::json!(["design", "onboarding"])
+    );
     assert!(patched["frontmatter"]["word_count"].as_u64().unwrap() >= 9);
 
     let (_, hits) = send_json(&app, "GET", "/api/search?q=onbording&pinned=true", None).await;
@@ -187,7 +200,10 @@ async fn mcp_search(paths: &VaultPaths, query: &str) -> String {
         }))
         .await
         .unwrap();
-    resp["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[tokio::test]
@@ -211,13 +227,27 @@ async fn screenshot_with_ocr_text_is_searchable_in_one_request() {
     let id = item["frontmatter"]["id"].as_str().unwrap().to_string();
     assert_eq!(item["frontmatter"]["type"], "screenshot");
     let body = item["body"].as_str().unwrap();
-    assert!(body.starts_with("## Text in Image\n\nEngram Creative Brain"), "{body}");
+    assert!(
+        body.starts_with("## Text in Image\n\nEngram Creative Brain"),
+        "{body}"
+    );
     assert!(item["frontmatter"]["word_count"].as_u64().unwrap() > 0);
-    assert!(item["frontmatter"]["summary"].as_str().unwrap().contains("Engram Creative Brain"));
+    assert!(
+        item["frontmatter"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Engram Creative Brain")
+    );
 
     let (_, hits) = send_json(&app, "GET", "/api/search?q=zebrafish", None).await;
     assert_eq!(hits[0]["id"], id.as_str(), "{hits}");
-    assert!(hits[0]["snippet"].as_str().unwrap().to_lowercase().contains("zebrafish"));
+    assert!(
+        hits[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("zebrafish")
+    );
     let out = mcp_search(&paths, "zebrafish metaphor").await;
     assert!(out.contains(&id), "{out}");
     let (_, got) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
@@ -263,13 +293,22 @@ async fn ocr_patch_after_instant_save_merges_once_and_emits_update() {
 
     let (mut rx, _) = state.events.subscribe_with_revision();
     let ocr = serde_json::json!({"ocr_text": "Quokka Pro $49/mo\nAnnual billing saves 20%"});
-    let (st, patched) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(ocr.clone())).await;
+    let (st, patched) = send_json(
+        &app,
+        "PATCH",
+        &format!("/api/captures/{id}"),
+        Some(ocr.clone()),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{patched}");
     let expected = "My own note: compare this pricing grid with ours.\n\n## Text in Image\n\nQuokka Pro $49/mo\nAnnual billing saves 20%";
     assert_eq!(patched["body"], expected);
     assert_eq!(patched["frontmatter"]["title"], "Pricing grid");
     assert_eq!(patched["frontmatter"]["intent"], "pricing reference");
-    assert_eq!(patched["frontmatter"]["tags"], serde_json::json!(["pricing"]));
+    assert_eq!(
+        patched["frontmatter"]["tags"],
+        serde_json::json!(["pricing"])
+    );
     assert!(patched["frontmatter"]["word_count"].as_u64().unwrap() >= 14);
     let event = rx.try_recv().unwrap();
     assert_eq!(event.kind, DaemonEventKind::CaptureUpdated);
@@ -278,8 +317,12 @@ async fn ocr_patch_after_instant_save_merges_once_and_emits_update() {
     let (st, again) = send_json(&app, "PATCH", &format!("/api/captures/{id}"), Some(ocr)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(again["body"], expected);
-    assert!(rx.try_recv().is_err(), "no-op OCR retry must not emit capture_updated");
-    let on_disk = std::fs::read_to_string(paths.root.join(again["rel_path"].as_str().unwrap())).unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "no-op OCR retry must not emit capture_updated"
+    );
+    let on_disk =
+        std::fs::read_to_string(paths.root.join(again["rel_path"].as_str().unwrap())).unwrap();
     assert_eq!(on_disk.matches("## Text in Image").count(), 1);
 
     let (st, combo) = send_json(
@@ -317,7 +360,13 @@ async fn spaces_add_and_delete_reassigns_to_inbox() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(spaces.as_array().unwrap().iter().any(|s| s["slug"] == "design-systems"));
+    assert!(
+        spaces
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["slug"] == "design-systems")
+    );
     let (st, err) = send_json(
         &app,
         "POST",
@@ -343,8 +392,19 @@ async fn spaces_add_and_delete_reassigns_to_inbox() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let (st, spaces) = send_json(&app, "DELETE", "/api/spaces/design-systems", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(!spaces.as_array().unwrap().iter().any(|s| s["slug"] == "design-systems"));
-    let inbox = spaces.as_array().unwrap().iter().find(|s| s["slug"] == "inbox").unwrap();
+    assert!(
+        !spaces
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["slug"] == "design-systems")
+    );
+    let inbox = spaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slug"] == "inbox")
+        .unwrap();
     assert_eq!(inbox["count"], 1);
     let (_, got) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
     assert_eq!(got["frontmatter"]["space"], "inbox");
@@ -355,7 +415,13 @@ async fn spaces_add_and_delete_reassigns_to_inbox() {
 #[tokio::test]
 async fn preview_rejects_non_urls_and_flags_duplicates_offline() {
     let (_tmp, app, _paths) = test_app();
-    let (st, _) = send_json(&app, "POST", "/api/preview", Some(serde_json::json!({"url": "not a url"}))).await;
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/preview",
+        Some(serde_json::json!({"url": "not a url"})),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     let (_, item) = send_json(
@@ -407,13 +473,22 @@ fn watcher_sync_handles_external_add_edit_delete() {
         PathChange::Removed(vec!["01EXTERNAL".into()])
     );
     assert_eq!(idx.count().unwrap(), 0);
-    assert_eq!(sync_capture_path(&paths, &idx, &file).unwrap(), PathChange::Removed(vec![]));
+    assert_eq!(
+        sync_capture_path(&paths, &idx, &file).unwrap(),
+        PathChange::Removed(vec![])
+    );
 
     let other = paths.root.join("engram.toml");
-    assert_eq!(sync_capture_path(&paths, &idx, &other).unwrap(), PathChange::Ignored);
+    assert_eq!(
+        sync_capture_path(&paths, &idx, &other).unwrap(),
+        PathChange::Ignored
+    );
 }
 
-async fn read_sse_events(body: &mut axum::body::BodyDataStream, count: usize) -> Vec<(String, DaemonEvent)> {
+async fn read_sse_events(
+    body: &mut axum::body::BodyDataStream,
+    count: usize,
+) -> Vec<(String, DaemonEvent)> {
     let mut buf = String::new();
     let mut events = Vec::new();
     while events.len() < count {
@@ -425,7 +500,12 @@ async fn read_sse_events(body: &mut axum::body::BodyDataStream, count: usize) ->
         buf.push_str(std::str::from_utf8(&chunk).unwrap());
         while let Some(end) = buf.find("\n\n") {
             let frame: String = buf.drain(..end + 2).collect();
-            let field = |name: &str| frame.lines().find_map(|l| l.strip_prefix(name)).map(str::to_string);
+            let field = |name: &str| {
+                frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(str::to_string)
+            };
             if let (Some(kind), Some(data)) = (field("event: "), field("data: ")) {
                 events.push((kind, serde_json::from_str(&data).unwrap()));
             }
@@ -446,7 +526,10 @@ async fn events_stream_starts_connected_and_recovers_from_lag() {
         .header("host", "evil.example")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(foreign).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone().oneshot(foreign).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     let req = HttpRequest::get("/api/events")
         .header("host", "127.0.0.1:47821")
@@ -483,7 +566,10 @@ async fn events_stream_starts_connected_and_recovers_from_lag() {
 
     drop(state);
     let tail = tokio::time::timeout(Duration::from_secs(2), body.next()).await;
-    assert!(tail.is_ok(), "SSE stream should terminate once DaemonState is dropped");
+    assert!(
+        tail.is_ok(),
+        "SSE stream should terminate once DaemonState is dropped"
+    );
     assert!(tail.unwrap().is_none(), "expected EOF after EventBus drop");
 }
 
@@ -515,22 +601,40 @@ async fn graph_links_access_and_group_filters_over_http() {
     assert_eq!(listed[0]["link_count"], 1);
     let (_, listed) = send_json(&app, "GET", "/api/captures?media_category=tweet", None).await;
     assert_eq!(listed[0]["id"], hook.as_str());
-    let (_, hits) = send_json(&app, "GET", "/api/search?q=cold&group=storytelling/hooks", None).await;
+    let (_, hits) = send_json(
+        &app,
+        "GET",
+        "/api/search?q=cold&group=storytelling/hooks",
+        None,
+    )
+    .await;
     assert_eq!(hits[0]["id"], hook.as_str());
     let (_, hits) = send_json(&app, "GET", "/api/search?q=cold&group=color", None).await;
     assert!(hits.as_array().unwrap().is_empty());
 
     let (st, acc) = send_json(&app, "POST", &format!("/api/captures/{hook}/access"), None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!((acc["access_count"].as_u64(), acc["agent_reads"].as_u64()), (Some(1), Some(0)));
+    assert_eq!(
+        (acc["access_count"].as_u64(), acc["agent_reads"].as_u64()),
+        (Some(1), Some(0))
+    );
     let (st, _) = send_json(&app, "POST", "/api/captures/NOPE/access", None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     let (st, g) = send_json(&app, "GET", "/api/brain/graph", None).await;
     assert_eq!(st, StatusCode::OK, "{g}");
-    assert_eq!((g["root"].as_str(), g["total_links"].as_u64()), (Some("brain"), Some(1)));
+    assert_eq!(
+        (g["root"].as_str(), g["total_links"].as_u64()),
+        (Some("brain"), Some(1))
+    );
     let node = |g: &serde_json::Value, id: &str| {
-        g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).cloned().unwrap()
+        g["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .cloned()
+            .unwrap()
     };
     assert_eq!(node(&g, &hook)["access_count"], 1);
     let (_, g) = send_json(
@@ -584,11 +688,23 @@ async fn graph_links_access_and_group_filters_over_http() {
     let (_, related) = send_json(&app, "GET", &format!("/api/captures/{hook}/related"), None).await;
     assert_eq!(related[0]["hit"]["id"], pricing.as_str());
     assert_eq!(related[0]["explicit_link"]["reason"], "same pattern");
-    let (st, item) = send_json(&app, "DELETE", &format!("/api/captures/{hook}/links/{pricing}"), None).await;
+    let (st, item) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/captures/{hook}/links/{pricing}"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{item}");
     let (_, got) = send_json(&app, "GET", &format!("/api/captures/{pricing}"), None).await;
     assert!(got["frontmatter"].get("links").is_none(), "{got}");
-    let (st, _) = send_json(&app, "DELETE", &format!("/api/captures/{hook}/links/{pricing}"), None).await;
+    let (st, _) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/captures/{hook}/links/{pricing}"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (st, _) = send_json(
         &app,
@@ -668,7 +784,10 @@ where
         if let Some(v) = check().await {
             return v;
         }
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -679,7 +798,12 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
     let cfg = init_vault(tmp.path()).unwrap();
     let paths = VaultPaths::from_root(&cfg.vault_dir);
     let state = test_state(paths.root.clone(), None);
-    assert!(state.semantic.set(Arc::new(SemanticEngine::new(Arc::new(AxisEmbedder)))).is_ok());
+    assert!(
+        state
+            .semantic
+            .set(Arc::new(SemanticEngine::new(Arc::new(AxisEmbedder))))
+            .is_ok()
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = build_app(state.clone());
@@ -689,14 +813,25 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
         let (http, base) = (http.clone(), base.clone());
         async move {
             let resp = http.get(format!("{base}{path}")).send().await.unwrap();
-            (resp.status().as_u16(), resp.json::<serde_json::Value>().await.unwrap_or_default())
+            (
+                resp.status().as_u16(),
+                resp.json::<serde_json::Value>().await.unwrap_or_default(),
+            )
         }
     };
     let post = |path: String, body: serde_json::Value| {
         let (http, base) = (http.clone(), base.clone());
         async move {
-            let resp = http.post(format!("{base}{path}")).json(&body).send().await.unwrap();
-            (resp.status().as_u16(), resp.json::<serde_json::Value>().await.unwrap_or_default())
+            let resp = http
+                .post(format!("{base}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            (
+                resp.status().as_u16(),
+                resp.json::<serde_json::Value>().await.unwrap_or_default(),
+            )
         }
     };
     let mcp = |id: u64, tool: &'static str, args: serde_json::Value| async move {
@@ -707,7 +842,10 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
         .await;
         assert_eq!(st, 200);
         assert!(resp["result"]["isError"].is_null(), "{resp}");
-        serde_json::from_str::<serde_json::Value>(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        serde_json::from_str::<serde_json::Value>(
+            resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
     };
     let embedded = |n: u64| async move {
         (get("/api/status".into()).await.1["embedded_count"].as_u64() == Some(n)).then_some(())
@@ -753,7 +891,10 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
         let b = b.clone();
         async move {
             let (_, item) = get(format!("/api/captures/{b}")).await;
-            item["frontmatter"]["links"].as_array().filter(|l| !l.is_empty()).cloned()
+            item["frontmatter"]["links"]
+                .as_array()
+                .filter(|l| !l.is_empty())
+                .cloned()
         }
     })
     .await;
@@ -765,33 +906,47 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
     let on_disk = read_capture_by_id(&paths, &b).unwrap().unwrap();
     assert_eq!(on_disk.frontmatter.links[0].source, LinkSource::Auto);
     eventually("capture_updated for the auto link", || {
-        let found = std::iter::from_fn(|| events.try_recv().ok())
-            .any(|e| e.kind == DaemonEventKind::CaptureUpdated && e.id.as_deref() == Some(b.as_str()));
+        let found = std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
+            e.kind == DaemonEventKind::CaptureUpdated && e.id.as_deref() == Some(b.as_str())
+        });
         async move { found.then_some(()) }
     })
     .await;
     eventually("all captures embedded", || embedded(3)).await;
     let (_, item) = get(format!("/api/captures/{c}")).await;
     assert!(item["frontmatter"].get("links").is_none(), "{item}");
-    assert!(BrainIndex::open(&paths.index_db)
-        .unwrap()
-        .embedding_job(&b, "test-axes")
-        .unwrap()
-        .is_none());
+    assert!(
+        BrainIndex::open(&paths.index_db)
+            .unwrap()
+            .embedding_job(&b, "test-axes")
+            .unwrap()
+            .is_none()
+    );
 
     let (st, g) = get("/api/brain/graph?root=brain".into()).await;
     assert_eq!(st, 200, "{g}");
-    assert_eq!((g["total_captures"].as_u64(), g["total_links"].as_u64()), (Some(3), Some(1)));
-    assert!(g["edges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["source"] == "space:building" && e["target"] == "space:video-editing" && e["cross_area"] == true));
-    assert!(g["edges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["source"] == b.as_str() && e["target"] == a.as_str() && e["link_source"] == "auto"));
+    assert_eq!(
+        (g["total_captures"].as_u64(), g["total_links"].as_u64()),
+        (Some(3), Some(1))
+    );
+    assert!(
+        g["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["source"] == "space:building"
+                && e["target"] == "space:video-editing"
+                && e["cross_area"] == true)
+    );
+    assert!(
+        g["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["source"] == b.as_str()
+                && e["target"] == a.as_str()
+                && e["link_source"] == "auto")
+    );
     let (_, g) = get("/api/brain/graph?root=space:video-editing".into()).await;
     assert_eq!(g["nodes"][0]["id"], "group:video-editing/storytelling");
     assert_eq!(g["nodes"][0]["has_children"], true);
@@ -816,9 +971,17 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
     assert_eq!(st, 200, "{item}");
     let (_, rel) = get(format!("/api/captures/{a}/related")).await;
     assert_eq!(rel[0]["hit"]["id"], c.as_str());
-    let resp = http.delete(format!("{base}/api/captures/{a}/links/{c}")).send().await.unwrap();
+    let resp = http
+        .delete(format!("{base}/api/captures/{a}/links/{c}"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
-    let resp = http.delete(format!("{base}/api/captures/{a}/links/{c}")).send().await.unwrap();
+    let resp = http
+        .delete(format!("{base}/api/captures/{a}/links/{c}"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status().as_u16(), 404);
 
     let got = mcp(1, "brain_get", serde_json::json!({"id": a})).await;
@@ -837,10 +1000,25 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
     let graph = mcp(4, "brain_graph", serde_json::json!({"root": "brain"})).await;
     assert_eq!(graph["total_links"], 2);
     let (_, acc) = post(format!("/api/captures/{a}/access"), serde_json::json!({})).await;
-    assert_eq!((acc["access_count"].as_u64(), acc["agent_reads"].as_u64()), (Some(2), Some(1)));
+    assert_eq!(
+        (acc["access_count"].as_u64(), acc["agent_reads"].as_u64()),
+        (Some(2), Some(1))
+    );
     let (_, g) = get("/api/brain/graph".into()).await;
-    let node_a = g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == a.as_str()).unwrap().clone();
-    let node_c = g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == c.as_str()).unwrap().clone();
+    let node_a = g["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == a.as_str())
+        .unwrap()
+        .clone();
+    let node_c = g["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == c.as_str())
+        .unwrap()
+        .clone();
     assert_eq!(node_a["agent_reads"], 1);
     assert!(node_a["maturity"].as_f64().unwrap() > node_c["maturity"].as_f64().unwrap());
 
@@ -859,9 +1037,7 @@ async fn spawn_mock_decisions(
         let gate = screenshot_gate.clone();
         async move {
             let is_shot = body["questions"].get("image_category").is_some();
-            if is_shot
-                && let Some(mut rx) = gate
-            {
+            if is_shot && let Some(mut rx) = gate {
                 let _ = rx.wait_for(|open| *open).await;
             }
             let mut answers = serde_json::json!({
@@ -878,7 +1054,8 @@ async fn spawn_mock_decisions(
                 .unwrap_or_default()
             {
                 if id == "image_category" {
-                    answers[id.as_str()] = serde_json::json!({ "choice": "ui-design", "confidence": 0.9 });
+                    answers[id.as_str()] =
+                        serde_json::json!({ "choice": "ui-design", "confidence": 0.9 });
                 } else if id.starts_with("connect_cap:") {
                     answers[id.as_str()] = serde_json::json!({ "probability": 0.83 });
                 }
@@ -917,9 +1094,17 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
         thresholds,
     )
     .unwrap();
-    let engine = engram_index::FallbackDecisionEngine::new(Arc::new(gemini), LocalDecisionsEngine::new(thresholds));
+    let engine = engram_index::FallbackDecisionEngine::new(
+        Arc::new(gemini),
+        LocalDecisionsEngine::new(thresholds),
+    );
     let state = DaemonState::new(paths.root.clone(), None).with_decisions(Arc::new(engine));
-    assert!(state.semantic.set(Arc::new(SemanticEngine::new(Arc::new(AxisEmbedder)))).is_ok());
+    assert!(
+        state
+            .semantic
+            .set(Arc::new(SemanticEngine::new(Arc::new(AxisEmbedder))))
+            .is_ok()
+    );
     let app = build_app(state.clone());
     let (_, status) = send_json(&app, "GET", "/api/status", None).await;
     assert_eq!(status["decisions_provider"], "gemini-decisions");
@@ -945,7 +1130,10 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
     .await;
     assert_eq!(article.frontmatter.space, "reading");
     assert_eq!(article.frontmatter.links[0].target, "instagram-content");
-    assert_eq!(article.frontmatter.links[0].target_kind, LinkTargetKind::Space);
+    assert_eq!(
+        article.frontmatter.links[0].target_kind,
+        LinkTargetKind::Space
+    );
 
     let (mut events, _) = state.events.subscribe_with_revision();
     let (st, shot) = send_json(
@@ -974,10 +1162,18 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
     .await;
     let fm = &item.frontmatter;
     assert_eq!(
-        (fm.space.as_str(), fm.group.as_deref(), fm.media_category.as_deref()),
+        (
+            fm.space.as_str(),
+            fm.group.as_deref(),
+            fm.media_category.as_deref()
+        ),
         ("reading", Some("storytelling"), Some("ui-design"))
     );
-    assert!(fm.tags.contains(&"inspiration".to_string()), "{:?}", fm.tags);
+    assert!(
+        fm.tags.contains(&"inspiration".to_string()),
+        "{:?}",
+        fm.tags
+    );
     let space_link = fm
         .links
         .iter()
@@ -993,11 +1189,19 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
         .find(|l| l.target_kind == LinkTargetKind::Capture)
         .expect("capture link");
     assert_eq!(cap_link.target, article_id);
-    assert!(cap_link.reason.as_deref().unwrap().starts_with("Related to "), "{cap_link:?}");
+    assert!(
+        cap_link
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("Related to "),
+        "{cap_link:?}"
+    );
     assert!(fm.links.iter().all(|l| l.source == LinkSource::Auto));
     eventually("capture_updated for the screenshot", || {
-        let found = std::iter::from_fn(|| events.try_recv().ok())
-            .any(|e| e.kind == DaemonEventKind::CaptureUpdated && e.id.as_deref() == Some(shot_id.as_str()));
+        let found = std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
+            e.kind == DaemonEventKind::CaptureUpdated && e.id.as_deref() == Some(shot_id.as_str())
+        });
         async move { found.then_some(()) }
     })
     .await;
@@ -1010,7 +1214,11 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
     assert_eq!(headers.get("x-goog-api-key").unwrap(), "test-key");
     assert_eq!(body["model"], "gemini-decision-1");
     assert_eq!(body["input"][1]["inline_data"]["mime_type"], "image/png");
-    assert!(body["questions"].get(format!("connect_cap:{article_id}").as_str()).is_some());
+    assert!(
+        body["questions"]
+            .get(format!("connect_cap:{article_id}").as_str())
+            .is_some()
+    );
 
     let (_, g) = send_json(&app, "GET", "/api/brain/graph?root=brain", None).await;
     let edges = g["edges"].as_array().unwrap();
@@ -1029,16 +1237,34 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
 
     let before = seen.lock().unwrap().len();
     let ocr = serde_json::json!({ "ocr_text": "Sign in  Continue  Settings" });
-    send_json(&app, "PATCH", &format!("/api/captures/{shot_id}"), Some(ocr.clone())).await;
+    send_json(
+        &app,
+        "PATCH",
+        &format!("/api/captures/{shot_id}"),
+        Some(ocr.clone()),
+    )
+    .await;
     eventually("decisions after OCR", || {
         let n = seen.lock().unwrap().len();
         async move { (n > before).then_some(()) }
     })
     .await;
     let last = seen.lock().unwrap().last().unwrap().1.clone();
-    assert!(last["input"][0]["text"].as_str().unwrap().contains("Sign in"), "{last}");
+    assert!(
+        last["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Sign in"),
+        "{last}"
+    );
     let before = seen.lock().unwrap().len();
-    send_json(&app, "PATCH", &format!("/api/captures/{shot_id}"), Some(ocr)).await;
+    send_json(
+        &app,
+        "PATCH",
+        &format!("/api/captures/{shot_id}"),
+        Some(ocr),
+    )
+    .await;
 
     let (st, again) = send_json(
         &app,
@@ -1067,7 +1293,13 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
     assert_eq!(st, StatusCode::OK, "{moved}");
     assert_eq!(moved["frontmatter"]["space"], "inbox");
     assert_eq!(moved["frontmatter"]["confidence"], 1.0);
-    let (st, reanalyzed) = send_json(&app, "POST", &format!("/api/captures/{shot_id}/analyze"), None).await;
+    let (st, reanalyzed) = send_json(
+        &app,
+        "POST",
+        &format!("/api/captures/{shot_id}/analyze"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{reanalyzed}");
     assert_eq!(
         reanalyzed["frontmatter"]["space"], "inbox",
@@ -1082,10 +1314,11 @@ fn connect_all_only_touches_installed_apps() {
     let results = connect_harnesses(home.path(), "all", "/bin/engram", "/vault");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].harness, HarnessId::ClaudeDesktop);
-    assert!(home
-        .path()
-        .join("Library/Application Support/Claude/claude_desktop_config.json")
-        .exists());
+    assert!(
+        home.path()
+            .join("Library/Application Support/Claude/claude_desktop_config.json")
+            .exists()
+    );
 
     let one = connect_harnesses(home.path(), "cursor", "/bin/engram", "/vault");
     assert!(one[0].error.is_none());
@@ -1101,12 +1334,14 @@ fn write_exec(dir: &std::path::Path, name: &str, body: &str) {
     std::fs::write(&src, body).unwrap();
     let dst = dir.join(name);
     let _ = std::fs::remove_file(&dst);
-    assert!(std::process::Command::new("/bin/cp")
-        .arg(&src)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        std::process::Command::new("/bin/cp")
+            .arg(&src)
+            .arg(&dst)
+            .status()
+            .unwrap()
+            .success()
+    );
     std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -1131,7 +1366,10 @@ esac
     );
 }
 
-fn bridge_app(bin: &std::path::Path, t3_url: Option<String>) -> (TempDir, Router, VaultPaths, DaemonState) {
+fn bridge_app(
+    bin: &std::path::Path,
+    t3_url: Option<String>,
+) -> (TempDir, Router, VaultPaths, DaemonState) {
     let tmp = TempDir::new().unwrap();
     let mut cfg = init_vault(tmp.path()).unwrap();
     cfg.agent_bridge = engram_protocol::AgentBridgeConfig {
@@ -1144,12 +1382,17 @@ fn bridge_app(bin: &std::path::Path, t3_url: Option<String>) -> (TempDir, Router
     save_config(&paths, &cfg).unwrap();
     let mut opts = BridgeOptions::new(cfg.agent_bridge.clone(), &paths.root);
     opts.search_dirs = Some(vec![bin.to_path_buf()]);
-    let state = test_state(paths.root.clone(), None).with_agent_bridge(Arc::new(AgentBridge::new(opts)));
+    let state =
+        test_state(paths.root.clone(), None).with_agent_bridge(Arc::new(AgentBridge::new(opts)));
     (tmp, build_app(state.clone()), paths, state)
 }
 
 fn harness<'a>(all: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
-    all.as_array().unwrap().iter().find(|h| h["id"] == id).unwrap()
+    all.as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == id)
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1178,7 +1421,10 @@ async fn harness_status_is_cached_until_recheck() {
     assert_eq!(harness(&after, "claude")["auth_state"], "authenticated");
 }
 
-async fn read_ask_stream(app: &Router, body: serde_json::Value) -> Vec<(String, serde_json::Value)> {
+async fn read_ask_stream(
+    app: &Router,
+    body: serde_json::Value,
+) -> Vec<(String, serde_json::Value)> {
     let req = HttpRequest::builder()
         .method("POST")
         .uri("/api/ask")
@@ -1188,7 +1434,12 @@ async fn read_ask_stream(app: &Router, body: serde_json::Value) -> Vec<(String, 
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
     let mut stream = resp.into_body().into_data_stream();
     let (mut buf, mut out) = (String::new(), Vec::new());
     loop {
@@ -1200,7 +1451,12 @@ async fn read_ask_stream(app: &Router, body: serde_json::Value) -> Vec<(String, 
         buf.push_str(std::str::from_utf8(&chunk).unwrap());
         while let Some(end) = buf.find("\n\n") {
             let frame: String = buf.drain(..end + 2).collect();
-            let field = |name: &str| frame.lines().find_map(|l| l.strip_prefix(name)).map(str::to_string);
+            let field = |name: &str| {
+                frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(str::to_string)
+            };
             if let (Some(kind), Some(data)) = (field("event: "), field("data: ")) {
                 let done = kind == "done" || kind == "error";
                 out.push((kind, serde_json::from_str(&data).unwrap()));
@@ -1265,7 +1521,11 @@ async fn ask_streams_grounded_sources_then_the_answer() {
     assert_eq!(events[3].1["full_text"], text.as_str());
     assert_eq!(events[3].1["harness"], "claude");
     let prompt = std::fs::read_to_string(bin.path().join("prompt.txt")).unwrap();
-    assert!(prompt.contains("Question: cold open hook") && prompt.contains(&hook) && prompt.contains(&pricing));
+    assert!(
+        prompt.contains("Question: cold open hook")
+            && prompt.contains(&hook)
+            && prompt.contains(&pricing)
+    );
 
     let events = read_ask_stream(
         &app,
@@ -1278,9 +1538,19 @@ async fn ask_streams_grounded_sources_then_the_answer() {
         .iter()
         .map(|h| h["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, [pricing.as_str(), hook.as_str()], "deduplicated, incoming link included");
+    assert_eq!(
+        ids,
+        [pricing.as_str(), hook.as_str()],
+        "deduplicated, incoming link included"
+    );
 
-    let (st, _) = send_json(&app, "POST", "/api/ask", Some(serde_json::json!({"query": "   "}))).await;
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/ask",
+        Some(serde_json::json!({"query": "   "})),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let (st, err) = send_json(
         &app,
@@ -1314,18 +1584,25 @@ struct T3Calls(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
 async fn spawn_t3_mock() -> (String, T3Calls) {
     async fn mcp(State(calls): State<T3Calls>, Json(req): Json<serde_json::Value>) -> Response {
         let result = match req["method"].as_str().unwrap_or("") {
-            "initialize" => serde_json::json!({"protocolVersion": "2024-11-05", "serverInfo": {"name": "t3", "version": "1.0"}}),
-            "tools/list" => serde_json::json!({"tools": [{"name": "t3_thread_create", "inputSchema": {"properties": {"title": {}, "prompt": {}, "projectId": {}}}}]}),
+            "initialize" => {
+                serde_json::json!({"protocolVersion": "2024-11-05", "serverInfo": {"name": "t3", "version": "1.0"}})
+            }
+            "tools/list" => {
+                serde_json::json!({"tools": [{"name": "t3_thread_create", "inputSchema": {"properties": {"title": {}, "prompt": {}, "projectId": {}}}}]})
+            }
             "tools/call" => {
                 calls.0.lock().unwrap().push(req["params"].clone());
                 serde_json::json!({"structuredContent": {"threadId": "thr_1", "threadUrl": "t3code://thread/thr_1"}})
             }
             _ => return StatusCode::ACCEPTED.into_response(),
         };
-        Json(serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})).into_response()
+        Json(serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+            .into_response()
     }
     let calls = T3Calls::default();
-    let app = Router::new().route("/mcp", post(mcp)).with_state(calls.clone());
+    let app = Router::new()
+        .route("/mcp", post(mcp))
+        .with_state(calls.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1343,7 +1620,9 @@ async fn handoff_to_t3_records_the_thread_once_per_capture() {
             &app,
             "POST",
             "/api/capture",
-            Some(serde_json::json!({"content": content, "intent": "research", "skip_enrich": true})),
+            Some(
+                serde_json::json!({"content": content, "intent": "research", "skip_enrich": true}),
+            ),
         )
         .await;
         assert_eq!(code, StatusCode::OK);
@@ -1369,30 +1648,62 @@ async fn handoff_to_t3_records_the_thread_once_per_capture() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((ev.kind, ev.id.as_deref()), (DaemonEventKind::CaptureUpdated, Some(id.as_str())));
+        assert_eq!(
+            (ev.kind, ev.id.as_deref()),
+            (DaemonEventKind::CaptureUpdated, Some(id.as_str()))
+        );
         let (_, item) = send_json(&app, "GET", &format!("/api/captures/{id}"), None).await;
         let handoffs = item["frontmatter"]["handoffs"].as_array().unwrap();
         assert_eq!(handoffs.len(), 1);
         assert_eq!(
-            (handoffs[0]["harness"].as_str(), handoffs[0]["thread_id"].as_str()),
+            (
+                handoffs[0]["harness"].as_str(),
+                handoffs[0]["thread_id"].as_str()
+            ),
             (Some("t3-code"), Some("thr_1"))
         );
-        let markdown = std::fs::read_to_string(paths.root.join(item["rel_path"].as_str().unwrap())).unwrap();
+        let markdown =
+            std::fs::read_to_string(paths.root.join(item["rel_path"].as_str().unwrap())).unwrap();
         assert!(markdown.contains("handoffs:") && markdown.contains("thr_1"));
-        let indexed = BrainIndex::open(&paths.index_db).unwrap().handoffs(id).unwrap();
+        let indexed = BrainIndex::open(&paths.index_db)
+            .unwrap()
+            .handoffs(id)
+            .unwrap();
         assert_eq!(indexed.len(), 1);
-        assert_eq!(indexed[0].thread_url.as_deref(), Some("t3code://thread/thr_1"));
+        assert_eq!(
+            indexed[0].thread_url.as_deref(),
+            Some("t3code://thread/thr_1")
+        );
     }
 
     let (_, again) = send_json(&app, "POST", "/api/handoff", Some(body)).await;
     assert_eq!(again["handoffs_recorded"], 0);
-    assert_eq!(BrainIndex::open(&paths.index_db).unwrap().handoffs(&ids[0]).unwrap().len(), 1);
+    assert_eq!(
+        BrainIndex::open(&paths.index_db)
+            .unwrap()
+            .handoffs(&ids[0])
+            .unwrap()
+            .len(),
+        1
+    );
 
     let bad = [
-        (serde_json::json!({"capture_ids": [], "instruction": "x"}), StatusCode::BAD_REQUEST),
-        (serde_json::json!({"capture_ids": [ids[0]], "instruction": "  "}), StatusCode::BAD_REQUEST),
-        (serde_json::json!({"capture_ids": ["NOPE"], "instruction": "x"}), StatusCode::NOT_FOUND),
-        (serde_json::json!({"capture_ids": [ids[0]], "instruction": "x", "harness": "claude"}), StatusCode::BAD_REQUEST),
+        (
+            serde_json::json!({"capture_ids": [], "instruction": "x"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"capture_ids": [ids[0]], "instruction": "  "}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"capture_ids": ["NOPE"], "instruction": "x"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            serde_json::json!({"capture_ids": [ids[0]], "instruction": "x", "harness": "claude"}),
+            StatusCode::BAD_REQUEST,
+        ),
     ];
     for (body, want) in bad {
         let (code, err) = send_json(&app, "POST", "/api/handoff", Some(body.clone())).await;
@@ -1450,9 +1761,19 @@ async fn sync_register_unlocks_the_key_and_runs_a_first_sync() {
     assert_eq!(resp["vault_id"], cfg.sync.vault_id.as_deref().unwrap());
     assert!(resp["latest_rev"].is_i64());
     let token = cfg.sync.auth_token.clone().unwrap();
-    assert!(!raw.contains(passphrase) && !raw.contains(&token), "no secrets in the response");
-    assert!(!std::fs::read_to_string(&paths.config_file).unwrap().contains(passphrase));
-    assert!(state.vault_key.lock().await.is_some(), "key unlocked in memory");
+    assert!(
+        !raw.contains(passphrase) && !raw.contains(&token),
+        "no secrets in the response"
+    );
+    assert!(
+        !std::fs::read_to_string(&paths.config_file)
+            .unwrap()
+            .contains(passphrase)
+    );
+    assert!(
+        state.vault_key.lock().await.is_some(),
+        "key unlocked in memory"
+    );
     let (_, status) = send_json(&app, "GET", "/api/status", None).await;
     assert_eq!(status["sync"]["pending_changes"], 0, "{status}");
 
@@ -1466,14 +1787,25 @@ async fn sync_register_unlocks_the_key_and_runs_a_first_sync() {
         .unwrap();
     let key_b = VaultKey::derive_from_passphrase(passphrase, &reg_b.key_salt_b64).unwrap();
     engine_b.sync_once(&cfg_b, &key_b).await.unwrap();
-    assert!(std::fs::read_to_string(paths_b.root.join(&rel_path))
-        .unwrap()
-        .contains("Synced from the app"));
+    assert!(
+        std::fs::read_to_string(paths_b.root.join(&rel_path))
+            .unwrap()
+            .contains("Synced from the app")
+    );
 
     for (body, needle) in [
-        (serde_json::json!({"server_url": "file:///etc/passwd", "passphrase": "p"}), "http or https"),
-        (serde_json::json!({"server_url": "http://user:hunter2@127.0.0.1:1/", "passphrase": "p"}), "credentials"),
-        (serde_json::json!({"server_url": base, "passphrase": "   "}), "passphrase is required"),
+        (
+            serde_json::json!({"server_url": "file:///etc/passwd", "passphrase": "p"}),
+            "http or https",
+        ),
+        (
+            serde_json::json!({"server_url": "http://user:hunter2@127.0.0.1:1/", "passphrase": "p"}),
+            "credentials",
+        ),
+        (
+            serde_json::json!({"server_url": base, "passphrase": "   "}),
+            "passphrase is required",
+        ),
     ] {
         let (code, err) = send_json(&app, "POST", "/api/sync/register", Some(body)).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
@@ -1496,7 +1828,10 @@ async fn sync_register_reports_a_failed_first_sync_as_a_warning() {
     }
     let app = Router::new()
         .route("/v1/devices/register", post(register))
-        .route("/v1/sync/changes", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        .route(
+            "/v1/sync/changes",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1515,7 +1850,12 @@ async fn sync_register_reports_a_failed_first_sync_as_a_warning() {
     assert_eq!(resp["synced"], false);
     assert_eq!(resp["vault_id"], "v1");
     assert_eq!(resp["latest_rev"], 7);
-    assert!(resp["warning"].as_str().unwrap().contains("first sync failed"));
+    assert!(
+        resp["warning"]
+            .as_str()
+            .unwrap()
+            .contains("first sync failed")
+    );
     assert!(!raw.contains("tok-should-not-leak") && !raw.contains("pw-should-not-leak"));
 }
 
@@ -1574,7 +1914,8 @@ async fn unregister_mcp_removes_engram_only_and_rejects_unknown_harnesses() {
     .await;
     assert_eq!(st, StatusCode::OK, "{reg}");
     let read = || -> serde_json::Value {
-        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap()
+        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+            .unwrap()
     };
     assert!(read()["mcpServers"]["engram"].is_object());
 
@@ -1600,7 +1941,10 @@ async fn unregister_mcp_removes_engram_only_and_rejects_unknown_harnesses() {
         Some(serde_json::json!({"harness": "cursor"})),
     )
     .await;
-    assert_eq!((st, again["removed"].as_bool()), (StatusCode::OK, Some(false)));
+    assert_eq!(
+        (st, again["removed"].as_bool()),
+        (StatusCode::OK, Some(false))
+    );
     for bad in ["nope", "all", ""] {
         let (st, err) = send_json(
             &app,
@@ -1633,18 +1977,30 @@ async fn mcp_http_brain_get_emits_agent_read_and_shows_in_activity() {
         .header("host", "127.0.0.1:47821")
         .body(Body::empty())
         .unwrap();
-    let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+    let mut body = app
+        .clone()
+        .oneshot(events)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
 
     let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "brain_get", "arguments": {"id": id}}});
     let (st, reply) = send_json(&app, "POST", "/mcp?agent=claude-code", Some(call)).await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+    assert!(
+        reply["result"]["isError"].as_bool() != Some(true),
+        "{reply}"
+    );
 
     let got = read_sse_events(&mut body, 1).await.remove(0);
     assert_eq!(got.0, "agent_read");
-    assert_eq!((got.1.id.as_deref(), got.1.agent.as_deref()), (Some(id.as_str()), Some("claude-code")));
+    assert_eq!(
+        (got.1.id.as_deref(), got.1.agent.as_deref()),
+        (Some(id.as_str()), Some("claude-code"))
+    );
     assert_eq!(serde_json::to_value(&got.1).unwrap()["kind"], "agent_read");
 
     let missing = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -1659,17 +2015,36 @@ async fn mcp_http_brain_get_emits_agent_read_and_shows_in_activity() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let next = read_sse_events(&mut body, 1).await.remove(0);
-    assert_eq!(next.0, "capture_updated", "failed brain_get must not emit agent_read before next event");
+    assert_eq!(
+        next.0, "capture_updated",
+        "failed brain_get must not emit agent_read before next event"
+    );
     let (st, _) = send_json(&app, "POST", &format!("/api/captures/{id}/access"), None).await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, rows) = send_json(&app, "GET", &format!("/api/activity?capture_id={}", &id[..id.len() - 2]), None).await;
+    let (st, rows) = send_json(
+        &app,
+        "GET",
+        &format!("/api/activity?capture_id={}", &id[..id.len() - 2]),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{rows}");
     assert_eq!(rows[0]["capture_id"], id.as_str());
-    assert_eq!((rows[0]["access_count"].as_u64(), rows[0]["agent_reads"].as_u64()), (Some(2), Some(1)));
+    assert_eq!(
+        (
+            rows[0]["access_count"].as_u64(),
+            rows[0]["agent_reads"].as_u64()
+        ),
+        (Some(2), Some(1))
+    );
     assert_eq!(rows[0]["last_agent"], "claude-code");
-    assert_eq!(rows[0]["agent_counts"], serde_json::json!({"claude-code": 1}));
-    let (_, by_agent) = send_json(&app, "GET", "/api/activity?agent=claude-code&limit=5", None).await;
+    assert_eq!(
+        rows[0]["agent_counts"],
+        serde_json::json!({"claude-code": 1})
+    );
+    let (_, by_agent) =
+        send_json(&app, "GET", "/api/activity?agent=claude-code&limit=5", None).await;
     assert_eq!(by_agent.as_array().unwrap().len(), 1);
     let (_, none) = send_json(&app, "GET", "/api/activity?agent=cursor", None).await;
     assert_eq!(none, serde_json::json!([]));
@@ -1677,8 +2052,17 @@ async fn mcp_http_brain_get_emits_agent_read_and_shows_in_activity() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     let (_, hits) = send_json(&app, "GET", "/api/captures", None).await;
-    let hit = hits.as_array().unwrap().iter().find(|h| h["id"] == id.as_str()).unwrap().clone();
-    assert_eq!((hit["agent_reads"].as_u64(), hit["last_agent"].as_str()), (Some(1), Some("claude-code")));
+    let hit = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (hit["agent_reads"].as_u64(), hit["last_agent"].as_str()),
+        (Some(1), Some("claude-code"))
+    );
 }
 
 #[tokio::test]
@@ -1716,7 +2100,9 @@ async fn mcp_http_session_retains_client_info_across_requests() {
                 .get("mcp-session-id")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
             (status, returned_sid, json)
         }
@@ -1754,11 +2140,17 @@ async fn mcp_http_session_retains_client_info_across_requests() {
 
     let (st, _, reply) = post_mcp(Some(&codex_sid), get_call()).await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+    assert!(
+        reply["result"]["isError"].as_bool() != Some(true),
+        "{reply}"
+    );
 
     let (st, _, reply) = post_mcp(Some(&claude_sid), get_call()).await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+    assert!(
+        reply["result"]["isError"].as_bool() != Some(true),
+        "{reply}"
+    );
 
     let (st, rows) = send_json(&app, "GET", &format!("/api/activity?capture_id={id}"), None).await;
     assert_eq!(st, StatusCode::OK, "{rows}");
@@ -1788,7 +2180,10 @@ async fn mcp_http_session_retains_client_info_across_requests() {
 
     let (st, _, reply) = post_mcp(Some(&codex_sid), get_call()).await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+    assert!(
+        reply["result"]["isError"].as_bool() != Some(true),
+        "{reply}"
+    );
 
     let (st, _, _) = post_mcp(Some(&idle_sid), get_call()).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -1800,7 +2195,10 @@ async fn mcp_http_session_retains_client_info_across_requests() {
         .header("Mcp-Session-Id", &idle_sid)
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     let req = HttpRequest::builder()
         .method("DELETE")
         .uri("/mcp")
@@ -1808,7 +2206,10 @@ async fn mcp_http_session_retains_client_info_across_requests() {
         .header("Mcp-Session-Id", &idle_sid)
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 
     let req = HttpRequest::builder()
         .method("GET")
@@ -1818,7 +2219,10 @@ async fn mcp_http_session_retains_client_info_across_requests() {
         .header("Mcp-Session-Id", &codex_sid)
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
     let req = HttpRequest::builder()
         .method("DELETE")
         .uri("/mcp")
@@ -1826,7 +2230,10 @@ async fn mcp_http_session_retains_client_info_across_requests() {
         .header("Mcp-Session-Id", &codex_sid)
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
     let (st, _, _) = post_mcp(Some(&codex_sid), get_call()).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
@@ -1847,7 +2254,13 @@ async fn mcp_http_space_crud_emits_spaces_changed_sse() {
         .header("host", "127.0.0.1:47821")
         .body(Body::empty())
         .unwrap();
-    let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+    let mut body = app
+        .clone()
+        .oneshot(events)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
 
     let create = serde_json::json!({
@@ -1861,7 +2274,10 @@ async fn mcp_http_space_crud_emits_spaces_changed_sse() {
     });
     let (st, reply) = send_json(&app, "POST", "/mcp", Some(create)).await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+    assert!(
+        reply["result"]["isError"].as_bool() != Some(true),
+        "{reply}"
+    );
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "spaces_changed");
 
     let delete = serde_json::json!({
@@ -1875,7 +2291,10 @@ async fn mcp_http_space_crud_emits_spaces_changed_sse() {
     });
     let (st, reply) = send_json(&app, "POST", "/mcp", Some(delete)).await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+    assert!(
+        reply["result"]["isError"].as_bool() != Some(true),
+        "{reply}"
+    );
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "spaces_changed");
 }
 
@@ -1889,7 +2308,10 @@ async fn spaces_notify_requires_loopback_peer_address() {
         .header("host", "127.0.0.1:47821")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     let mut remote_req = HttpRequest::builder()
         .method("POST")
@@ -1899,14 +2321,25 @@ async fn spaces_notify_requires_loopback_peer_address() {
         .unwrap();
     remote_req
         .extensions_mut()
-        .insert(axum::extract::ConnectInfo("203.0.113.5:54321".parse::<std::net::SocketAddr>().unwrap()));
-    assert_eq!(app.clone().oneshot(remote_req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        .insert(axum::extract::ConnectInfo(
+            "203.0.113.5:54321".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    assert_eq!(
+        app.clone().oneshot(remote_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     let events = HttpRequest::get("/api/events")
         .header("host", "127.0.0.1:47821")
         .body(Body::empty())
         .unwrap();
-    let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+    let mut body = app
+        .clone()
+        .oneshot(events)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
 
     let mut local_req = HttpRequest::builder()
@@ -1917,8 +2350,13 @@ async fn spaces_notify_requires_loopback_peer_address() {
         .unwrap();
     local_req
         .extensions_mut()
-        .insert(axum::extract::ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
-    assert_eq!(app.clone().oneshot(local_req).await.unwrap().status(), StatusCode::NO_CONTENT);
+        .insert(axum::extract::ConnectInfo(
+            "127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    assert_eq!(
+        app.clone().oneshot(local_req).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "spaces_changed");
 }
 
@@ -1930,13 +2368,24 @@ async fn profile_http_and_mcp_emit_profile_changed_and_notify_requires_loopback(
     assert_eq!(st, StatusCode::OK, "{initial}");
     assert_eq!(initial["exists"], false);
     assert_eq!(initial["interview_prompt_version"], "v1");
-    assert!(initial["harness_snippet"].as_str().unwrap().contains("brain_profile_get"));
+    assert!(
+        initial["harness_snippet"]
+            .as_str()
+            .unwrap()
+            .contains("brain_profile_get")
+    );
 
     let events = HttpRequest::get("/api/events")
         .header("host", "127.0.0.1:47821")
         .body(Body::empty())
         .unwrap();
-    let mut body = app.clone().oneshot(events).await.unwrap().into_body().into_data_stream();
+    let mut body = app
+        .clone()
+        .oneshot(events)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "connected");
 
     let (st, saved) = send_json(
@@ -1967,7 +2416,10 @@ async fn profile_http_and_mcp_emit_profile_changed_and_notify_requires_loopback(
     });
     let (st, reply) = send_json(&app, "POST", "/mcp", Some(call)).await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert!(reply["result"]["isError"].as_bool() != Some(true), "{reply}");
+    assert!(
+        reply["result"]["isError"].as_bool() != Some(true),
+        "{reply}"
+    );
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "profile_changed");
 
     let mut remote_req = HttpRequest::builder()
@@ -1978,8 +2430,13 @@ async fn profile_http_and_mcp_emit_profile_changed_and_notify_requires_loopback(
         .unwrap();
     remote_req
         .extensions_mut()
-        .insert(axum::extract::ConnectInfo("203.0.113.9:54321".parse::<std::net::SocketAddr>().unwrap()));
-    assert_eq!(app.clone().oneshot(remote_req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        .insert(axum::extract::ConnectInfo(
+            "203.0.113.9:54321".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    assert_eq!(
+        app.clone().oneshot(remote_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     let mut local_req = HttpRequest::builder()
         .method("POST")
@@ -1989,8 +2446,13 @@ async fn profile_http_and_mcp_emit_profile_changed_and_notify_requires_loopback(
         .unwrap();
     local_req
         .extensions_mut()
-        .insert(axum::extract::ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
-    assert_eq!(app.clone().oneshot(local_req).await.unwrap().status(), StatusCode::NO_CONTENT);
+        .insert(axum::extract::ConnectInfo(
+            "127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    assert_eq!(
+        app.clone().oneshot(local_req).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(read_sse_events(&mut body, 1).await[0].0, "profile_changed");
 }
 
@@ -1999,26 +2461,46 @@ async fn security_guards_origin_host_http_attachment_path_blank_title_and_agent_
     let (_tmp, app, paths, _state) = test_app_with_state();
 
     let no_host = HttpRequest::get("/api/health").body(Body::empty()).unwrap();
-    assert_eq!(app.clone().oneshot(no_host).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone().oneshot(no_host).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let bad_origin = HttpRequest::get("/api/health")
         .header("host", "127.0.0.1:47821")
         .header("origin", "https://evil.example")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(bad_origin).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone().oneshot(bad_origin).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let mcp_foreign_host = HttpRequest::post("/mcp")
         .header("host", "evil.example")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
         .unwrap();
-    assert_eq!(app.clone().oneshot(mcp_foreign_host).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone()
+            .oneshot(mcp_foreign_host)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     let mcp_bad_origin = HttpRequest::post("/mcp")
         .header("host", "127.0.0.1:47821")
         .header("origin", "https://evil.example")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
         .unwrap();
-    assert_eq!(app.clone().oneshot(mcp_bad_origin).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone().oneshot(mcp_bad_origin).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     let (st, err) = send_json(
         &app,
@@ -2060,7 +2542,10 @@ async fn security_guards_origin_host_http_attachment_path_blank_title_and_agent_
         .header("content-type", "application/json")
         .body(Body::from(r#"{"agent":"claude"}"#))
         .unwrap();
-    assert_eq!(app.clone().oneshot(no_peer).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.clone().oneshot(no_peer).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     let (st, _) = send_json(&app, "DELETE", "/api/spaces/design", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -2076,7 +2561,9 @@ async fn mcp_delete_terminates_open_sse_stream_and_notification_init_has_no_sess
     let notif = HttpRequest::post("/mcp")
         .header("host", "127.0.0.1:47821")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"jsonrpc":"2.0","method":"initialize","params":{}}"#))
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","method":"initialize","params":{}}"#,
+        ))
         .unwrap();
     let resp = app.clone().oneshot(notif).await.unwrap();
     assert!(resp.headers().get("mcp-session-id").is_none());
@@ -2087,7 +2574,10 @@ async fn mcp_delete_terminates_open_sse_stream_and_notification_init_has_no_sess
         .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#))
         .unwrap();
     let resp = app.clone().oneshot(init).await.unwrap();
-    let sid = resp.headers()["mcp-session-id"].to_str().unwrap().to_string();
+    let sid = resp.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
 
     let sse_req = HttpRequest::get("/mcp")
         .header("host", "127.0.0.1:47821")
@@ -2104,10 +2594,16 @@ async fn mcp_delete_terminates_open_sse_stream_and_notification_init_has_no_sess
         .header("Mcp-Session-Id", &sid)
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(del).await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.clone().oneshot(del).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
 
     let end = tokio::time::timeout(Duration::from_secs(2), body.next()).await;
-    assert!(end.is_ok(), "GET /mcp SSE stream should close on DELETE /mcp");
+    assert!(
+        end.is_ok(),
+        "GET /mcp SSE stream should close on DELETE /mcp"
+    );
     assert!(end.unwrap().is_none(), "expected EOF after DELETE /mcp");
 }
 
@@ -2129,21 +2625,37 @@ fn watcher_batch_rename_preserves_embeddings_and_activity() {
     );
     idx.record_access("01RENAME", true, Some("claude")).unwrap();
     let job = idx.embedding_job("01RENAME", "m1").unwrap().unwrap();
-    assert!(idx.upsert_embedding("01RENAME", "m1", &job.content_hash, &[1.0, 0.0]).unwrap());
+    assert!(
+        idx.upsert_embedding("01RENAME", "m1", &job.content_hash, &[1.0, 0.0])
+            .unwrap()
+    );
 
     std::fs::rename(&old_path, &new_path).unwrap();
     let changes = sync_capture_batch(&paths, &idx, canon.as_deref(), [old_path, new_path]);
-    assert!(changes.contains(&PathChange::Upserted("01RENAME".into())), "{changes:?}");
-    assert_eq!(idx.rel_path_for_id("01RENAME").unwrap().as_deref(), Some("captures/01RENAME-z-new.md"));
-    assert_eq!(idx.activity("01RENAME").unwrap(), (1, 1), "activity must survive rename");
-    assert_eq!(idx.embedding_count("m1").unwrap(), 1, "embedding must survive rename");
+    assert!(
+        changes.contains(&PathChange::Upserted("01RENAME".into())),
+        "{changes:?}"
+    );
+    assert_eq!(
+        idx.rel_path_for_id("01RENAME").unwrap().as_deref(),
+        Some("captures/01RENAME-z-new.md")
+    );
+    assert_eq!(
+        idx.activity("01RENAME").unwrap(),
+        (1, 1),
+        "activity must survive rename"
+    );
+    assert_eq!(
+        idx.embedding_count("m1").unwrap(),
+        1,
+        "embedding must survive rename"
+    );
 }
 
 #[tokio::test]
 async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp() {
     let (_tmp, app, paths, _state) = test_app_with_state();
 
-    // 1. /api/v1/* mirrors /api/* identically.
     let (st, v1_health) = send_json(&app, "GET", "/api/v1/health", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v1_health, serde_json::json!({"ok": true}));
@@ -2168,8 +2680,8 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
         assert_eq!(st, StatusCode::OK);
     }
 
-    // 2. Cursor pagination on /api/v1/captures (both header mode and paginated envelope mode).
-    let (st, bytes, headers) = send_with_headers(&app, "GET", "/api/v1/captures?limit=2", None).await;
+    let (st, bytes, headers) =
+        send_with_headers(&app, "GET", "/api/v1/captures?limit=2", None).await;
     assert_eq!(st, StatusCode::OK);
     let page1: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(page1.len(), 2);
@@ -2191,13 +2703,12 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
     assert_eq!(page2["items"].as_array().unwrap().len(), 1);
     assert!(page2["next_cursor"].is_null());
 
-    // Invalid cursor returns structured 400 with code == "invalid_cursor".
-    let (st, bad_cur) = send_json(&app, "GET", "/api/v1/captures?cursor=!!!not-valid!!!", None).await;
+    let (st, bad_cur) =
+        send_json(&app, "GET", "/api/v1/captures?cursor=!!!not-valid!!!", None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_cur}");
     assert_eq!(bad_cur["code"], "invalid_cursor");
     assert!(bad_cur["error"].is_string());
 
-    // 3. Cursor pagination on /api/v1/activity.
     let (st, act1) = send_json(&app, "GET", "/api/v1/activity?limit=2&paginated=true", None).await;
     assert_eq!(st, StatusCode::OK, "{act1}");
     assert_eq!(act1["items"].as_array().unwrap().len(), 2);
@@ -2213,7 +2724,6 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
     assert_eq!(act2["items"].as_array().unwrap().len(), 1);
     assert!(act2["next_cursor"].is_null());
 
-    // 4. Bearer-only /mcp auth: query-string ?token= must be rejected with 401 when token is configured.
     let mut cfg = engram_core::load_config(&paths).unwrap();
     cfg.mcp_http_token = Some("eng_mcp_secret_token".into());
     save_config(&paths, &cfg).unwrap();
@@ -2221,7 +2731,9 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
     let query_only = HttpRequest::post("/mcp?token=eng_mcp_secret_token")
         .header("host", "127.0.0.1:47821")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
         .unwrap();
     assert_eq!(
         app.clone().oneshot(query_only).await.unwrap().status(),
@@ -2233,7 +2745,12 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
         .header("host", "127.0.0.1:47821")
         .header("authorization", "Bearer eng_mcp_secret_token")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
         .unwrap();
-    assert_eq!(app.clone().oneshot(bearer).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(bearer).await.unwrap().status(),
+        StatusCode::OK
+    );
 }

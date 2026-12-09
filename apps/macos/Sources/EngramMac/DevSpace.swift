@@ -1,11 +1,6 @@
 import AppKit
 import Darwin
 
-/// Dev-only test mode, on when `ENGRAM_DEV_SPACE=<managed space id>` is set.
-/// Every window is placed on that desktop, and the app never activates, shows a Dock icon,
-/// adds a menu bar item or registers global shortcuts, so test runs leave the
-/// desktop in use alone. Resolves CoreGraphics Space symbols lazily at runtime via `dlsym`
-/// so the shipped binary has zero link-time private API imports and degrades safely if absent.
 enum DevSpace {
     private typealias CID = UInt32
     private typealias MainConnectionFn = @convention(c) () -> CID
@@ -43,12 +38,11 @@ enum DevSpace {
 
     private static func spaces(of window: NSWindow) -> [UInt64] {
         guard let api = SpaceAPI.loaded,
-              let raw = api.copySpaces(api.mainConnection(), 0x7, [window.windowNumber] as CFArray)?.takeRetainedValue()
+            let raw = api.copySpaces(api.mainConnection(), 0x7, [window.windowNumber] as CFArray)?.takeRetainedValue()
         else { return [] }
         return (raw as? [NSNumber])?.map(\.uint64Value) ?? []
     }
 
-    /// Moves an ordered-in window to the test desktop and off every other one.
     private static func move(_ window: NSWindow, to target: UInt64) {
         guard let api = SpaceAPI.loaded else { return }
         let cid = api.mainConnection()
@@ -58,7 +52,6 @@ enum DevSpace {
         if !others.isEmpty { api.remove(cid, wid, others as CFArray) }
     }
 
-    /// `NSApp.activate`, except in test mode.
     static func activate() {
         guard !isOn else { return }
         NSApp.activate(ignoringOtherApps: true)
@@ -103,7 +96,6 @@ enum DevSpace {
         window.ignoresMouseEvents = saved.ignoresMouse
     }
 
-    /// Moves the window, then waits for three checks in a row on the target before showing it.
     private static func settle(_ window: NSWindow, target: UInt64, attempt: Int, streak: Int) {
         guard window.isVisible else { return }
         move(window, to: target)

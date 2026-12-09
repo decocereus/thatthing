@@ -1,6 +1,6 @@
 use crate::config::VaultPaths;
-use crate::fs_util::{atomic_write, collapse_whitespace, truncate_chars, FileLock, SymlinkPolicy};
-use anyhow::{bail, Context, Result};
+use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write, collapse_whitespace, truncate_chars};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use engram_protocol::{
     CaptureFrontmatter, CaptureItem, CaptureLink, CaptureRequest, CaptureType, LinkTargetKind,
@@ -19,7 +19,6 @@ fn host_matches(host: &str, domain: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-/// Deterministically infer capture type from URL, attachment, or raw content.
 pub fn detect_capture_type(
     source_url: Option<&str>,
     attachment_path: Option<&str>,
@@ -49,36 +48,35 @@ pub fn detect_capture_type(
         }
     });
 
-    if let Some(raw_url) = url_candidate {
-        if let Ok(parsed) = Url::parse(raw_url) {
-            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-            let path = parsed.path().to_ascii_lowercase();
-            if host_matches(&host, "youtube.com")
-                || host == "youtu.be"
-                || host_matches(&host, "vimeo.com")
-                || host_matches(&host, "loom.com")
-                || host_matches(&host, "tiktok.com")
-                || (host_matches(&host, "instagram.com") && path.contains("/reel"))
-                || path.ends_with(".mp4")
-                || path.ends_with(".mov")
-            {
-                return CaptureType::Video;
-            }
-            if host_matches(&host, "x.com")
-                || host_matches(&host, "twitter.com")
-                || host_matches(&host, "threads.net")
-                || host_matches(&host, "bsky.app")
-            {
-                return CaptureType::Tweet;
-            }
-            return CaptureType::Link;
+    if let Some(raw_url) = url_candidate
+        && let Ok(parsed) = Url::parse(raw_url)
+    {
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let path = parsed.path().to_ascii_lowercase();
+        if host_matches(&host, "youtube.com")
+            || host == "youtu.be"
+            || host_matches(&host, "vimeo.com")
+            || host_matches(&host, "loom.com")
+            || host_matches(&host, "tiktok.com")
+            || (host_matches(&host, "instagram.com") && path.contains("/reel"))
+            || path.ends_with(".mp4")
+            || path.ends_with(".mov")
+        {
+            return CaptureType::Video;
         }
+        if host_matches(&host, "x.com")
+            || host_matches(&host, "twitter.com")
+            || host_matches(&host, "threads.net")
+            || host_matches(&host, "bsky.app")
+        {
+            return CaptureType::Tweet;
+        }
+        return CaptureType::Link;
     }
 
     CaptureType::Note
 }
 
-/// Extract a clean URL if `source_url` wasn't explicitly set but content starts with one.
 pub fn extract_url_from_content(content: &str) -> Option<String> {
     let trimmed = content.trim();
     for token in trimmed.split_whitespace() {
@@ -91,7 +89,6 @@ pub fn extract_url_from_content(content: &str) -> Option<String> {
     None
 }
 
-/// Derive a concise title if none was explicitly provided.
 pub fn derive_title(
     title: Option<&str>,
     intent: &str,
@@ -111,15 +108,15 @@ pub fn derive_title(
     {
         return truncate_chars(first_line, 80);
     }
-    if let Some(u) = source_url {
-        if let Ok(parsed) = Url::parse(u) {
-            let host = parsed.host_str().unwrap_or("link");
-            let path = parsed.path().trim_matches('/');
-            if path.is_empty() {
-                return host.to_string();
-            }
-            return truncate_chars(&format!("{host}/{path}"), 80);
+    if let Some(u) = source_url
+        && let Ok(parsed) = Url::parse(u)
+    {
+        let host = parsed.host_str().unwrap_or("link");
+        let path = parsed.path().trim_matches('/');
+        if path.is_empty() {
+            return host.to_string();
         }
+        return truncate_chars(&format!("{host}/{path}"), 80);
     }
     "Untitled Capture".to_string()
 }
@@ -146,9 +143,6 @@ const MAX_GROUP_DEPTH: usize = 6;
 const MAX_GROUP_CHARS: usize = 120;
 const MAX_MEDIA_CATEGORY_CHARS: usize = 32;
 
-/// Clean a nested group path (`" Storytelling//Hooks/ "` → `storytelling/hooks`).
-///
-/// Normalize tags: trim whitespace, strip leading `#`, lowercase, deduplicate, and sort.
 pub fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = tags
         .into_iter()
@@ -160,12 +154,13 @@ pub fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
-/// Each segment is slugified (`a-z0-9-`). Duplicate and edge slashes are dropped. `None` for an
-/// empty path, a `..` segment, or a segment with nothing usable in it. Deeper paths keep their
-/// first 6 segments, and segments that would pass 120 characters are dropped.
 pub fn normalize_group_path(raw: &str) -> Option<String> {
     let mut segments = Vec::new();
-    for segment in raw.split(['/', '\\']).map(str::trim).filter(|s| !s.is_empty()) {
+    for segment in raw
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if segment == ".." || segment == "." {
             return None;
         }
@@ -177,7 +172,11 @@ pub fn normalize_group_path(raw: &str) -> Option<String> {
     }
     let mut out = String::new();
     for slug in segments.into_iter().take(MAX_GROUP_DEPTH) {
-        let extra = if out.is_empty() { slug.len() } else { slug.len() + 1 };
+        let extra = if out.is_empty() {
+            slug.len()
+        } else {
+            slug.len() + 1
+        };
         if out.len() + extra > MAX_GROUP_CHARS {
             break;
         }
@@ -189,7 +188,6 @@ pub fn normalize_group_path(raw: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Clean a media category to a short lowercase slug (`"UI Design"` → `ui-design`).
 pub fn normalize_media_category(raw: &str) -> Option<String> {
     let slug = slugify(raw);
     let capped: String = slug.chars().take(MAX_MEDIA_CATEGORY_CHARS).collect();
@@ -197,8 +195,6 @@ pub fn normalize_media_category(raw: &str) -> Option<String> {
     (!capped.is_empty()).then_some(capped)
 }
 
-/// Trim a link's target, normalize a space target to its slug, and clamp its weight to `[0, 1]`.
-/// `None` when there is no target left.
 pub fn sanitize_link(mut link: CaptureLink) -> Option<CaptureLink> {
     link.target = match link.target_kind {
         LinkTargetKind::Capture => link.target.trim().to_string(),
@@ -212,16 +208,14 @@ pub fn sanitize_link(mut link: CaptureLink) -> Option<CaptureLink> {
         .map(|r| collapse_whitespace(&r))
         .filter(|r| !r.is_empty())
         .map(|r| truncate_chars(&r, 200));
-    link.weight = if link.weight.is_finite() { link.weight.clamp(0.0, 1.0) } else { 1.0 };
+    link.weight = if link.weight.is_finite() {
+        link.weight.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     Some(link)
 }
 
-/// Merge `incoming` links into `existing`, one link per `(target, target_kind)`.
-///
-/// A link replaces an existing one to the same target only if its source ranks at least as
-/// high (`user` > `agent` > `auto`): `auto` never touches `agent` or `user` links, `agent`
-/// never touches `user` links, and `user` can update anything. Nothing is ever removed.
-/// Returns whether `existing` changed.
 pub fn merge_links(existing: &mut Vec<CaptureLink>, incoming: Vec<CaptureLink>) -> bool {
     let mut changed = false;
     for link in incoming.into_iter().filter_map(sanitize_link) {
@@ -244,8 +238,11 @@ pub fn merge_links(existing: &mut Vec<CaptureLink>, incoming: Vec<CaptureLink>) 
     changed
 }
 
-/// Remove links to `target` (of `kind`, or any kind when `None`). Returns whether any was removed.
-pub fn remove_link(existing: &mut Vec<CaptureLink>, target: &str, kind: Option<LinkTargetKind>) -> bool {
+pub fn remove_link(
+    existing: &mut Vec<CaptureLink>,
+    target: &str,
+    kind: Option<LinkTargetKind>,
+) -> bool {
     let target = target.trim();
     let target_slug = slugify(target);
     let before = existing.len();
@@ -277,9 +274,7 @@ pub fn parse_capture_markdown(raw: &str, rel_path: impl Into<String>) -> Result<
         .context("capture markdown missing YAML frontmatter start")?;
     let (yaml_part, body_part) = rest
         .split_once("\n---\n")
-        .or_else(|| {
-            rest.strip_suffix("\n---").map(|y| (y, ""))
-        })
+        .or_else(|| rest.strip_suffix("\n---").map(|y| (y, "")))
         .context("capture markdown missing YAML frontmatter terminator")?;
 
     let frontmatter: CaptureFrontmatter =
@@ -292,28 +287,30 @@ pub fn parse_capture_markdown(raw: &str, rel_path: impl Into<String>) -> Result<
     })
 }
 
-/// Hard cap on attachment size (40 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 40 * 1024 * 1024;
 const MAX_INLINE_ATTACHMENT_BYTES: usize = MAX_ATTACHMENT_BYTES;
 const MAX_BASE64_PAYLOAD_BYTES: usize = (MAX_INLINE_ATTACHMENT_BYTES / 3 + 2) * 4;
 
-/// Query parameters that only track where a link was shared from.
 fn is_tracking_param(host: &str, key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     k.starts_with("utm_")
         || (k == "s" && host == "x.com")
         || matches!(
             k.as_str(),
-            "fbclid" | "gclid" | "dclid" | "msclkid" | "si" | "igshid" | "mc_cid" | "mc_eid"
-                | "ref_src" | "ref_url" | "feature"
+            "fbclid"
+                | "gclid"
+                | "dclid"
+                | "msclkid"
+                | "si"
+                | "igshid"
+                | "mc_cid"
+                | "mc_eid"
+                | "ref_src"
+                | "ref_url"
+                | "feature"
         )
 }
 
-/// Normalize a URL so the same link shared from different apps dedups to one key.
-///
-/// Lowercases the host, drops `www.`, folds `http`→`https`, `twitter.com`→`x.com`,
-/// `youtu.be/<id>`→`youtube.com/watch?v=<id>`, strips tracking params
-/// (`utm_*`, `fbclid`, `gclid`, `si`, …), fragments, and trailing slashes.
 pub fn normalize_url_for_dedup(raw: &str) -> String {
     let trimmed = raw.trim();
     let Ok(parsed) = Url::parse(trimmed) else {
@@ -326,7 +323,10 @@ pub fn normalize_url_for_dedup(raw: &str) -> String {
     if let Some(rest) = host.strip_prefix("m.") {
         host = rest.to_string();
     }
-    if matches!(host.as_str(), "twitter.com" | "mobile.twitter.com" | "mobile.x.com") {
+    if matches!(
+        host.as_str(),
+        "twitter.com" | "mobile.twitter.com" | "mobile.x.com"
+    ) {
         host = "x.com".into();
     }
 
@@ -354,7 +354,6 @@ pub fn normalize_url_for_dedup(raw: &str) -> String {
                 pairs.insert(0, ("v".into(), id));
             }
         }
-        // Playback position doesn't change which video it is.
         pairs.retain(|(k, _)| k != "t");
     }
     pairs.sort();
@@ -365,10 +364,10 @@ pub fn normalize_url_for_dedup(raw: &str) -> String {
         other => other,
     };
     let mut out = format!("{scheme}://{host}");
-    if let Some(port) = parsed.port() {
-        if !(scheme == "https" && port == 443) {
-            out.push_str(&format!(":{port}"));
-        }
+    if let Some(port) = parsed.port()
+        && !(scheme == "https" && port == 443)
+    {
+        out.push_str(&format!(":{port}"));
     }
     out.push_str(path);
     if !pairs.is_empty() {
@@ -381,7 +380,6 @@ pub fn normalize_url_for_dedup(raw: &str) -> String {
     out
 }
 
-/// Bare lowercase domain (no `www.`) for display chips, e.g. `youtube.com`.
 pub fn extract_domain(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw.trim()).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
@@ -391,24 +389,28 @@ pub fn extract_domain(raw: &str) -> Option<String> {
         "twitter.com" | "mobile.twitter.com" => "x.com",
         other => other,
     };
-    if host.is_empty() { None } else { Some(host.to_string()) }
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
 }
 
-/// Split `#hashtags` out of a free-form intent.
-///
-/// Returns the readable intent (trailing hashtag runs removed, inline `#word` → `word`)
-/// and the clean lowercase tags.
 pub fn split_intent_hashtags(intent: &str) -> (String, Vec<String>) {
     let words: Vec<&str> = intent.split_whitespace().collect();
     let tag_of = |w: &str| -> Option<String> {
         let rest = w.strip_prefix('#')?;
         let tag: String = rest
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')'))
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')'])
             .chars()
             .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
             .collect::<String>()
             .to_lowercase();
-        if tag.chars().any(|c| c.is_alphabetic()) { Some(tag) } else { None }
+        if tag.chars().any(|c| c.is_alphabetic()) {
+            Some(tag)
+        } else {
+            None
+        }
     };
 
     let mut tags = Vec::new();
@@ -431,7 +433,6 @@ pub fn split_intent_hashtags(intent: &str) -> (String, Vec<String>) {
     (readable.join(" "), tags)
 }
 
-/// Whitespace word count of a markdown body, ignoring bare URLs.
 pub fn count_words(body: &str) -> usize {
     body.split_whitespace()
         .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
@@ -439,7 +440,6 @@ pub fn count_words(body: &str) -> usize {
         .count()
 }
 
-/// Derive a clean 1–2 sentence excerpt (≤ 280 chars) from a capture body.
 pub fn derive_summary(body: &str) -> Option<String> {
     let mut text = String::new();
     let mut in_fence = false;
@@ -458,16 +458,13 @@ pub fn derive_summary(body: &str) -> Option<String> {
         {
             continue;
         }
-        let mut cleaned = line
-            .trim_start_matches(|c: char| matches!(c, '>' | '-' | '*' | '•'))
-            .trim();
-        // Strip a leading `[00:12]` transcript timestamp.
-        if cleaned.starts_with('[') {
-            if let Some(end) = cleaned.find(']') {
-                let inner = &cleaned[1..end];
-                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == ':') {
-                    cleaned = cleaned[end + 1..].trim();
-                }
+        let mut cleaned = line.trim_start_matches(['>', '-', '*', '•']).trim();
+        if cleaned.starts_with('[')
+            && let Some(end) = cleaned.find(']')
+        {
+            let inner = &cleaned[1..end];
+            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == ':') {
+                cleaned = cleaned[end + 1..].trim();
             }
         }
         if cleaned.is_empty() {
@@ -488,7 +485,6 @@ pub fn derive_summary(body: &str) -> Option<String> {
     Some(first_sentences(&text, 2, 280))
 }
 
-/// Take up to `max_sentences` sentences, hard-capped at `max_chars` on a word boundary.
 pub fn first_sentences(text: &str, max_sentences: usize, max_chars: usize) -> String {
     let trimmed = text.trim();
     let mut sentences = 0usize;
@@ -516,15 +512,12 @@ pub fn first_sentences(text: &str, max_sentences: usize, max_chars: usize) -> St
     {
         cut.truncate(sp);
     }
-    format!("{}…", cut.trim_end_matches(|c: char| c == ',' || c == ';' || c == ':'))
+    format!("{}…", cut.trim_end_matches([',', ';', ':']))
 }
 
-/// Heading of the body section that holds text read out of a screenshot.
 pub const OCR_HEADING: &str = "## Text in Image";
 const MAX_OCR_CHARS: usize = 20_000;
 
-/// Normalize OCR output: trim each line, keep at most one blank line between blocks,
-/// and cap the length. `None` when nothing readable is left.
 pub fn clean_ocr_text(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut pending_blank = false;
@@ -544,26 +537,20 @@ pub fn clean_ocr_text(raw: &str) -> Option<String> {
     }
     if out.chars().count() > MAX_OCR_CHARS {
         let mut cut: String = out.chars().take(MAX_OCR_CHARS).collect();
-        if let Some(sp) = cut.rfind(char::is_whitespace) {
-            if sp >= cut.len().saturating_sub(200) {
-                cut.truncate(sp);
-            }
+        if let Some(sp) = cut.rfind(char::is_whitespace)
+            && sp >= cut.len().saturating_sub(200)
+        {
+            cut.truncate(sp);
         }
         out = format!("{}…", cut.trim_end());
     }
     Some(out)
 }
 
-/// Whether a capture body already has a `## Text in Image` section.
 pub fn has_ocr_section(body: &str) -> bool {
     body.lines().any(|l| l.trim() == OCR_HEADING)
 }
 
-/// Add a `## Text in Image` section with `ocr` to a capture body.
-///
-/// The section goes below the user's note. A body that is only a placeholder (empty, the
-/// intent repeated, or the bare word "Screenshot") is replaced by the section. Returns
-/// `None` when there is nothing to add or the body already has the section.
 pub fn merge_ocr_text(body: &str, intent: &str, ocr: &str) -> Option<String> {
     if has_ocr_section(body) {
         return None;
@@ -572,10 +559,13 @@ pub fn merge_ocr_text(body: &str, intent: &str, ocr: &str) -> Option<String> {
     let note = body.trim();
     let placeholder =
         note.is_empty() || note == intent.trim() || note.eq_ignore_ascii_case("screenshot");
-    Some(if placeholder { section } else { format!("{note}\n\n{section}") })
+    Some(if placeholder {
+        section
+    } else {
+        format!("{note}\n\n{section}")
+    })
 }
 
-/// Map an arbitrary extension to the small set of attachment types Engram stores.
 pub fn sanitize_attachment_ext(raw: &str) -> &'static str {
     let cleaned: String = raw
         .trim()
@@ -601,16 +591,19 @@ fn is_image_ext(ext: &str) -> bool {
 
 const CAPTURE_LOCK_STRIPES: usize = 64;
 
-/// Cross-process striped write lock for one capture ID (`<vault>/.engram/locks/cap-<stripe>.lock`).
-/// Serializes both intra-process threads and separate OS processes (daemon, CLI, stdio MCP)
-/// across read-modify-write and delete of a capture's file and index row.
 pub fn capture_write_lock(paths: &VaultPaths, id: &str) -> Result<FileLock> {
-    let stripe = id.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
+    let stripe = id
+        .bytes()
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
         % CAPTURE_LOCK_STRIPES;
-    FileLock::acquire(&paths.local_state_dir.join("locks").join(format!("cap-{stripe}.lock")))
+    FileLock::acquire(
+        &paths
+            .local_state_dir
+            .join("locks")
+            .join(format!("cap-{stripe}.lock")),
+    )
 }
 
-/// Write a new capture file to `<vault>/captures/<ulid>-<slug>.md`.
 pub fn write_capture(
     paths: &VaultPaths,
     req: &CaptureRequest,
@@ -621,7 +614,6 @@ pub fn write_capture(
     write_capture_with_status(paths, req, resolved_space, resolved_tags, confidence, None)
 }
 
-/// [`write_capture`] with an initial `enrichment_status` (e.g. `pending` for background enrichment).
 pub fn write_capture_with_status(
     paths: &VaultPaths,
     req: &CaptureRequest,
@@ -641,11 +633,14 @@ pub fn write_capture_with_status(
         .filter(|u| !u.trim().is_empty())
         .or_else(|| extract_url_from_content(&req.content));
 
-    // Inline attachment bytes (pasted screenshot / dropped file) take precedence over a path.
     let mut inline_ext: Option<&'static str> = None;
     let mut attachment_rel: Option<String> = None;
     let mut written_attachment: Option<std::path::PathBuf> = None;
-    if let Some(b64) = req.attachment_base64.as_deref().filter(|b| !b.trim().is_empty()) {
+    if let Some(b64) = req
+        .attachment_base64
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+    {
         use base64::Engine;
         let payload = b64.trim();
         let payload = payload
@@ -653,11 +648,16 @@ pub fn write_capture_with_status(
             .map(|(_, data)| data)
             .unwrap_or(payload);
         if payload.len() > MAX_BASE64_PAYLOAD_BYTES {
-            bail!("attachment too large (exceeds {} bytes limit)", MAX_INLINE_ATTACHMENT_BYTES);
+            bail!(
+                "attachment too large (exceeds {} bytes limit)",
+                MAX_INLINE_ATTACHMENT_BYTES
+            );
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(payload.as_bytes())
-            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.as_bytes()))
+            .or_else(|_| {
+                base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.as_bytes())
+            })
             .context("attachment_base64 is not valid base64")?;
         if bytes.len() > MAX_INLINE_ATTACHMENT_BYTES {
             bail!("attachment too large ({} bytes)", bytes.len());
@@ -680,7 +680,8 @@ pub fn write_capture_with_status(
         if meta.len() as usize > MAX_INLINE_ATTACHMENT_BYTES {
             bail!("attachment too large ({} bytes)", meta.len());
         }
-        let ext = sanitize_attachment_ext(src.extension().and_then(|e| e.to_str()).unwrap_or("bin"));
+        let ext =
+            sanitize_attachment_ext(src.extension().and_then(|e| e.to_str()).unwrap_or("bin"));
         let file_name = format!("{id}.{ext}");
         let dst = paths.attachments_dir.join(&file_name);
         let bytes = fs::read(src)
@@ -698,7 +699,11 @@ pub fn write_capture_with_status(
         if inline_ext.is_some_and(is_image_ext) {
             return CaptureType::Screenshot;
         }
-        detect_capture_type(source_url.as_deref(), attachment_rel.as_deref(), &req.content)
+        detect_capture_type(
+            source_url.as_deref(),
+            attachment_rel.as_deref(),
+            &req.content,
+        )
     });
 
     let (clean_intent, intent_tags) = split_intent_hashtags(&req.intent);
@@ -710,7 +715,6 @@ pub fn write_capture_with_status(
     );
 
     let mut tags = req.tags.clone();
-    // A `#space-slug` hashtag routes the capture (classifier); don't also keep it as a tag.
     tags.extend(intent_tags.into_iter().filter(|t| t != &resolved_space));
     tags.extend(resolved_tags);
     tags.iter_mut()
@@ -760,7 +764,10 @@ pub fn write_capture_with_status(
         pinned: false,
         enrichment_status,
         group: req.group.as_deref().and_then(normalize_group_path),
-        media_category: req.media_category.as_deref().and_then(normalize_media_category),
+        media_category: req
+            .media_category
+            .as_deref()
+            .and_then(normalize_media_category),
         links: Vec::new(),
         handoffs: Vec::new(),
     };
@@ -791,7 +798,12 @@ pub fn write_capture_with_status(
             return Err(e);
         }
     };
-    if let Err(e) = atomic_write(&full_path, rendered.as_bytes(), None, SymlinkPolicy::Replace) {
+    if let Err(e) = atomic_write(
+        &full_path,
+        rendered.as_bytes(),
+        None,
+        SymlinkPolicy::Replace,
+    ) {
         if let Some(att) = written_attachment {
             let _ = fs::remove_file(att);
         }
@@ -805,14 +817,16 @@ pub fn write_capture_with_status(
     })
 }
 
-/// Recompute body-derived metadata (`word_count`, auto `summary`, `domain`) after an edit.
 pub fn refresh_derived_metadata(item: &mut CaptureItem, previous_body: Option<&str>) {
     let wc = count_words(&item.body);
     item.frontmatter.word_count = (wc > 0).then_some(wc);
     if item.frontmatter.domain.is_none() {
-        item.frontmatter.domain = item.frontmatter.source_url.as_deref().and_then(extract_domain);
+        item.frontmatter.domain = item
+            .frontmatter
+            .source_url
+            .as_deref()
+            .and_then(extract_domain);
     }
-    // Replace the summary only if it was auto-derived from the old body (or missing).
     let was_auto = match (&item.frontmatter.summary, previous_body) {
         (None, _) => true,
         (Some(existing), Some(prev)) => derive_summary(prev).as_deref() == Some(existing.as_str()),
@@ -823,7 +837,6 @@ pub fn refresh_derived_metadata(item: &mut CaptureItem, previous_body: Option<&s
     }
 }
 
-/// Parse one capture markdown file at an absolute path inside the vault.
 pub fn load_capture_file(paths: &VaultPaths, path: &Path) -> Result<CaptureItem> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read capture {}", path.display()))?;
@@ -835,7 +848,6 @@ pub fn load_capture_file(paths: &VaultPaths, path: &Path) -> Result<CaptureItem>
     parse_capture_markdown(&raw, rel)
 }
 
-/// Load one capture at a validated vault-relative path (`captures/...`). Returns `Ok(None)` if missing.
 pub fn read_capture_at(paths: &VaultPaths, rel_path: &str) -> Result<Option<CaptureItem>> {
     let p = Path::new(rel_path);
     if p.components().any(|c| !matches!(c, Component::Normal(_))) {
@@ -848,37 +860,33 @@ pub fn read_capture_at(paths: &VaultPaths, rel_path: &str) -> Result<Option<Capt
     load_capture_file(paths, &full).map(Some)
 }
 
-/// Remove a resolved capture's files on disk. Caller MUST hold `capture_write_lock(paths, &item.frontmatter.id)`.
 pub fn remove_capture_files_unlocked(
     paths: &VaultPaths,
     item: &CaptureItem,
 ) -> Result<Option<CaptureItem>> {
     let md_path = paths.root.join(&item.rel_path);
     if !md_path.exists() {
-        // Another writer removed it after we resolved the ID.
         return Ok(None);
     }
     fs::remove_file(&md_path)
         .with_context(|| format!("failed to delete capture {}", md_path.display()))?;
-    if let Some(att) = item.frontmatter.attachment_path.as_deref() {
-        if let Some(file_name) = att.strip_prefix("attachments/") {
-            let safe = !file_name.is_empty()
-                && !file_name.contains('/')
-                && !file_name.contains('\\')
-                && !file_name.contains("..");
-            if safe {
-                let att_path = paths.attachments_dir.join(file_name);
-                if att_path.is_file() {
-                    let _ = fs::remove_file(att_path);
-                }
+    if let Some(att) = item.frontmatter.attachment_path.as_deref()
+        && let Some(file_name) = att.strip_prefix("attachments/")
+    {
+        let safe = !file_name.is_empty()
+            && !file_name.contains('/')
+            && !file_name.contains('\\')
+            && !file_name.contains("..");
+        if safe {
+            let att_path = paths.attachments_dir.join(file_name);
+            if att_path.is_file() {
+                let _ = fs::remove_file(att_path);
             }
         }
     }
     Ok(Some(item.clone()))
 }
 
-/// Returns `true` for sync conflict copies (`*.conflict-*`) and in-flight atomic temp files
-/// (`*.engram-tmp-*`) that must never be indexed as live captures or synced.
 pub fn is_auxiliary_capture_file(path: &str) -> bool {
     path.contains(".conflict-") || path.contains(".engram-tmp-")
 }
@@ -909,20 +917,16 @@ pub fn list_captures(paths: &VaultPaths) -> Result<Vec<CaptureItem>> {
         if is_auxiliary_capture_file(&rel) {
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(item) = parse_capture_markdown(&raw, rel) {
-                items.push(item);
-            }
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(item) = parse_capture_markdown(&raw, rel)
+        {
+            items.push(item);
         }
     }
-    items.sort_by(|a, b| b.frontmatter.captured_at.cmp(&a.frontmatter.captured_at));
+    items.sort_by_key(|item| std::cmp::Reverse(item.frontmatter.captured_at));
     Ok(items)
 }
 
-/// Find a capture by exact ID, or by a prefix that matches exactly one capture.
-///
-/// Fast-paths standard `<id>-<slug>.md` filenames in `captures/` in O(1) file reads before
-/// falling back to a full vault scan for hand-renamed or nested files.
 pub fn read_capture_by_id(paths: &VaultPaths, id: &str) -> Result<Option<CaptureItem>> {
     let target = id.trim();
     if target.is_empty() {
@@ -931,12 +935,17 @@ pub fn read_capture_by_id(paths: &VaultPaths, id: &str) -> Result<Option<Capture
     if let Ok(rd) = fs::read_dir(&paths.captures_dir) {
         for entry in rd.flatten() {
             let name = entry.file_name();
-            let Some(name_str) = name.to_str() else { continue };
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
             if !name_str.ends_with(".md") || is_auxiliary_capture_file(name_str) {
                 continue;
             }
             if name_str.starts_with(target)
-                && name_str.as_bytes().get(target.len()).is_some_and(|&b| b == b'-' || b == b'.')
+                && name_str
+                    .as_bytes()
+                    .get(target.len())
+                    .is_some_and(|&b| b == b'-' || b == b'.')
                 && let Ok(item) = load_capture_file(paths, &entry.path())
                 && item.frontmatter.id == target
             {
@@ -961,12 +970,16 @@ pub fn read_capture_by_id(paths: &VaultPaths, id: &str) -> Result<Option<Capture
     Ok(if ambiguous { None } else { prefix_match })
 }
 
-/// Persist edits to an existing capture's frontmatter and/or body back to its markdown file atomically.
 pub fn save_capture_item(paths: &VaultPaths, item: &CaptureItem) -> Result<()> {
     let full_path = paths.root.join(&item.rel_path);
     let rendered = render_capture_markdown(&item.frontmatter, &item.body)?;
-    atomic_write(&full_path, rendered.as_bytes(), None, SymlinkPolicy::Replace)
-        .with_context(|| format!("failed to save capture {}", full_path.display()))
+    atomic_write(
+        &full_path,
+        rendered.as_bytes(),
+        None,
+        SymlinkPolicy::Replace,
+    )
+    .with_context(|| format!("failed to save capture {}", full_path.display()))
 }
 
 #[cfg(test)]
@@ -987,7 +1000,8 @@ mod tests {
             CaptureType::Video
         );
         assert_eq!(
-            extract_url_from_content("https://www.youtube.com/watch?v=dQw4w9WgXcQ\nAmazing hook").as_deref(),
+            extract_url_from_content("https://www.youtube.com/watch?v=dQw4w9WgXcQ\nAmazing hook")
+                .as_deref(),
             Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         );
 
@@ -1008,7 +1022,11 @@ mod tests {
         assert_eq!(fm.capture_type, CaptureType::Video);
         assert_eq!(fm.intent, "use this hook pattern for edits");
         for t in ["hook", "editing", "short-form"] {
-            assert!(fm.tags.contains(&t.to_string()), "missing tag {t}: {:?}", fm.tags);
+            assert!(
+                fm.tags.contains(&t.to_string()),
+                "missing tag {t}: {:?}",
+                fm.tags
+            );
         }
         assert_eq!(fm.domain.as_deref(), Some("youtube.com"));
         assert_eq!(fm.duration_secs, Some(321));
@@ -1045,18 +1063,26 @@ mod tests {
         assert_eq!(fs::read(&att).unwrap(), png);
 
         let _lock = capture_write_lock(&paths, &item.frontmatter.id).unwrap();
-        let deleted = remove_capture_files_unlocked(&paths, &item).unwrap().unwrap();
+        let deleted = remove_capture_files_unlocked(&paths, &item)
+            .unwrap()
+            .unwrap();
         assert_eq!(deleted.frontmatter.id, item.frontmatter.id);
         assert!(!att.exists());
         assert!(!paths.root.join(&item.rel_path).exists());
-        assert!(remove_capture_files_unlocked(&paths, &item).unwrap().is_none());
+        assert!(
+            remove_capture_files_unlocked(&paths, &item)
+                .unwrap()
+                .is_none()
+        );
         assert!(read_capture_by_id(&paths, "").unwrap().is_none());
     }
 
     #[test]
     fn url_normalization_dedups_share_variants() {
         let a = normalize_url_for_dedup("https://youtu.be/dQw4w9WgXcQ?si=abc123");
-        let b = normalize_url_for_dedup("http://www.youtube.com/watch?v=dQw4w9WgXcQ&utm_source=share&t=42");
+        let b = normalize_url_for_dedup(
+            "http://www.youtube.com/watch?v=dQw4w9WgXcQ&utm_source=share&t=42",
+        );
         assert_eq!(a, b);
         assert_eq!(a, "https://youtube.com/watch?v=dQw4w9WgXcQ");
         assert_eq!(
@@ -1067,7 +1093,6 @@ mod tests {
             normalize_url_for_dedup("https://Example.com/Post/?fbclid=1&gclid=2&page=2#top"),
             "https://example.com/Post?page=2"
         );
-        // Query param `s` is preserved on non-X sites (e.g. search queries) and params are canonicalized.
         assert_ne!(
             normalize_url_for_dedup("https://blog.example.com/?s=rust"),
             normalize_url_for_dedup("https://blog.example.com/?s=python")
@@ -1076,7 +1101,10 @@ mod tests {
             normalize_url_for_dedup("https://example.com/p?b=2&a=1"),
             normalize_url_for_dedup("http://example.com:443/p/?a=1&b=2")
         );
-        assert_eq!(extract_domain("https://www.Example.com/a"), Some("example.com".into()));
+        assert_eq!(
+            extract_domain("https://www.Example.com/a"),
+            Some("example.com".into())
+        );
         assert_eq!(extract_domain("not a url"), None);
     }
 
@@ -1091,16 +1119,17 @@ mod tests {
         let capped = clean_ocr_text(&long).unwrap();
         assert!(capped.chars().count() <= MAX_OCR_CHARS + 1 && capped.ends_with('…'));
 
-        // Unspaced / CJK text with an early space must not collapse to the first word.
         let cjk = format!("序文 {}", "漢".repeat(MAX_OCR_CHARS + 50));
         let capped_cjk = clean_ocr_text(&cjk).unwrap();
         assert_eq!(capped_cjk.chars().count(), MAX_OCR_CHARS + 1);
         assert!(capped_cjk.ends_with('…'));
 
-        // A user note stays on top; the section goes below it.
-        let merged = merge_ocr_text("My note about hooks.", "hooks", "Retention Hook 04:12").unwrap();
-        assert_eq!(merged, "My note about hooks.\n\n## Text in Image\n\nRetention Hook 04:12");
-        // A placeholder body (empty, the intent, or "Screenshot") becomes the section.
+        let merged =
+            merge_ocr_text("My note about hooks.", "hooks", "Retention Hook 04:12").unwrap();
+        assert_eq!(
+            merged,
+            "My note about hooks.\n\n## Text in Image\n\nRetention Hook 04:12"
+        );
         for body in ["", "  ", "hooks", "Screenshot"] {
             assert_eq!(
                 merge_ocr_text(body, "hooks", "Retention Hook").as_deref(),
@@ -1108,7 +1137,6 @@ mod tests {
                 "{body:?}"
             );
         }
-        // Idempotent, and empty OCR changes nothing.
         assert_eq!(merge_ocr_text(&merged, "hooks", "Something else"), None);
         assert_eq!(merge_ocr_text("note", "", "   "), None);
     }
@@ -1122,23 +1150,40 @@ mod tests {
         let req = CaptureRequest {
             content: "retention reference".into(),
             intent: "retention reference".into(),
-            attachment_base64: Some(base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G'])),
+            attachment_base64: Some(
+                base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G']),
+            ),
             attachment_ext: Some("png".into()),
-            ocr_text: Some("Engram Creative Brain\nRetention Hook 04:12 keeps viewers past the first cut.".into()),
+            ocr_text: Some(
+                "Engram Creative Brain\nRetention Hook 04:12 keeps viewers past the first cut."
+                    .into(),
+            ),
             ..Default::default()
         };
         let item = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
-        assert!(item.body.starts_with("## Text in Image\n\nEngram Creative Brain"));
+        assert!(
+            item.body
+                .starts_with("## Text in Image\n\nEngram Creative Brain")
+        );
         assert!(item.frontmatter.word_count.unwrap() >= 10);
-        assert!(item.frontmatter.summary.as_deref().unwrap().starts_with("Engram Creative Brain"));
+        assert!(
+            item.frontmatter
+                .summary
+                .as_deref()
+                .unwrap()
+                .starts_with("Engram Creative Brain")
+        );
         let on_disk = fs::read_to_string(paths.root.join(&item.rel_path)).unwrap();
-        assert!(on_disk.contains("\n## Text in Image\n\nEngram Creative Brain\nRetention Hook 04:12"));
+        assert!(
+            on_disk.contains("\n## Text in Image\n\nEngram Creative Brain\nRetention Hook 04:12")
+        );
 
-        // Hashtag intent strips cleanly and still recognizes placeholder content consistently with PATCH.
         let tagged_req = CaptureRequest {
             content: "pricing grid".into(),
             intent: "pricing grid #agency".into(),
-            attachment_base64: Some(base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G'])),
+            attachment_base64: Some(
+                base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G']),
+            ),
             attachment_ext: Some("png".into()),
             ocr_text: Some("Enterprise tier $99/mo".into()),
             ..Default::default()
@@ -1173,9 +1218,11 @@ mod tests {
         let live = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
         let live_raw = fs::read_to_string(paths.root.join(&live.rel_path)).unwrap();
         let conflict_raw = live_raw.replace("live body", "stale conflict body");
-        // Write a conflict copy and a temp file carrying the exact same frontmatter.id.
         fs::write(
-            paths.captures_dir.join(format!("{}-live-title.conflict-mac-r1-deadbeef.md", live.frontmatter.id)),
+            paths.captures_dir.join(format!(
+                "{}-live-title.conflict-mac-r1-deadbeef.md",
+                live.frontmatter.id
+            )),
             &conflict_raw,
         )
         .unwrap();
@@ -1186,7 +1233,9 @@ mod tests {
         assert_eq!(listed[0].rel_path, live.rel_path);
         assert_eq!(listed[0].body, "live body");
 
-        let read = read_capture_by_id(&paths, &live.frontmatter.id).unwrap().unwrap();
+        let read = read_capture_by_id(&paths, &live.frontmatter.id)
+            .unwrap()
+            .unwrap();
         assert_eq!(read.rel_path, live.rel_path);
         assert_eq!(read.body, "live body");
     }
@@ -1203,22 +1252,43 @@ mod tests {
 
     #[test]
     fn group_paths_and_media_categories_normalize() {
-        assert_eq!(normalize_group_path(" Storytelling//Hooks/ ").as_deref(), Some("storytelling/hooks"));
-        assert_eq!(normalize_group_path("/a/b c/D_E/").as_deref(), Some("a/b-c/d-e"));
+        assert_eq!(
+            normalize_group_path(" Storytelling//Hooks/ ").as_deref(),
+            Some("storytelling/hooks")
+        );
+        assert_eq!(
+            normalize_group_path("/a/b c/D_E/").as_deref(),
+            Some("a/b-c/d-e")
+        );
         assert_eq!(normalize_group_path("a\\b").as_deref(), Some("a/b"));
         for bad in ["", "  ", "///", "a/../b", "..", "a/./b", "a/!!!/b"] {
             assert_eq!(normalize_group_path(bad), None, "{bad:?}");
         }
-        assert_eq!(normalize_group_path("1/2/3/4/5/6/7/8").as_deref(), Some("1/2/3/4/5/6"));
+        assert_eq!(
+            normalize_group_path("1/2/3/4/5/6/7/8").as_deref(),
+            Some("1/2/3/4/5/6")
+        );
         let long = ["x".repeat(50), "y".repeat(50), "z".repeat(50)].join("/");
         let capped = normalize_group_path(&long).unwrap();
         assert_eq!(capped, format!("{}/{}", "x".repeat(50), "y".repeat(50)));
         assert!(capped.len() <= 120);
 
-        assert_eq!(normalize_media_category(" UI Design ").as_deref(), Some("ui-design"));
+        assert_eq!(
+            normalize_media_category(" UI Design ").as_deref(),
+            Some("ui-design")
+        );
         assert_eq!(normalize_media_category("!!"), None);
-        assert!(normalize_media_category(&"long-category-".repeat(5)).unwrap().len() <= 32);
-        assert!(!normalize_media_category(&"long-category-".repeat(5)).unwrap().ends_with('-'));
+        assert!(
+            normalize_media_category(&"long-category-".repeat(5))
+                .unwrap()
+                .len()
+                <= 32
+        );
+        assert!(
+            !normalize_media_category(&"long-category-".repeat(5))
+                .unwrap()
+                .ends_with('-')
+        );
     }
 
     #[test]
@@ -1226,38 +1296,51 @@ mod tests {
         use engram_protocol::LinkSource::{Agent, Auto, User};
         let mut links = vec![link("A", User, 1.0), link("B", Agent, 0.8)];
 
-        // Auto never overwrites user or agent links, but adds new targets.
-        assert!(merge_links(&mut links, vec![link("A", Auto, 0.9), link("B", Auto, 0.9), link("C", Auto, 0.7)]));
+        assert!(merge_links(
+            &mut links,
+            vec![
+                link("A", Auto, 0.9),
+                link("B", Auto, 0.9),
+                link("C", Auto, 0.7)
+            ]
+        ));
         assert_eq!(links.len(), 3);
         assert_eq!(links[0], link("A", User, 1.0));
         assert_eq!(links[1], link("B", Agent, 0.8));
         assert_eq!(links[2], link("C", Auto, 0.7));
 
-        // Re-merging the same auto link is a no-op; a fresher auto weight updates it.
         assert!(!merge_links(&mut links, vec![link("C", Auto, 0.7)]));
         assert!(merge_links(&mut links, vec![link("C", Auto, 0.75)]));
         assert_eq!(links[2].weight, 0.75);
 
-        // Agent can't overwrite user, but can take over an auto link.
         assert!(!merge_links(&mut links, vec![link("A", Agent, 0.1)]));
         assert!(merge_links(&mut links, vec![link("C", Agent, 1.0)]));
         assert_eq!(links[2].source, Agent);
 
-        // User updates anything.
         assert!(merge_links(&mut links, vec![link("B", User, 0.5)]));
         assert_eq!(links[1], link("B", User, 0.5));
 
-        // Space and capture targets with the same name are different links; junk is dropped.
-        let space = CaptureLink { target_kind: LinkTargetKind::Space, target: " Video Editing ".into(), ..link("x", User, 5.0) };
+        let space = CaptureLink {
+            target_kind: LinkTargetKind::Space,
+            target: " Video Editing ".into(),
+            ..link("x", User, 5.0)
+        };
         assert!(merge_links(&mut links, vec![space, link("  ", User, 1.0)]));
         assert_eq!(links.len(), 4);
         assert_eq!(links[3].target, "video-editing");
         assert_eq!(links[3].weight, 1.0);
 
-        assert!(remove_link(&mut links, "video editing", Some(LinkTargetKind::Space)));
+        assert!(remove_link(
+            &mut links,
+            "video editing",
+            Some(LinkTargetKind::Space)
+        ));
         assert!(!remove_link(&mut links, "A", Some(LinkTargetKind::Space)));
         assert!(remove_link(&mut links, "A", None));
-        assert_eq!(links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), vec!["B", "C"]);
+        assert_eq!(
+            links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(),
+            vec!["B", "C"]
+        );
     }
 
     #[test]
@@ -1274,16 +1357,23 @@ mod tests {
             ..Default::default()
         };
         let mut item = write_capture(&paths, &req, "video-editing".into(), vec![], 1.0).unwrap();
-        assert_eq!(item.frontmatter.group.as_deref(), Some("storytelling/hooks"));
+        assert_eq!(
+            item.frontmatter.group.as_deref(),
+            Some("storytelling/hooks")
+        );
         assert_eq!(item.frontmatter.media_category.as_deref(), Some("tweet"));
         assert_eq!(item.frontmatter.links.len(), 1);
 
-        item.frontmatter.handoffs.push(engram_protocol::CaptureHandoff {
-            harness: "claude-code".into(),
-            thread_id: Some("t-1".into()),
-            thread_url: None,
-            started_at: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z").unwrap().with_timezone(&Utc),
-        });
+        item.frontmatter
+            .handoffs
+            .push(engram_protocol::CaptureHandoff {
+                harness: "claude-code".into(),
+                thread_id: Some("t-1".into()),
+                thread_url: None,
+                started_at: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            });
         item.frontmatter.links.push(CaptureLink {
             target: "building".into(),
             target_kind: LinkTargetKind::Space,
@@ -1295,18 +1385,27 @@ mod tests {
         let raw = fs::read_to_string(paths.root.join(&item.rel_path)).unwrap();
         assert!(raw.contains("group: storytelling/hooks"), "{raw}");
         assert!(raw.contains("media_category: tweet"), "{raw}");
-        let loaded = read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
+        let loaded = read_capture_by_id(&paths, &item.frontmatter.id)
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.frontmatter.group, item.frontmatter.group);
-        assert_eq!(loaded.frontmatter.media_category, item.frontmatter.media_category);
+        assert_eq!(
+            loaded.frontmatter.media_category,
+            item.frontmatter.media_category
+        );
         assert_eq!(loaded.frontmatter.links, item.frontmatter.links);
         assert_eq!(loaded.frontmatter.handoffs, item.frontmatter.handoffs);
-        // Rendering what we parsed reproduces the file byte for byte.
-        assert_eq!(render_capture_markdown(&loaded.frontmatter, &loaded.body).unwrap(), raw);
+        assert_eq!(
+            render_capture_markdown(&loaded.frontmatter, &loaded.body).unwrap(),
+            raw
+        );
 
-        // A hand-written link with only a target defaults to a user capture link of weight 1.
         let hand = "---\nid: 01H\ntype: note\ntitle: T\ncaptured_at: 2024-01-01T00:00:00Z\nspace: inbox\nintent: ''\nlinks:\n- target: 01OTHER\n---\n\nbody";
         let parsed = parse_capture_markdown(hand, "captures/h.md").unwrap();
-        assert_eq!(parsed.frontmatter.links, vec![link("01OTHER", engram_protocol::LinkSource::User, 1.0)]);
+        assert_eq!(
+            parsed.frontmatter.links,
+            vec![link("01OTHER", engram_protocol::LinkSource::User, 1.0)]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
-use crate::fs_util::{atomic_write, SymlinkPolicy};
+use crate::fs_util::{SymlinkPolicy, atomic_write};
 use crate::secrets::scrub_mcp_server;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use engram_protocol::{HarnessId, HarnessReport, McpServerDef, McpTransport, ScanReport};
 use serde::{Deserialize, Serialize};
@@ -79,9 +79,6 @@ fn builtin_adapters(home: &Path) -> Vec<AdapterDef> {
     ]
 }
 
-/// Detect installed AI harnesses and their MCP server configurations.
-/// Checks only harness root directories and MCP config files—never reads global rules files
-/// or traverses `skills/` directories.
 pub fn scan_machine() -> Result<ScanReport> {
     let home = dirs::home_dir().context("could not determine home directory")?;
     scan_machine_with_home(&home)
@@ -347,7 +344,6 @@ fn parse_codex_mcp_entry(
     None
 }
 
-/// Register the `engram` MCP server entry in a harness config file cleanly (preserving all other keys).
 pub fn register_engram_mcp(
     home: &Path,
     harness: &HarnessId,
@@ -453,20 +449,14 @@ fn register_adapter_mcp(
     Ok(mcp_path.clone())
 }
 
-/// Outcome of removing Engram's MCP entry from one harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpUnregistration {
     pub harness: HarnessId,
     pub display_name: String,
-    /// The harness's MCP config file.
     pub file: String,
-    /// `false` when there was no `engram` entry to remove (nothing was written).
     pub removed: bool,
 }
 
-/// Remove only the `engram` MCP server entry from a harness config file, leaving every other
-/// key and server as it was. The file is replaced atomically. Removing an absent entry (or
-/// from a missing file) is a no-op.
 pub fn unregister_engram_mcp(home: &Path, harness: &HarnessId) -> Result<McpUnregistration> {
     let adapter = builtin_adapters(home)
         .into_iter()
@@ -485,7 +475,6 @@ pub fn unregister_engram_mcp(home: &Path, harness: &HarnessId) -> Result<McpUnre
     })
 }
 
-/// Drop the `engram` server from `path`. Returns whether anything was removed.
 fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
     match format {
         "claude_json" | "antigravity_json" | "opencode_json" => {
@@ -533,22 +522,18 @@ fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
     }
 }
 
-/// Read a JSON config file, treating a missing or empty file as `{}`.
 fn read_json_config(path: &Path) -> Result<JsonValue> {
     if !path.exists() {
         return Ok(serde_json::json!({}));
     }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     if raw.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
     serde_json::from_str(&raw).with_context(|| format!("{} is not valid JSON", path.display()))
 }
 
-/// Register Engram into every built-in harness that is installed on this machine.
-///
-/// A harness counts as installed when its root directory or MCP config file exists.
 pub fn register_engram_mcp_all(
     home: &Path,
     engram_bin: &str,
@@ -638,7 +623,11 @@ mod tests {
                 "engram MCP missing in {}",
                 h.display_name
             );
-            assert!(h.engram_connected, "{} not marked connected", h.display_name);
+            assert!(
+                h.engram_connected,
+                "{} not marked connected",
+                h.display_name
+            );
             assert!(h.detected);
         }
     }
@@ -649,7 +638,6 @@ mod tests {
         let home = tmp.path();
         let vault = init_vault(home.join("Engram")).unwrap();
 
-        // JSON (Cursor): a sibling server and an unrelated key must survive.
         fs::create_dir_all(home.join(".cursor")).unwrap();
         fs::write(
             home.join(".cursor/mcp.json"),
@@ -668,15 +656,17 @@ mod tests {
         assert!(cursor["mcpServers"].get("engram").is_none());
         assert_eq!(cursor["mcpServers"]["github"]["command"], "gh-mcp");
         assert_eq!(cursor["other"], 1);
-        // Idempotent: nothing left to remove, file untouched.
         let before = fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
-        assert!(!unregister_engram_mcp(home, &HarnessId::Cursor).unwrap().removed);
+        assert!(
+            !unregister_engram_mcp(home, &HarnessId::Cursor)
+                .unwrap()
+                .removed
+        );
         assert_eq!(
             fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             before
         );
 
-        // OpenCode keeps its servers under `mcp`.
         fs::create_dir_all(home.join(".config/opencode")).unwrap();
         fs::write(
             home.join(".config/opencode/opencode.json"),
@@ -684,9 +674,11 @@ mod tests {
         )
         .unwrap();
         register_engram_mcp(home, &HarnessId::OpenCode, "/bin/engram", &vault.vault_dir).unwrap();
-        assert!(unregister_engram_mcp(home, &HarnessId::OpenCode)
-            .unwrap()
-            .removed);
+        assert!(
+            unregister_engram_mcp(home, &HarnessId::OpenCode)
+                .unwrap()
+                .removed
+        );
         let oc = read(".config/opencode/opencode.json");
         assert!(oc["mcp"].get("engram").is_none());
         assert_eq!(
@@ -694,10 +686,8 @@ mod tests {
             (Some("remote"), Some("x"))
         );
 
-        // Codex TOML: comments, other servers and top-level keys stay byte-for-byte.
         fs::create_dir_all(home.join(".codex")).unwrap();
-        let original =
-            "# my codex config\nmodel = \"o4\"\n\n[mcp_servers.node_repl]\ncommand = \"node\" # keep me\n";
+        let original = "# my codex config\nmodel = \"o4\"\n\n[mcp_servers.node_repl]\ncommand = \"node\" # keep me\n";
         fs::write(home.join(".codex/config.toml"), original).unwrap();
         register_engram_mcp(home, &HarnessId::Codex, "/bin/engram", &vault.vault_dir).unwrap();
         let registered = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
@@ -709,9 +699,12 @@ mod tests {
             fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
             original
         );
-        assert!(!unregister_engram_mcp(home, &HarnessId::Codex).unwrap().removed);
+        assert!(
+            !unregister_engram_mcp(home, &HarnessId::Codex)
+                .unwrap()
+                .removed
+        );
 
-        // A missing config file is a no-op and is not created; leftover temp files never remain.
         let windsurf = unregister_engram_mcp(home, &HarnessId::Windsurf).unwrap();
         assert!(!windsurf.removed);
         assert!(!home.join(".codeium/windsurf/mcp_config.json").exists());
@@ -723,7 +716,6 @@ mod tests {
             assert!(!stray, "temp file left in {dir}");
         }
 
-        // Scan agrees Engram is gone; unknown harnesses are rejected.
         let report = scan_machine_with_home(home).unwrap();
         assert!(report.harnesses.iter().all(|h| !h.engram_connected));
         assert!(unregister_engram_mcp(home, &HarnessId::Custom("nope".into())).is_err());
@@ -742,13 +734,17 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(home.join("dotfiles/claude.json"), home.join(".claude.json"))
             .unwrap();
-        assert!(unregister_engram_mcp(home, &HarnessId::ClaudeCode)
-            .unwrap()
-            .removed);
-        assert!(fs::symlink_metadata(home.join(".claude.json"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            unregister_engram_mcp(home, &HarnessId::ClaudeCode)
+                .unwrap()
+                .removed
+        );
+        assert!(
+            fs::symlink_metadata(home.join(".claude.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let v: JsonValue =
             serde_json::from_str(&fs::read_to_string(home.join("dotfiles/claude.json")).unwrap())
                 .unwrap();
@@ -762,7 +758,6 @@ mod tests {
         let home = tmp.path();
         let vault = init_vault(home.join("Engram")).unwrap();
 
-        // Cursor installed with an existing server; Windsurf installed with an empty file.
         fs::create_dir_all(home.join(".cursor")).unwrap();
         fs::write(
             home.join(".cursor/mcp.json"),

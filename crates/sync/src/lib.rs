@@ -1,10 +1,10 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use engram_core::{
-    atomic_write, capture_write_lock, is_auxiliary_capture_file, load_capture_file, lock_profile,
-    save_config, FileLock, SecretStore, SymlinkPolicy, VaultPaths,
+    FileLock, SecretStore, SymlinkPolicy, VaultPaths, atomic_write, capture_write_lock,
+    is_auxiliary_capture_file, load_capture_file, lock_profile, save_config,
 };
-use engram_crypto::{blake3_hex, blake3_reader_hex, VaultKey};
+use engram_crypto::{VaultKey, blake3_hex, blake3_reader_hex};
 use engram_protocol::{
     BlobUrlResponse, EngramConfig, PullChangesResponse, PushCommitRequest, PushCommitResponse,
     RegisterDeviceRequest, RegisterDeviceResponse, SyncStatusSummary, UploadUrlRequest,
@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 use url::Url;
@@ -39,7 +39,6 @@ pub struct TrackedFile {
     /// for `conflict_only` entries if the user deletes their local copy (TLC-proven F7 fix).
     #[serde(default)]
     pub conflict_only: bool,
-    /// Cached file mtime (nanoseconds since UNIX epoch) for racy-git O(1) stat fast-path.
     #[serde(default)]
     pub mtime_ns: Option<i128>,
     #[serde(default)]
@@ -89,15 +88,15 @@ pub struct SyncCycleReport {
     pub latest_rev: i64,
 }
 
-/// Vault capture file change emitted after a sync pull applies files to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureTouch {
     Updated(String),
-    Deleted { rel_path: String, id: Option<String> },
+    Deleted {
+        rel_path: String,
+        id: Option<String>,
+    },
 }
 
-/// Decoupled observer invoked after [`SyncEngine::sync_once`] writes or removes capture files on
-/// disk, letting `engram-sync` remain a pure E2EE file-sync crate independent of SQLite/index crates.
 pub trait VaultIndexSink: Send + Sync {
     fn on_capture_changes(&self, paths: &VaultPaths, changes: &[CaptureTouch]);
 }
@@ -105,9 +104,7 @@ pub trait VaultIndexSink: Send + Sync {
 pub struct SyncEngine {
     paths: VaultPaths,
     http: reqwest::Client,
-    /// Where the sync bearer token is kept instead of `engram.toml`.
     secrets: SecretStore,
-    /// Optional index observer notified after capture files change during pull.
     index_sink: Option<Arc<dyn VaultIndexSink>>,
 }
 
@@ -119,16 +116,19 @@ impl SyncEngine {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { paths, http, secrets: SecretStore::from_env(), index_sink: None }
+        Self {
+            paths,
+            http,
+            secrets: SecretStore::from_env(),
+            index_sink: None,
+        }
     }
 
-    /// Keep the sync token in `secrets` instead of the store `ENGRAM_KEYCHAIN_BACKEND` selects.
     pub fn with_secret_store(mut self, secrets: SecretStore) -> Self {
         self.secrets = secrets;
         self
     }
 
-    /// Notify `sink` whenever a sync pull writes or deletes capture files on disk.
     pub fn with_index_sink(mut self, sink: Arc<dyn VaultIndexSink>) -> Self {
         self.index_sink = Some(sink);
         self
@@ -144,7 +144,12 @@ impl SyncEngine {
     pub fn save_state(&self, state: &LocalSyncState) -> Result<()> {
         self.paths.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(state)?;
-        atomic_write(&self.paths.sync_state_file, &bytes, None, SymlinkPolicy::Reject)
+        atomic_write(
+            &self.paths.sync_state_file,
+            &bytes,
+            None,
+            SymlinkPolicy::Reject,
+        )
     }
 
     pub fn status_summary(&self, cfg: &EngramConfig) -> SyncStatusSummary {
@@ -156,7 +161,6 @@ impl SyncEngine {
             .cloned()
             .collect();
 
-        // When sync is disabled, avoid walking and hashing the entire vault on every status check.
         let pending_changes = if cfg.sync.enabled {
             let disk_files = self.scan_syncable_files_cached(&state);
             let mut pending = 0usize;
@@ -187,8 +191,6 @@ impl SyncEngine {
         }
     }
 
-    /// Send `POST /v1/devices/register` without mutating `engram.toml` or the secret store.
-    /// Callers can derive and validate the `VaultKey` before committing local state.
     pub async fn request_registration(
         &self,
         cfg: &EngramConfig,
@@ -248,7 +250,10 @@ impl SyncEngine {
             let _file_lock = engram_core::lock_config(&paths)?;
             let (_, mut latest) = engram_core::load_or_init_config(&paths.root)?;
             let device_id = latest.device_id.clone();
-            let prev_token = secrets.load_sync_token(&vault_id, &device_id).ok().flatten();
+            let prev_token = secrets
+                .load_sync_token(&vault_id, &device_id)
+                .ok()
+                .flatten();
             let in_store = match secrets.store_sync_token(&vault_id, &device_id, &auth_token) {
                 Ok(stored) => stored,
                 Err(e) => {
@@ -280,7 +285,6 @@ impl SyncEngine {
         .context("registration commit task failed")?
     }
 
-    /// Register this device against a sync server and persist vault_id/salt in `engram.toml`.
     pub async fn register_device(
         &self,
         cfg: &mut EngramConfig,
@@ -288,18 +292,18 @@ impl SyncEngine {
         vault_id_override: Option<String>,
     ) -> Result<RegisterDeviceResponse> {
         let base = server_url.trim_end_matches('/');
-        let reg = self.request_registration(cfg, base, vault_id_override, false).await?;
+        let reg = self
+            .request_registration(cfg, base, vault_id_override, false)
+            .await?;
         let latest = self.commit_registration(base, &reg).await?;
         *cfg = latest;
         Ok(reg)
     }
 
-    /// Path of the cross-process lock held for the length of one sync cycle.
     pub fn sync_lock_path(&self) -> PathBuf {
         self.paths.root.join(".engram").join("sync.lock")
     }
 
-    /// Wait for an exclusive OS lock on [`Self::sync_lock_path`]. Released on drop.
     pub async fn acquire_sync_lock(&self) -> Result<FileLock> {
         let path = self.sync_lock_path();
         tokio::task::spawn_blocking(move || FileLock::acquire(&path))
@@ -307,7 +311,10 @@ impl SyncEngine {
             .context("sync lock task failed")?
     }
 
-    async fn snapshot_credentials(&self, expected_cfg: &EngramConfig) -> Result<(String, String, String)> {
+    async fn snapshot_credentials(
+        &self,
+        expected_cfg: &EngramConfig,
+    ) -> Result<(String, String, String)> {
         let snapshot_paths = self.paths.clone();
         let snapshot_secrets = self.secrets.clone();
         let expected_cfg = expected_cfg.clone();
@@ -320,7 +327,8 @@ impl SyncEngine {
             };
             let norm = |u: Option<&str>| u.map(|s| s.trim_end_matches('/').to_string());
             if latest.device_id != expected_cfg.device_id
-                || norm(latest.sync.server_url.as_deref()) != norm(expected_cfg.sync.server_url.as_deref())
+                || norm(latest.sync.server_url.as_deref())
+                    != norm(expected_cfg.sync.server_url.as_deref())
                 || latest.sync.vault_id != expected_cfg.sync.vault_id
                 || latest.sync.key_salt_b64 != expected_cfg.sync.key_salt_b64
             {
@@ -368,12 +376,17 @@ impl SyncEngine {
             ..Default::default()
         };
 
-        // 1. PULL remote changes since last_synced_rev
         let capture_touches = self
-            .pull_phase(server_url, vault_id, token, vault_key, &mut state, &mut report)
+            .pull_phase(
+                server_url,
+                vault_id,
+                token,
+                vault_key,
+                &mut state,
+                &mut report,
+            )
             .await?;
 
-        // 2. PUSH local new/modified files
         let disk_files = self.scan_syncable_files_cached(&state);
         self.push_writes_phase(
             server_url,
@@ -387,7 +400,6 @@ impl SyncEngine {
         )
         .await?;
 
-        // 3. PUSH local deletions for previously tracked live files removed from disk
         self.push_deletes_phase(
             server_url,
             token,
@@ -398,7 +410,9 @@ impl SyncEngine {
         )
         .await?;
 
-        state.conflicts.retain(|rel| self.paths.root.join(rel).exists());
+        state
+            .conflicts
+            .retain(|rel| self.paths.root.join(rel).exists());
         state.last_sync_at = Some(Utc::now());
         report.latest_rev = state.last_synced_rev;
         self.save_state(&state)?;
@@ -443,7 +457,10 @@ impl SyncEngine {
         let mut capture_touches = Vec::new();
         for entry in pull.entries {
             if !is_safe_sync_rel_path(&entry.rel_path) {
-                warn!("ignoring unsafe sync path from server: {:?}", entry.rel_path);
+                warn!(
+                    "ignoring unsafe sync path from server: {:?}",
+                    entry.rel_path
+                );
                 state.last_synced_rev = state.last_synced_rev.max(entry.rev);
                 continue;
             }
@@ -581,7 +598,9 @@ impl SyncEngine {
             };
             // Always hash the exact bytes being encrypted (F5).
             let plaintext_hash = blake3_hex(&plaintext);
-            if tracked.is_some_and(|t| !t.deleted && !t.conflict_only && t.plaintext_hash == plaintext_hash) {
+            if tracked.is_some_and(|t| {
+                !t.deleted && !t.conflict_only && t.plaintext_hash == plaintext_hash
+            }) {
                 continue;
             }
             let stat_now = file_stat(&full_path);
@@ -747,10 +766,13 @@ impl SyncEngine {
         expected_plaintext_hash: &str,
         vault_key: &VaultKey,
     ) -> Result<Vec<u8>> {
-        let encoded_key: String = url::form_urlencoded::byte_serialize(blob_key.as_bytes()).collect();
+        let encoded_key: String =
+            url::form_urlencoded::byte_serialize(blob_key.as_bytes()).collect();
         let dl: BlobUrlResponse = self
             .http
-            .get(format!("{server_url}/v1/sync/download-url?blob_key={encoded_key}"))
+            .get(format!(
+                "{server_url}/v1/sync/download-url?blob_key={encoded_key}"
+            ))
             .bearer_auth(token)
             .send()
             .await?
@@ -763,18 +785,26 @@ impl SyncEngine {
             get_req = get_req.bearer_auth(token);
         }
         let ciphertext = get_req.send().await?.error_for_status()?.bytes().await?;
-        if !expected_ciphertext_hash.is_empty() && blake3_hex(&ciphertext) != expected_ciphertext_hash {
+        if !expected_ciphertext_hash.is_empty()
+            && blake3_hex(&ciphertext) != expected_ciphertext_hash
+        {
             bail!("ciphertext hash mismatch for {rel_path}");
         }
         let aad = format!("{vault_id}:{rel_path}");
         let plaintext = vault_key.decrypt(&ciphertext, aad.as_bytes())?;
-        if !expected_plaintext_hash.is_empty() && blake3_hex(&plaintext) != expected_plaintext_hash {
+        if !expected_plaintext_hash.is_empty() && blake3_hex(&plaintext) != expected_plaintext_hash
+        {
             bail!("plaintext hash mismatch for {rel_path}");
         }
         Ok(plaintext)
     }
 
-    fn write_vault_file_locked(&self, rel_path: &str, full_path: &Path, bytes: &[u8]) -> Result<()> {
+    fn write_vault_file_locked(
+        &self,
+        rel_path: &str,
+        full_path: &Path,
+        bytes: &[u8],
+    ) -> Result<()> {
         if rel_path == "profile.md" {
             let _lock = lock_profile(&self.paths)?;
             return atomic_write(full_path, bytes, None, SymlinkPolicy::Reject);
@@ -834,17 +864,15 @@ impl SyncEngine {
                 continue;
             }
             let stat = entry.metadata().ok().and_then(|m| stat_from_meta(&m));
-            // Racy-git stat fast-path: skip reading/hashing files unchanged for >= 1s.
-            if let (Some((mtime_ns, size_bytes)), Some(t)) = (stat, state.files.get(&rel)) {
-                if !t.deleted
-                    && !t.conflict_only
-                    && t.mtime_ns == Some(mtime_ns)
-                    && t.size_bytes == Some(size_bytes)
-                    && now_ns.saturating_sub(mtime_ns) >= 1_000_000_000
-                {
-                    map.insert(rel, t.plaintext_hash.clone());
-                    continue;
-                }
+            if let (Some((mtime_ns, size_bytes)), Some(t)) = (stat, state.files.get(&rel))
+                && !t.deleted
+                && !t.conflict_only
+                && t.mtime_ns == Some(mtime_ns)
+                && t.size_bytes == Some(size_bytes)
+                && now_ns.saturating_sub(mtime_ns) >= 1_000_000_000
+            {
+                map.insert(rel, t.plaintext_hash.clone());
+                continue;
             }
             if let Some(hash) = hash_file_streaming(path) {
                 map.insert(rel, hash);
@@ -882,7 +910,6 @@ fn same_origin(target_url: &str, server_url: &str) -> bool {
     }
 }
 
-/// Strictly validate a relative vault path before reading or writing it during sync.
 fn is_safe_sync_rel_path(rel: &str) -> bool {
     if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
         return false;
@@ -928,10 +955,7 @@ fn is_local_dirty(local_hash: Option<&str>, tracked: Option<&TrackedFile>) -> bo
 fn temp_sibling_path(path: &Path) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     path.with_file_name(format!(".{name}.engram-tmp-{}-{n}", std::process::id()))
 }
 
@@ -1037,7 +1061,11 @@ fn write_conflict_copy(
                 Err(e) => return Err(e.into()),
             }
         }
-        match fs::OpenOptions::new().write(true).create_new(true).open(&full) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&full)
+        {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(plaintext) {
                     drop(f);
@@ -1064,8 +1092,8 @@ mod tests {
     use engram_core::{init_vault, write_capture};
     use engram_protocol::CaptureRequest;
     use engram_server::{build_router, build_state_from_env};
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
     use tokio::sync::Notify;
 
@@ -1130,8 +1158,13 @@ mod tests {
             let (pa, ph, pr) = (pause_active.clone(), hit.clone(), release.clone());
 
             let proxy = axum::Router::new().fallback(move |req: axum::extract::Request| {
-                let (http, pa, ph, pr, pm) =
-                    (http.clone(), pa.clone(), ph.clone(), pr.clone(), pause_method.clone());
+                let (http, pa, ph, pr, pm) = (
+                    http.clone(),
+                    pa.clone(),
+                    ph.clone(),
+                    pr.clone(),
+                    pause_method.clone(),
+                );
                 async move {
                     let method = req.method().clone();
                     let uri = req.uri().clone();
@@ -1176,7 +1209,10 @@ mod tests {
             fs::write(&paths_b.profile_file, "# About Me\n").unwrap();
             let sync_a = test_engine(paths_a.clone());
             let sync_b = test_engine(paths_b.clone());
-            let reg_a = sync_a.register_device(&mut cfg_a, &base_url, None).await.unwrap();
+            let reg_a = sync_a
+                .register_device(&mut cfg_a, &base_url, None)
+                .await
+                .unwrap();
             let reg_b = sync_b
                 .register_device(&mut cfg_b, &base_url, Some(reg_a.vault_id.clone()))
                 .await
@@ -1187,8 +1223,20 @@ mod tests {
             Self {
                 server_tmp,
                 base_url,
-                a: Device { _tmp: dev_a_tmp, cfg: cfg_a, paths: paths_a, sync: sync_a, key: key_a },
-                b: Device { _tmp: dev_b_tmp, cfg: cfg_b, paths: paths_b, sync: sync_b, key: key_b },
+                a: Device {
+                    _tmp: dev_a_tmp,
+                    cfg: cfg_a,
+                    paths: paths_a,
+                    sync: sync_a,
+                    key: key_a,
+                },
+                b: Device {
+                    _tmp: dev_b_tmp,
+                    cfg: cfg_b,
+                    paths: paths_b,
+                    sync: sync_b,
+                    key: key_b,
+                },
             }
         }
 
@@ -1217,14 +1265,12 @@ mod tests {
             0.95,
         )
         .unwrap();
-        // >2 MiB attachment also syncs end-to-end.
         let big_att = vec![0x5Au8; 2 * 1024 * 1024 + 50_000];
         fs::write(c.a.paths.attachments_dir.join("big.bin"), &big_att).unwrap();
 
         let rep_a = c.a.sync_once().await.unwrap();
         assert!(rep_a.pushed >= 2);
 
-        // Verify stored server blobs are encrypted (never contain plaintext).
         for entry in WalkDir::new(c.server_tmp.path().join("blobs"))
             .into_iter()
             .filter_map(|e| e.ok())
@@ -1246,18 +1292,29 @@ mod tests {
             .with_secret_store(SecretStore::Disabled)
             .with_index_sink(Arc::new(RecordingSink(seen_touches.clone())));
 
-        let rep_b = sync_b_with_sink.sync_once(&c.b.cfg, &c.b.key).await.unwrap();
+        let rep_b = sync_b_with_sink
+            .sync_once(&c.b.cfg, &c.b.key)
+            .await
+            .unwrap();
         assert!(rep_b.pulled >= 2);
         assert!(c.b.paths.root.join(&cap.rel_path).exists());
-        assert_eq!(fs::read(c.b.paths.attachments_dir.join("big.bin")).unwrap().len(), big_att.len());
-        let pulled_cap = load_capture_file(&c.b.paths, &c.b.paths.root.join(&cap.rel_path)).unwrap();
+        assert_eq!(
+            fs::read(c.b.paths.attachments_dir.join("big.bin"))
+                .unwrap()
+                .len(),
+            big_att.len()
+        );
+        let pulled_cap =
+            load_capture_file(&c.b.paths, &c.b.paths.root.join(&cap.rel_path)).unwrap();
         assert_eq!(pulled_cap.frontmatter.title, "Synced Video Inspo");
         assert!(
-            seen_touches.lock().unwrap().contains(&CaptureTouch::Updated(cap.rel_path.clone())),
+            seen_touches
+                .lock()
+                .unwrap()
+                .contains(&CaptureTouch::Updated(cap.rel_path.clone())),
             "VaultIndexSink must receive pulled capture changes"
         );
 
-        // Concurrent edits on profile.md -> conflict copy preserved.
         fs::write(&c.a.paths.profile_file, "# Profile edited on MacBook\n").unwrap();
         c.a.sync_once().await.unwrap();
         fs::write(&c.b.paths.profile_file, "# Profile edited offline on VPS\n").unwrap();
@@ -1277,7 +1334,10 @@ mod tests {
         pause_commit.store(true, Ordering::SeqCst);
         let (cfg_b, key_b, paths_b) = (c.b.cfg.clone(), c.b.key.clone(), c.b.paths.clone());
         let b_task = tokio::spawn(async move {
-            test_engine(paths_b).sync_once(&cfg_b, &key_b).await.unwrap()
+            test_engine(paths_b)
+                .sync_once(&cfg_b, &key_b)
+                .await
+                .unwrap()
         });
         hit.notified().await;
 
@@ -1292,12 +1352,18 @@ mod tests {
 
         let rep_b2 = c.b.sync_once().await.unwrap();
         assert!(rep_b2.pulled >= 1);
-        assert_eq!(fs::read_to_string(c.b.paths.captures_dir.join("01F1A-from-a.md")).unwrap(), "v1 from A");
+        assert_eq!(
+            fs::read_to_string(c.b.paths.captures_dir.join("01F1A-from-a.md")).unwrap(),
+            "v1 from A"
+        );
 
         fs::write(&file_a, "v2 from A before pull").unwrap();
         let rep_a2 = c.a.sync_once().await.unwrap();
         assert!(rep_a2.conflicts.is_empty(), "{:?}", rep_a2.conflicts);
-        assert_eq!(fs::read_to_string(&file_a).unwrap(), "v2 from A before pull");
+        assert_eq!(
+            fs::read_to_string(&file_a).unwrap(),
+            "v2 from A before pull"
+        );
     }
 
     #[tokio::test]
@@ -1311,7 +1377,10 @@ mod tests {
         let r1 = c.b.sync_once().await.unwrap();
         assert_eq!(r1.conflicts.len(), 1);
         let c1 = r1.conflicts[0].clone();
-        assert_eq!(fs::read_to_string(c.b.paths.root.join(&c1)).unwrap(), "v1 from mac");
+        assert_eq!(
+            fs::read_to_string(c.b.paths.root.join(&c1)).unwrap(),
+            "v1 from mac"
+        );
 
         c.a.sync_once().await.unwrap();
 
@@ -1323,17 +1392,50 @@ mod tests {
         let c2 = r2.conflicts[0].clone();
 
         assert_ne!(c1, c2);
-        assert_eq!(fs::read_to_string(c.b.paths.root.join(&c1)).unwrap(), "v1 from mac");
-        assert_eq!(fs::read_to_string(c.b.paths.root.join(&c2)).unwrap(), "v3 from mac");
-        assert_eq!(fs::read_to_string(&c.b.paths.profile_file).unwrap(), "v4 from phone");
+        assert_eq!(
+            fs::read_to_string(c.b.paths.root.join(&c1)).unwrap(),
+            "v1 from mac"
+        );
+        assert_eq!(
+            fs::read_to_string(c.b.paths.root.join(&c2)).unwrap(),
+            "v3 from mac"
+        );
+        assert_eq!(
+            fs::read_to_string(&c.b.paths.profile_file).unwrap(),
+            "v4 from phone"
+        );
 
         fs::remove_file(c.b.paths.root.join(&c1)).unwrap();
         assert_eq!(c.b.sync.status_summary(&c.b.cfg).conflicts, vec![c2]);
 
-        let p1 = write_conflict_copy(&c.b.paths.root, "profile.md", "mac", 99, "deadbeef", b"alpha").unwrap();
-        let p_idem = write_conflict_copy(&c.b.paths.root, "profile.md", "mac", 99, "deadbeef", b"alpha").unwrap();
+        let p1 = write_conflict_copy(
+            &c.b.paths.root,
+            "profile.md",
+            "mac",
+            99,
+            "deadbeef",
+            b"alpha",
+        )
+        .unwrap();
+        let p_idem = write_conflict_copy(
+            &c.b.paths.root,
+            "profile.md",
+            "mac",
+            99,
+            "deadbeef",
+            b"alpha",
+        )
+        .unwrap();
         assert_eq!(p1, p_idem);
-        let p2 = write_conflict_copy(&c.b.paths.root, "profile.md", "mac", 99, "deadbeef", b"beta").unwrap();
+        let p2 = write_conflict_copy(
+            &c.b.paths.root,
+            "profile.md",
+            "mac",
+            99,
+            "deadbeef",
+            b"beta",
+        )
+        .unwrap();
         assert_ne!(p1, p2);
     }
 
@@ -1350,7 +1452,10 @@ mod tests {
         let b_profile = c.b.paths.profile_file.clone();
         let (cfg_b, key_b, paths_b) = (c.b.cfg.clone(), c.b.key.clone(), c.b.paths.clone());
         let sync_task = tokio::spawn(async move {
-            test_engine(paths_b).sync_once(&cfg_b, &key_b).await.unwrap()
+            test_engine(paths_b)
+                .sync_once(&cfg_b, &key_b)
+                .await
+                .unwrap()
         });
 
         hit_download.notified().await;
@@ -1358,9 +1463,15 @@ mod tests {
         release_download.notify_one();
 
         let rep = sync_task.await.unwrap();
-        assert_eq!(fs::read_to_string(&b_profile).unwrap(), "unsynced local edit during download");
+        assert_eq!(
+            fs::read_to_string(&b_profile).unwrap(),
+            "unsynced local edit during download"
+        );
         assert_eq!(rep.conflicts.len(), 1);
-        assert_eq!(fs::read_to_string(c.b.paths.root.join(&rep.conflicts[0])).unwrap(), "remote v2 from Mac");
+        assert_eq!(
+            fs::read_to_string(c.b.paths.root.join(&rep.conflicts[0])).unwrap(),
+            "remote v2 from Mac"
+        );
     }
 
     #[tokio::test]
@@ -1369,7 +1480,6 @@ mod tests {
             TestCluster::start_gated(axum::http::Method::GET, "/v1/blobs/").await;
         c.sync_baseline().await;
 
-        // Device A pushes two files: `note1` (v2) then `note2`.
         let n1_a = c.a.paths.captures_dir.join("01F6A-n1.md");
         let n2_a = c.a.paths.captures_dir.join("01F6B-n2.md");
         fs::write(&n1_a, "v2 from A").unwrap();
@@ -1377,24 +1487,25 @@ mod tests {
         fs::write(&n2_a, "second file").unwrap();
         c.a.sync_once().await.unwrap();
 
-        // Device B pulls `note1` cleanly (checkpointed!) and then crashes/aborts while downloading `note2`.
         let (cfg_b, key_b, paths_b) = (c.b.cfg.clone(), c.b.key.clone(), c.b.paths.clone());
         let c2 = TestCluster::start().await;
         c2.sync_baseline().await;
         fs::write(&c2.a.paths.profile_file, "v2 from mac").unwrap();
         c2.a.sync_once().await.unwrap();
-        // Pull v2 on B (checkpointed immediately).
         c2.b.sync_once().await.unwrap();
-        assert_eq!(fs::read_to_string(&c2.b.paths.profile_file).unwrap(), "v2 from mac");
-        // Now Mac advances to v3.
+        assert_eq!(
+            fs::read_to_string(&c2.b.paths.profile_file).unwrap(),
+            "v2 from mac"
+        );
         fs::write(&c2.a.paths.profile_file, "v3 from mac").unwrap();
         c2.a.sync_once().await.unwrap();
-        // Device B pulls v3 cleanly with zero conflict and no rollback!
         let r = c2.b.sync_once().await.unwrap();
         assert!(r.conflicts.is_empty());
-        assert_eq!(fs::read_to_string(&c2.b.paths.profile_file).unwrap(), "v3 from mac");
+        assert_eq!(
+            fs::read_to_string(&c2.b.paths.profile_file).unwrap(),
+            "v3 from mac"
+        );
 
-        // Also prove mid-cycle abort after 1st pulled file leaves 1st file checkpointed on disk:
         drop((pause_dl, hit_dl, release_dl, cfg_b, key_b, paths_b));
         let (c3, pause_dl3, hit_dl3, _release_dl3) =
             TestCluster::start_gated(axum::http::Method::GET, "/v1/sync/download-url").await;
@@ -1403,23 +1514,28 @@ mod tests {
         c3.a.sync_once().await.unwrap();
         fs::write(c3.a.paths.captures_dir.join("01F6C-extra.md"), "extra").unwrap();
         c3.a.sync_once().await.unwrap();
-        // Sync B once cleanly for v2, then push v3 on A + abort during B's next download.
         let r_b = c3.b.sync_once().await.unwrap();
         assert_eq!(r_b.pulled, 2);
         let st_after = c3.b.sync.load_state();
-        assert_eq!(st_after.files["profile.md"].plaintext_hash, blake3_hex(b"v2 checkpointed"));
+        assert_eq!(
+            st_after.files["profile.md"].plaintext_hash,
+            blake3_hex(b"v2 checkpointed")
+        );
         pause_dl3.store(true, Ordering::SeqCst);
         fs::write(&c3.a.paths.profile_file, "v3 newer").unwrap();
         c3.a.sync_once().await.unwrap();
         let (cfg_b3, key_b3, paths_b3) = (c3.b.cfg.clone(), c3.b.key.clone(), c3.b.paths.clone());
-        let aborted = tokio::spawn(async move { test_engine(paths_b3).sync_once(&cfg_b3, &key_b3).await });
+        let aborted =
+            tokio::spawn(async move { test_engine(paths_b3).sync_once(&cfg_b3, &key_b3).await });
         hit_dl3.notified().await;
         aborted.abort();
         let _ = aborted.await;
-        // After aborting mid-pull, next sync still converges cleanly to v3 without rollback!
         let r_after = c3.b.sync_once().await.unwrap();
         assert!(r_after.conflicts.is_empty());
-        assert_eq!(fs::read_to_string(&c3.b.paths.profile_file).unwrap(), "v3 newer");
+        assert_eq!(
+            fs::read_to_string(&c3.b.paths.profile_file).unwrap(),
+            "v3 newer"
+        );
     }
 
     #[tokio::test]
@@ -1430,20 +1546,19 @@ mod tests {
         fs::write(&path_a, "v1 shared").unwrap();
         c.sync_baseline().await;
 
-        // Case 1: Device B deletes locally while Device A edits to v2.
         fs::write(&path_a, "v2 edited on A").unwrap();
         c.a.sync_once().await.unwrap();
         fs::remove_file(&path_b).unwrap();
 
         let r_b = c.b.sync_once().await.unwrap();
         assert!(r_b.conflicts.is_empty());
-        // Remote edit wins on live disk and is NOT tombstoned from server!
         assert_eq!(fs::read_to_string(&path_b).unwrap(), "v2 edited on A");
         c.a.sync_once().await.unwrap();
         assert_eq!(fs::read_to_string(&path_a).unwrap(), "v2 edited on A");
+    }
 
-        // Case 2 (TLC 19-state counterexample): Push hits a server conflict (marking `conflict_only`),
-        // then user deletes their local copy before the next sync -> Step 3 must NOT tombstone A's v3!
+    #[tokio::test]
+    async fn f7_local_delete_of_conflict_only_file_never_tombstones_remote() {
         let (c2, pause_commit, hit_commit, release_commit) =
             TestCluster::start_gated(axum::http::Method::POST, "/v1/sync/commit").await;
         let pa2 = c2.a.paths.captures_dir.join("01F7B-note.md");
@@ -1455,11 +1570,13 @@ mod tests {
         pause_commit.store(true, Ordering::SeqCst);
         let (cfg_b2, key_b2, paths_b2) = (c2.b.cfg.clone(), c2.b.key.clone(), c2.b.paths.clone());
         let b_task = tokio::spawn(async move {
-            test_engine(paths_b2).sync_once(&cfg_b2, &key_b2).await.unwrap()
+            test_engine(paths_b2)
+                .sync_once(&cfg_b2, &key_b2)
+                .await
+                .unwrap()
         });
         hit_commit.notified().await;
 
-        // While B's commit is in flight, A pushes v3 to the server.
         fs::write(&pa2, "v3 edited on A").unwrap();
         c2.a.sync_once().await.unwrap();
         release_commit.notify_one();
@@ -1468,10 +1585,12 @@ mod tests {
         assert_eq!(r_conflict.conflicts.len(), 1);
         assert!(c2.b.sync.load_state().files["captures/01F7B-note.md"].conflict_only);
 
-        // User deletes local file on B and syncs again: B must NOT tombstone A's v3!
         fs::remove_file(&pb2).unwrap();
         let r_del = c2.b.sync_once().await.unwrap();
-        assert_eq!(r_del.pushed, 0, "conflict_only file must not push a remote tombstone");
+        assert_eq!(
+            r_del.pushed, 0,
+            "conflict_only file must not push a remote tombstone"
+        );
         c2.a.sync_once().await.unwrap();
         assert!(pa2.exists(), "Device A's remote edit must survive");
         assert_eq!(fs::read_to_string(&pa2).unwrap(), "v3 edited on A");
@@ -1491,7 +1610,10 @@ mod tests {
         pause_commit.store(true, Ordering::SeqCst);
         let (cfg_b, key_b, paths_b) = (c.b.cfg.clone(), c.b.key.clone(), c.b.paths.clone());
         let b_task = tokio::spawn(async move {
-            test_engine(paths_b).sync_once(&cfg_b, &key_b).await.unwrap()
+            test_engine(paths_b)
+                .sync_once(&cfg_b, &key_b)
+                .await
+                .unwrap()
         });
         hit_commit.notified().await;
 
@@ -1502,20 +1624,30 @@ mod tests {
         let rep_b1 = b_task.await.unwrap();
         assert_eq!(rep_b1.pushed, 0);
         assert!(rep_b1.conflicts.is_empty());
-        assert_eq!(fs::read_to_string(&path_b).unwrap(), "edited on B during A delete");
+        assert_eq!(
+            fs::read_to_string(&path_b).unwrap(),
+            "edited on B during A delete"
+        );
 
         let rep_b2 = c.b.sync_once().await.unwrap();
         assert_eq!(rep_b2.pushed, 1);
 
         c.a.sync_once().await.unwrap();
-        assert_eq!(fs::read_to_string(&path_a).unwrap(), "edited on B during A delete");
+        assert_eq!(
+            fs::read_to_string(&path_a).unwrap(),
+            "edited on B during A delete"
+        );
     }
 
     #[tokio::test]
     async fn sync_lock_serializes_concurrent_cycles_on_one_vault() {
         let c = TestCluster::start().await;
         for i in 0..5 {
-            fs::write(c.a.paths.captures_dir.join(format!("01LOCK{i}-note.md")), format!("note {i}")).unwrap();
+            fs::write(
+                c.a.paths.captures_dir.join(format!("01LOCK{i}-note.md")),
+                format!("note {i}"),
+            )
+            .unwrap();
         }
         let expected = c.a.sync.scan_syncable_files_cached(&c.a.sync.load_state());
 
@@ -1531,18 +1663,27 @@ mod tests {
         assert_eq!(first.pushed, expected.len());
 
         for i in 5..10 {
-            fs::write(c.a.paths.captures_dir.join(format!("01LOCK{i}-note.md")), format!("note {i}")).unwrap();
+            fs::write(
+                c.a.paths.captures_dir.join(format!("01LOCK{i}-note.md")),
+                format!("note {i}"),
+            )
+            .unwrap();
         }
         let other = test_engine(c.a.paths.clone());
         let (r1, r2) = tokio::join!(c.a.sync_once(), other.sync_once(&c.a.cfg, &c.a.key));
         let (r1, r2) = (r1.unwrap(), r2.unwrap());
-        assert_eq!(r1.pushed + r2.pushed, 5, "each new file is pushed exactly once");
+        assert_eq!(
+            r1.pushed + r2.pushed,
+            5,
+            "each new file is pushed exactly once"
+        );
         assert!(r1.conflicts.is_empty() && r2.conflicts.is_empty());
 
         c.b.sync_once().await.unwrap();
         for i in 0..10 {
             assert_eq!(
-                fs::read_to_string(c.b.paths.captures_dir.join(format!("01LOCK{i}-note.md"))).unwrap(),
+                fs::read_to_string(c.b.paths.captures_dir.join(format!("01LOCK{i}-note.md")))
+                    .unwrap(),
                 format!("note {i}")
             );
         }
@@ -1558,29 +1699,55 @@ mod tests {
         let mut cfg = init_vault(dev.path()).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
         let sync = SyncEngine::new(paths.clone()).with_secret_store(store.clone());
-        let reg = sync.register_device(&mut cfg, &c.base_url, c.a.cfg.sync.vault_id.clone()).await.unwrap();
+        let reg = sync
+            .register_device(&mut cfg, &c.base_url, c.a.cfg.sync.vault_id.clone())
+            .await
+            .unwrap();
 
         assert_eq!(cfg.sync.auth_token, None);
         let toml = fs::read_to_string(&paths.config_file).unwrap();
-        assert!(!toml.contains("auth_token") && !toml.contains(&reg.auth_token), "{toml}");
-        assert_eq!(store.load_sync_token(&reg.vault_id, &cfg.device_id).unwrap().as_deref(), Some(reg.auth_token.as_str()));
+        assert!(
+            !toml.contains("auth_token") && !toml.contains(&reg.auth_token),
+            "{toml}"
+        );
+        assert_eq!(
+            store
+                .load_sync_token(&reg.vault_id, &cfg.device_id)
+                .unwrap()
+                .as_deref(),
+            Some(reg.auth_token.as_str())
+        );
 
         let key = VaultKey::derive_from_passphrase("test-pass", &reg.key_salt_b64).unwrap();
-        fs::write(paths.captures_dir.join("01KEYCHAIN-note.md"), "from keychain").unwrap();
+        fs::write(
+            paths.captures_dir.join("01KEYCHAIN-note.md"),
+            "from keychain",
+        )
+        .unwrap();
         assert!(sync.sync_once(&cfg, &key).await.unwrap().pushed >= 1);
         c.b.sync_once().await.unwrap();
-        assert_eq!(fs::read_to_string(c.b.paths.captures_dir.join("01KEYCHAIN-note.md")).unwrap(), "from keychain");
+        assert_eq!(
+            fs::read_to_string(c.b.paths.captures_dir.join("01KEYCHAIN-note.md")).unwrap(),
+            "from keychain"
+        );
 
-        store.delete_sync_token(&reg.vault_id, &cfg.device_id).unwrap();
+        store
+            .delete_sync_token(&reg.vault_id, &cfg.device_id)
+            .unwrap();
         let err = sync.sync_once(&cfg, &key).await.unwrap_err().to_string();
         assert!(err.contains("sync token is missing"), "{err}");
 
-        // Retargeting vault to another server blocks stale config from sending new token to old server.
         let c2 = TestCluster::start().await;
         let stale_cfg = cfg.clone();
         let mut updated_cfg = cfg.clone();
-        sync.register_device(&mut updated_cfg, &c2.base_url, Some(reg.vault_id.clone())).await.unwrap();
-        let err = sync.sync_once(&stale_cfg, &key).await.unwrap_err().to_string();
+        sync.register_device(&mut updated_cfg, &c2.base_url, Some(reg.vault_id.clone()))
+            .await
+            .unwrap();
+        let err = sync
+            .sync_once(&stale_cfg, &key)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("sync target changed"), "{err}");
     }
 
@@ -1588,11 +1755,25 @@ mod tests {
     fn path_validation_same_origin_and_disabled_status_fast_path() {
         assert!(is_safe_sync_rel_path("captures/01A.md"));
         assert!(is_safe_sync_rel_path("profile.md"));
-        for bad in ["../escape.md", "/etc/passwd", "ENGRAM.TOML", "engram.toml", ".engram/sync.lock", ".git/config", "captures/a\\b.md"] {
+        for bad in [
+            "../escape.md",
+            "/etc/passwd",
+            "ENGRAM.TOML",
+            "engram.toml",
+            ".engram/sync.lock",
+            ".git/config",
+            "captures/a\\b.md",
+        ] {
             assert!(!is_safe_sync_rel_path(bad), "{bad}");
         }
-        assert!(same_origin("https://sync.example.com/v1/blobs/a/b", "https://sync.example.com"));
-        assert!(!same_origin("https://sync.example.com.evil.com/v1/blobs/a/b", "https://sync.example.com"));
+        assert!(same_origin(
+            "https://sync.example.com/v1/blobs/a/b",
+            "https://sync.example.com"
+        ));
+        assert!(!same_origin(
+            "https://sync.example.com.evil.com/v1/blobs/a/b",
+            "https://sync.example.com"
+        ));
 
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path()).unwrap();
@@ -1600,6 +1781,9 @@ mod tests {
         fs::write(paths.captures_dir.join("01UNSYNCED.md"), "local only").unwrap();
         let summary = test_engine(paths).status_summary(&cfg);
         assert!(!summary.enabled);
-        assert_eq!(summary.pending_changes, 0, "disabled sync must not walk/count vault files");
+        assert_eq!(
+            summary.pending_changes, 0,
+            "disabled sync must not walk/count vault files"
+        );
     }
 }

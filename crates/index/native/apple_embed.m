@@ -1,5 +1,3 @@
-// Tiny C ABI over Apple's on-device NLContextualEmbedding (macOS 14+).
-// Each call mean-pools the token vectors of one string and L2-normalizes the result.
 // Callers serialize access to a handle; inference thread-safety is not documented.
 
 #import <Foundation/Foundation.h>

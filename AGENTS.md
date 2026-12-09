@@ -15,7 +15,10 @@ Every change must be verified before reporting done:
 1. **Automated lint, invariants, and tests:**
    - macOS changes (`apps/macos/`): `./scripts/check.sh --macos` (runs `swiftlint --strict`, `scripts/lint-macos.py`, and `xcrun swift test`).
    - Rust changes (`crates/`): `./scripts/check.sh --rust` (runs `ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets`).
-   - Both / unsure: `./scripts/check.sh --all`.
+   - Both / unsure: `./scripts/check.sh --all` (adds every formatter check and linter).
+   - Run `./scripts/check.sh --fmt` before committing. It applies rustfmt, swift-format, Prettier, Ruff and shfmt. `./scripts/check.sh --lint` checks formatting plus clippy, swift-format lint, `astro check`, Ruff, ShellCheck and actionlint. `.github/workflows/ci.yml` runs only the website and scripts checks on every pull request, and each job must finish within 60 seconds.
+   - **Before creating a PR, run `./scripts/check.sh --all` locally and confirm it passes.** CI does not run the Rust, macOS or TLA+ checks (rustfmt, clippy, Rust tests, swift-format, SwiftLint, Swift tests, the sync model), because they are slow and macOS runners cost 10x on this private repo.
+   - The pre-push hook `scripts/pre-push` enforces this. It runs `./scripts/check.sh --all`, and the TLA+ sync model when sync code changed. Install it with `ln -s ../../scripts/pre-push .git/hooks/pre-push`. It refuses to push with uncommitted changes or a ref other than `HEAD`, because the checks run on the working tree.
 2. **Visual & live verification for macOS UI / capture changes:**
    - Render offscreen 2x Retina PNGs with `.agents/skills/verify-engram/scripts/render-ui-snapshots.sh /tmp/engram-verify-evidence/<run>/snapshots --rebuild` and **visually inspect the rendered PNGs** (`read_file`). Never skip visual inspection just because Desktop 3 is offscreen.
    - Verify live launch + diagnostics against an isolated daemon via `.agents/skills/verify-engram/scripts/launch.sh --with-macos`, `doctor.sh`, and `cleanup.sh` (see `.agents/skills/verify-engram/features/macos-app-window-and-hud.md`).

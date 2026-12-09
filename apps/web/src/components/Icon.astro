@@ -1,11 +1,13 @@
 ---
-import { type IconName, paths } from "./icons.ts"
+import { type IconName, paths } from "./icons.ts";
 
-// A decorative icon. `tone` is one of the ink classes.
 interface Props {
-  name: IconName
-  tone?: "mu" | "mu3"
+  name: IconName;
+  tone?: "mu" | "mu3";
 }
-const { name, tone } = Astro.props
+const { name, tone } = Astro.props;
 ---
-<svg class:list={["ic", tone]} viewBox="0 0 16 16" aria-hidden="true"><path d={paths[name]} /></svg>
+
+<svg class:list={["ic", tone]} viewBox="0 0 16 16" aria-hidden="true">
+  <path d={paths[name]} />
+</svg>

@@ -1,19 +1,13 @@
-//! Quick Capture's live area guess and the Settings API (`/api/config/*`).
-
-use crate::state::{lock_vault_config, ApiError, ApiResult, DaemonState};
-use axum::{extract::State, http::StatusCode, Json};
+use crate::state::{ApiError, ApiResult, DaemonState, lock_vault_config};
+use axum::{Json, extract::State, http::StatusCode};
 use engram_core::{extract_url_from_content, load_or_init_config, save_config};
-use engram_index::{build_decision_engine, initial_capture_type, ClassifyInput, LocalClassifier};
+use engram_index::{ClassifyInput, LocalClassifier, build_decision_engine, initial_capture_type};
 use engram_protocol::{
     AgentBridgeConfig, AgentBridgeSettingsPatch, CaptureRequest, ClassifyPreviewRequest,
     ClassifyPreviewResponse, DecisionsConfig, DecisionsSettingsPatch, EngramConfig,
     SettingsResponse, SyncSettingsSummary, VideoModelDownloadState, VideoTranscriptionConfig,
     VideoTranscriptionSettingsPatch,
 };
-
-// ----------------------------------------------------------------------------
-// POST /api/classify/preview
-// ----------------------------------------------------------------------------
 
 fn space_name(cfg: &EngramConfig, slug: &str) -> String {
     cfg.spaces
@@ -23,7 +17,6 @@ fn space_name(cfg: &EngramConfig, slug: &str) -> String {
         .unwrap_or_else(|| slug.to_string())
 }
 
-/// Cap preview input bytes so huge pastes stay fast on every keystroke.
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 fn preview_slice(s: &str, max_bytes: usize) -> &str {
@@ -37,8 +30,6 @@ fn preview_slice(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// `POST /api/classify/preview`: where the capture being typed would land, from the offline
-/// classifier and the space's existing groups. No network, and nothing is written.
 pub(crate) async fn api_classify_preview(
     State(st): State<DaemonState>,
     Json(req): Json<ClassifyPreviewRequest>,
@@ -90,16 +81,20 @@ pub(crate) async fn api_classify_preview(
     };
     let normalized_content = engram_index::classification_content(&probe);
     let capture_type = initial_capture_type(&probe, url.as_deref());
-    let cls = LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
-        content: normalized_content.clone(),
-        intent: intent.to_string(),
-        title: title.clone(),
-        source_url: url,
-        capture_type,
-        spaces: cfg.spaces.clone(),
-    });
+    let cls =
+        LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
+            content: normalized_content.clone(),
+            intent: intent.to_string(),
+            title: title.clone(),
+            source_url: url,
+            capture_type,
+            spaces: cfg.spaces.clone(),
+        });
 
-    let text = format!("{intent} {} {normalized_content}", title.as_deref().unwrap_or(""));
+    let text = format!(
+        "{intent} {} {normalized_content}",
+        title.as_deref().unwrap_or("")
+    );
     let group = if cls.space == "inbox" {
         None
     } else {
@@ -111,8 +106,6 @@ pub(crate) async fn api_classify_preview(
         engram_index::match_existing_group(&groups, &text)
     };
 
-    // Match `write_capture`: tags come from `intent` hashtags (never `#include` in pasted content),
-    // while `LocalClassifier` recognizes explicit `#space` routing in either `intent` or `content`.
     let (_, intent_tags) = engram_core::split_intent_hashtags(intent);
     let (_, all_hashtags) = engram_core::split_intent_hashtags(&text);
     let explicit_space_tag = all_hashtags.iter().any(|t| t == &cls.space);
@@ -140,11 +133,15 @@ pub(crate) async fn api_classify_preview(
     }))
 }
 
-// ----------------------------------------------------------------------------
-// GET /api/config/settings, PATCH /api/config/decisions, PATCH /api/config/agent-bridge
-// ----------------------------------------------------------------------------
-
-const DECISIONS_PROVIDERS: &[&str] = &["", "auto", "gemini-decisions", "gemini", "jev", "custom", "local"];
+const DECISIONS_PROVIDERS: &[&str] = &[
+    "",
+    "auto",
+    "gemini-decisions",
+    "gemini",
+    "jev",
+    "custom",
+    "local",
+];
 const VIDEO_ASR_PROVIDERS: &[&str] = &["", "auto", "cohere-mlx", "whisper-cli"];
 const MAX_ENV_NAME_CHARS: usize = 64;
 const MAX_MODEL_CHARS: usize = 200;
@@ -156,12 +153,10 @@ fn bad_request(msg: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, msg)
 }
 
-/// `Some(None)` / `Some(Some(""))` clear a field; `Some(Some(v))` sets the trimmed value.
 fn patched_text(value: Option<Option<String>>) -> Option<Option<String>> {
     value.map(|v| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-/// An endpoint safe to show: credentials, query and fragment removed. `None` if it is not a URL.
 fn displayable_endpoint(raw: &str) -> Option<String> {
     let mut url = url::Url::parse(raw.trim()).ok()?;
     let _ = url.set_username("");
@@ -174,7 +169,9 @@ fn displayable_endpoint(raw: &str) -> Option<String> {
 fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     name.len() <= MAX_ENV_NAME_CHARS
-        && chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
@@ -186,8 +183,6 @@ fn check_threshold(what: &str, value: f32) -> Result<f32, ApiError> {
     }
 }
 
-/// Apply a Decisions patch to a copy of `current`, or say what is wrong with it. Error messages
-/// never repeat the submitted values, which may be pasted secrets.
 fn apply_decisions_patch(
     current: &DecisionsConfig,
     patch: DecisionsSettingsPatch,
@@ -200,7 +195,11 @@ fn apply_decisions_patch(
                 "unknown Decisions provider; use auto, local, gemini-decisions, jev or custom",
             ));
         }
-        next.provider = if provider.is_empty() { "auto".into() } else { provider };
+        next.provider = if provider.is_empty() {
+            "auto".into()
+        } else {
+            provider
+        };
     }
     if let Some(endpoint) = patched_text(patch.endpoint) {
         if let Some(raw) = &endpoint {
@@ -243,7 +242,6 @@ fn apply_decisions_patch(
     Ok(next)
 }
 
-/// Apply an agent-bridge patch to a copy of `current`, or say what is wrong with it.
 fn apply_agent_bridge_patch(
     current: &AgentBridgeConfig,
     patch: AgentBridgeSettingsPatch,
@@ -253,8 +251,14 @@ fn apply_agent_bridge_patch(
         if let Some(id) = &harness
             && !engram_agent_bridge::HARNESSES.iter().any(|h| h.id == id)
         {
-            let known: Vec<&str> = engram_agent_bridge::HARNESSES.iter().map(|h| h.id).collect();
-            return Err(bad_request(format!("unknown harness; use one of {}", known.join(", "))));
+            let known: Vec<&str> = engram_agent_bridge::HARNESSES
+                .iter()
+                .map(|h| h.id)
+                .collect();
+            return Err(bad_request(format!(
+                "unknown harness; use one of {}",
+                known.join(", ")
+            )));
         }
         next.default_harness = harness;
     }
@@ -279,7 +283,6 @@ fn apply_agent_bridge_patch(
     Ok(next)
 }
 
-/// Apply a video transcription patch to a copy of `current`, or say what is wrong with it.
 fn apply_video_transcription_patch(
     current: &VideoTranscriptionConfig,
     patch: VideoTranscriptionSettingsPatch,
@@ -307,7 +310,9 @@ fn apply_video_transcription_patch(
                 return Err(bad_request("model_path must be a valid local path"));
             }
             if engram_core::secrets::looks_like_secret_value(p) {
-                return Err(bad_request("model_path must be a local file or directory path"));
+                return Err(bad_request(
+                    "model_path must be a local file or directory path",
+                ));
             }
         }
         next.model_path = model_path;
@@ -315,14 +320,15 @@ fn apply_video_transcription_patch(
     Ok(next)
 }
 
-/// Settings as the app shows them. Holds no tokens or keys.
 async fn settings_response(st: &DaemonState, cfg: &EngramConfig) -> SettingsResponse {
     let token_in_keychain = match cfg.sync.vault_id.clone() {
         Some(vault) => {
             let (secrets, device) = (st.secrets.clone(), cfg.device_id.clone());
-            tokio::task::spawn_blocking(move || secrets.has_sync_token(&vault, &device).unwrap_or(false))
-                .await
-                .unwrap_or(false)
+            tokio::task::spawn_blocking(move || {
+                secrets.has_sync_token(&vault, &device).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
         }
         None => false,
     };
@@ -347,7 +353,11 @@ async fn settings_response(st: &DaemonState, cfg: &EngramConfig) -> SettingsResp
         agent_bridge,
         sync: SyncSettingsSummary {
             enabled: cfg.sync.enabled,
-            server_url: cfg.sync.server_url.as_deref().and_then(displayable_endpoint),
+            server_url: cfg
+                .sync
+                .server_url
+                .as_deref()
+                .and_then(displayable_endpoint),
             vault_id: cfg.sync.vault_id.clone(),
             token_in_keychain,
         },
@@ -356,14 +366,11 @@ async fn settings_response(st: &DaemonState, cfg: &EngramConfig) -> SettingsResp
     }
 }
 
-/// `GET /api/config/settings`.
 pub(crate) async fn api_get_settings(State(st): State<DaemonState>) -> ApiResult<SettingsResponse> {
     let cfg = st.store.load_config()?;
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `PATCH /api/config/decisions`: validate, save `engram.toml`, and switch the running Decisions
-/// engine at once.
 pub(crate) async fn api_patch_decisions(
     State(st): State<DaemonState>,
     Json(patch): Json<DecisionsSettingsPatch>,
@@ -380,8 +387,6 @@ pub(crate) async fn api_patch_decisions(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `PATCH /api/config/agent-bridge`: validate, save `engram.toml`, and hand the new settings to
-/// the running agent bridge.
 pub(crate) async fn api_patch_agent_bridge(
     State(st): State<DaemonState>,
     Json(patch): Json<AgentBridgeSettingsPatch>,
@@ -398,8 +403,6 @@ pub(crate) async fn api_patch_agent_bridge(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `PATCH /api/config/video-transcription`: toggle or configure opt-in local video speech-to-text.
-/// Never downloads any model automatically.
 pub(crate) async fn api_patch_video_transcription(
     State(st): State<DaemonState>,
     Json(patch): Json<VideoTranscriptionSettingsPatch>,
@@ -415,16 +418,11 @@ pub(crate) async fn api_patch_video_transcription(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `POST /api/config/video-transcription/download`: explicitly triggered only after user
-/// confirmation in Settings. Reuses Cohere Transcribe 2 if already present on disk, otherwise
-/// installs `mlx-audio>=0.6.10` if needed and downloads `mlx-community/cohere-transcribe-2.0-8bit`
-/// into the shared HuggingFace cache, then enables local video transcription.
 pub(crate) async fn api_download_video_model(
     State(st): State<DaemonState>,
 ) -> ApiResult<SettingsResponse> {
     let cfg = st.store.load_config()?;
 
-    // If Cohere runtime + model are already on disk, enable immediately without spawning a download.
     let probe_cfg = cfg.video_transcription.clone();
     let probe_tools = st.video_tools.clone();
     let probe = tokio::task::spawn_blocking(move || {
@@ -475,9 +473,13 @@ pub(crate) async fn api_download_video_model(
     let bg = st.clone();
     tokio::spawn(async move {
         let stage_state = bg.clone();
-        let res = engram_mcp::video::download_cohere_model(&bg.video_tools, cancel_rx.clone(), move |stage| {
-            stage_state.set_video_download_stage(stage);
-        })
+        let res = engram_mcp::video::download_cohere_model(
+            &bg.video_tools,
+            cancel_rx.clone(),
+            move |stage| {
+                stage_state.set_video_download_stage(stage);
+            },
+        )
         .await;
         match res {
             Ok(_) => {
@@ -511,7 +513,6 @@ pub(crate) async fn api_download_video_model(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `POST /api/config/video-transcription/cancel-download`: cancel an active model download.
 pub(crate) async fn api_cancel_video_model_download(
     State(st): State<DaemonState>,
 ) -> ApiResult<SettingsResponse> {
@@ -525,7 +526,7 @@ mod tests {
     use super::*;
     use crate::tests::{send, send_json, test_app_with_state};
     use engram_core::VaultPaths;
-    use engram_index::{match_existing_group, BrainIndex};
+    use engram_index::{BrainIndex, match_existing_group};
     use std::time::Duration;
 
     #[test]
@@ -546,7 +547,11 @@ mod tests {
             match_existing_group(&groups, "need more b roll shots").as_deref(),
             Some("b-roll")
         );
-        assert_eq!(match_existing_group(&groups, "hookshot"), None, "whole words only");
+        assert_eq!(
+            match_existing_group(&groups, "hookshot"),
+            None,
+            "whole words only"
+        );
         assert_eq!(
             match_existing_group(&groups, "ai tools"),
             None,
@@ -562,10 +567,14 @@ mod tests {
             content: "Three cold open hooks".into(),
             ..Default::default()
         };
-        let mut item = engram_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9).unwrap();
+        let mut item =
+            engram_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9).unwrap();
         item.frontmatter.group = Some("storytelling/hooks".into());
         engram_core::save_capture_item(&paths, &item).unwrap();
-        BrainIndex::open(&paths.index_db).unwrap().upsert_capture(&item).unwrap();
+        BrainIndex::open(&paths.index_db)
+            .unwrap()
+            .upsert_capture(&item)
+            .unwrap();
 
         let db_stamp = || {
             let meta = std::fs::metadata(&paths.index_db).unwrap();
@@ -592,14 +601,27 @@ mod tests {
         assert_eq!(guess["group"], "storytelling/hooks");
         assert_eq!(guess["tags"][0], "shorts");
         assert!(
-            guess["tags"].as_array().unwrap().iter().any(|t| t == "inspiration"),
+            guess["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "inspiration"),
             "{guess}"
         );
         assert!(
-            !guess["tags"].as_array().unwrap().iter().any(|t| t == "include"),
+            !guess["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "include"),
             "content hashtags should not leak into tags: {guess}"
         );
-        assert!(guess["reason"].as_str().unwrap().contains("storytelling/hooks"));
+        assert!(
+            guess["reason"]
+                .as_str()
+                .unwrap()
+                .contains("storytelling/hooks")
+        );
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "preview took {:?}",
@@ -662,13 +684,21 @@ mod tests {
                 content: format!("Saved {g}"),
                 ..Default::default()
             };
-            let mut item = engram_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9).unwrap();
+            let mut item =
+                engram_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9)
+                    .unwrap();
             item.frontmatter.group = Some(g.into());
             engram_core::save_capture_item(&paths, &item).unwrap();
-            BrainIndex::open(&paths.index_db).unwrap().upsert_capture(&item).unwrap();
+            BrainIndex::open(&paths.index_db)
+                .unwrap()
+                .upsert_capture(&item)
+                .unwrap();
         }
 
-        let heading_ocr = format!("## Text in Image\n{} video editing hooks", "filler ".repeat(2_400));
+        let heading_ocr = format!(
+            "## Text in Image\n{} video editing hooks",
+            "filler ".repeat(2_400)
+        );
         let cleaned_title = engram_core::clean_ocr_text(&heading_ocr)
             .and_then(|s| s.lines().next().map(str::to_string));
         let (code, ocr_guess) = send_json(
@@ -772,7 +802,10 @@ mod tests {
         }
         let settings: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(settings["active_decisions_provider"], "local");
-        assert_eq!(settings["decisions"]["endpoint"], "https://decide.example.com/v1");
+        assert_eq!(
+            settings["decisions"]["endpoint"],
+            "https://decide.example.com/v1"
+        );
         assert_eq!(settings["sync"]["vault_id"], "v1");
         assert_eq!(settings["sync"]["token_in_keychain"], false);
         assert_eq!(settings["agent_bridge"]["ask_timeout_secs"], 120);
@@ -792,22 +825,46 @@ mod tests {
         assert_eq!(updated["decisions"]["api_key_env"], "MY_ROUTER_KEY");
         assert_eq!(updated["active_decisions_provider"], "custom", "{updated}");
         let (_, status) = send_json(&app, "GET", "/api/status", None).await;
-        assert_eq!(status["decisions_provider"], updated["active_decisions_provider"]);
+        assert_eq!(
+            status["decisions_provider"],
+            updated["active_decisions_provider"]
+        );
         let toml = config_text(&paths);
-        assert!(toml.contains("provider = \"custom\"") && toml.contains("MY_ROUTER_KEY"), "{toml}");
-        assert!(toml.contains("mcp-secret-token"), "unrelated settings are kept");
+        assert!(
+            toml.contains("provider = \"custom\"") && toml.contains("MY_ROUTER_KEY"),
+            "{toml}"
+        );
+        assert!(
+            toml.contains("mcp-secret-token"),
+            "unrelated settings are kept"
+        );
 
         let before = config_text(&paths);
         for (body, needle) in [
-            (serde_json::json!({"provider": "openai"}), "unknown Decisions provider"),
-            (serde_json::json!({"endpoint": "https://user:pw@example.com/x"}), "credentials"),
-            (serde_json::json!({"endpoint": "https://example.com/x?key=sk-123"}), "query string"),
-            (serde_json::json!({"endpoint": "ftp://example.com"}), "http or https"),
+            (
+                serde_json::json!({"provider": "openai"}),
+                "unknown Decisions provider",
+            ),
+            (
+                serde_json::json!({"endpoint": "https://user:pw@example.com/x"}),
+                "credentials",
+            ),
+            (
+                serde_json::json!({"endpoint": "https://example.com/x?key=sk-123"}),
+                "query string",
+            ),
+            (
+                serde_json::json!({"endpoint": "ftp://example.com"}),
+                "http or https",
+            ),
             (
                 serde_json::json!({"api_key_env": "sk-live-1234567890abcdef"}),
                 "name of an environment variable",
             ),
-            (serde_json::json!({"api_key_env": "MY KEY"}), "name of an environment variable"),
+            (
+                serde_json::json!({"api_key_env": "MY KEY"}),
+                "name of an environment variable",
+            ),
             (
                 serde_json::json!({"api_key_env": "A".repeat(65)}),
                 "name of an environment variable",
@@ -816,12 +873,22 @@ mod tests {
                 serde_json::json!({"model": "sk-live-1234567890abcdef"}),
                 "looks like an API key",
             ),
-            (serde_json::json!({"confidence_threshold": 1.5}), "from 0 to 1"),
+            (
+                serde_json::json!({"confidence_threshold": 1.5}),
+                "from 0 to 1",
+            ),
             (serde_json::json!({"link_threshold": -0.1}), "from 0 to 1"),
-            (serde_json::json!({"endpoint": null}), "custom provider needs an endpoint"),
-            (serde_json::json!({"endpoint": ""}), "custom provider needs an endpoint"),
+            (
+                serde_json::json!({"endpoint": null}),
+                "custom provider needs an endpoint",
+            ),
+            (
+                serde_json::json!({"endpoint": ""}),
+                "custom provider needs an endpoint",
+            ),
         ] {
-            let (code, bytes, _) = send(&app, "PATCH", "/api/config/decisions", Some(body.clone())).await;
+            let (code, bytes, _) =
+                send(&app, "PATCH", "/api/config/decisions", Some(body.clone())).await;
             let raw = String::from_utf8(bytes).unwrap();
             assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {raw}");
             assert!(raw.contains(needle), "{body} -> {raw}");
@@ -830,7 +897,13 @@ mod tests {
                 "errors never echo secrets: {raw}"
             );
         }
-        let (code, _, _) = send(&app, "PATCH", "/api/config/decisions", Some(serde_json::json!({"api_key": "sk-x"}))).await;
+        let (code, _, _) = send(
+            &app,
+            "PATCH",
+            "/api/config/decisions",
+            Some(serde_json::json!({"api_key": "sk-x"})),
+        )
+        .await;
         assert!(code.is_client_error(), "unknown fields are refused");
         assert_eq!(config_text(&paths), before);
 
@@ -845,7 +918,10 @@ mod tests {
         .await;
         assert_eq!(code, StatusCode::OK, "{updated}");
         assert_eq!(updated["active_decisions_provider"], "local");
-        assert!(updated["decisions"].get("endpoint").is_none() && updated["decisions"].get("model").is_none());
+        assert!(
+            updated["decisions"].get("endpoint").is_none()
+                && updated["decisions"].get("model").is_none()
+        );
         let (_, status) = send_json(&app, "GET", "/api/status", None).await;
         assert_eq!(status["decisions_provider"], "local");
         assert!(!config_text(&paths).contains("MY_ROUTER_KEY"));
@@ -869,7 +945,10 @@ mod tests {
         assert_eq!(updated["agent_bridge"]["ask_timeout_secs"], 90);
         let live = state.agent_bridge.config();
         assert_eq!(live.default_harness.as_deref(), Some("codex"));
-        assert_eq!(live.t3_code_mcp_url.as_deref(), Some("http://127.0.0.1:3773/mcp"));
+        assert_eq!(
+            live.t3_code_mcp_url.as_deref(),
+            Some("http://127.0.0.1:3773/mcp")
+        );
         assert_eq!(live.probe_timeout_secs, 3);
         assert!(config_text(&paths).contains("ask_timeout_secs = 90"));
 
@@ -879,17 +958,38 @@ mod tests {
                 serde_json::json!({"t3_code_mcp_url": "http://u:secretpw@127.0.0.1:3773/mcp"}),
                 "credentials",
             ),
-            (serde_json::json!({"t3_code_mcp_url": "not a url"}), "invalid MCP URL"),
-            (serde_json::json!({"default_harness": "chatgpt"}), "unknown harness"),
+            (
+                serde_json::json!({"t3_code_mcp_url": "not a url"}),
+                "invalid MCP URL",
+            ),
+            (
+                serde_json::json!({"default_harness": "chatgpt"}),
+                "unknown harness",
+            ),
             (serde_json::json!({"ask_timeout_secs": 4}), "from 5 to 600"),
-            (serde_json::json!({"ask_timeout_secs": 601}), "from 5 to 600"),
+            (
+                serde_json::json!({"ask_timeout_secs": 601}),
+                "from 5 to 600",
+            ),
             (serde_json::json!({"probe_timeout_secs": 0}), "from 1 to 30"),
-            (serde_json::json!({"probe_timeout_secs": 31}), "from 1 to 30"),
+            (
+                serde_json::json!({"probe_timeout_secs": 31}),
+                "from 1 to 30",
+            ),
         ] {
-            let (code, bytes, _) = send(&app, "PATCH", "/api/config/agent-bridge", Some(body.clone())).await;
+            let (code, bytes, _) = send(
+                &app,
+                "PATCH",
+                "/api/config/agent-bridge",
+                Some(body.clone()),
+            )
+            .await;
             let raw = String::from_utf8(bytes).unwrap();
             assert_eq!(code, StatusCode::BAD_REQUEST, "{body} -> {raw}");
-            assert!(raw.contains(needle) && !raw.contains("secretpw"), "{body} -> {raw}");
+            assert!(
+                raw.contains(needle) && !raw.contains("secretpw"),
+                "{body} -> {raw}"
+            );
         }
         assert_eq!(config_text(&paths), before);
 
@@ -905,7 +1005,11 @@ mod tests {
         assert_eq!(code, StatusCode::OK, "{cleared}");
         assert!(cleared["agent_bridge"].get("default_harness").is_none());
         assert_eq!(state.agent_bridge.config().t3_code_mcp_url, None);
-        assert_eq!(state.agent_bridge.config().ask_timeout_secs, 90, "untouched fields stay");
+        assert_eq!(
+            state.agent_bridge.config().ask_timeout_secs,
+            90,
+            "untouched fields stay"
+        );
     }
 
     #[tokio::test]
@@ -981,16 +1085,20 @@ mod tests {
         );
         let app = crate::build_app(state);
 
-        // Initial GET reports detected Cohere model on disk and opt-in disabled by default.
         let (code, got) = send_json(&app, "GET", "/api/config/settings", None).await;
         assert_eq!(code, StatusCode::OK, "{got}");
         assert_eq!(got["video_transcription"]["enabled"], false);
         assert_eq!(got["video_transcription"]["provider"], "auto");
         assert_eq!(got["video_transcription_status"]["ready"], true);
-        assert_eq!(got["video_transcription_status"]["cohere_model_present"], true);
-        assert_eq!(got["video_transcription_status"]["active_engine"], "cohere-mlx");
+        assert_eq!(
+            got["video_transcription_status"]["cohere_model_present"],
+            true
+        );
+        assert_eq!(
+            got["video_transcription_status"]["active_engine"],
+            "cohere-mlx"
+        );
 
-        // PATCH validates & saves provider + enabled.
         let (code, updated) = send_json(
             &app,
             "PATCH",
@@ -1002,7 +1110,6 @@ mod tests {
         assert_eq!(updated["video_transcription"]["enabled"], true);
         assert_eq!(updated["video_transcription"]["provider"], "cohere-mlx");
 
-        // Invalid provider rejected with 400.
         let (code, _, _) = send(
             &app,
             "PATCH",
@@ -1012,7 +1119,6 @@ mod tests {
         .await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
-        // Calling download when model is already cached reuses immediately and enables without re-downloading.
         let (code, _) = send_json(
             &app,
             "PATCH",
@@ -1022,9 +1128,18 @@ mod tests {
         .await;
         assert_eq!(code, StatusCode::OK);
 
-        let (code, dl) = send_json(&app, "POST", "/api/config/video-transcription/download", None).await;
+        let (code, dl) = send_json(
+            &app,
+            "POST",
+            "/api/config/video-transcription/download",
+            None,
+        )
+        .await;
         assert_eq!(code, StatusCode::OK, "{dl}");
         assert_eq!(dl["video_transcription"]["enabled"], true);
-        assert_eq!(dl["video_transcription_status"]["download"]["status"], "done");
+        assert_eq!(
+            dl["video_transcription_status"]["download"]["status"],
+            "done"
+        );
     }
 }

@@ -4,14 +4,11 @@ import UniformTypeIdentifiers
 
 enum CaptureMetrics {
     static let width: CGFloat = 480
-    /// Transparent room around the panel for its shadow.
     static let margin: CGFloat = 40
     static let markSize: CGFloat = 30
-    /// Where the text starts: 16 padding + 30 mark + 11 gap.
     static let textInset: CGFloat = 57
 }
 
-/// The dot that flies from the end of the text into the mark on save.
 struct FlyingDot: Equatable {
     let start: Date
     let from: CGPoint
@@ -20,7 +17,6 @@ struct FlyingDot: Equatable {
     let color: Color
 }
 
-/// Presentation state the controller drives.
 @MainActor
 final class CapturePresentation: ObservableObject {
     @Published var shown = false
@@ -54,7 +50,10 @@ struct CaptureView: View {
     @State private var placeholderIndex = 0
     private let placeholders = ["What’s on your mind?", "Paste a link", "Drop a screenshot"]
 
-    init(model: CaptureModel, presentation: CapturePresentation, app: AppModel, choose: @escaping (HandoffTarget) -> Void, notNow: @escaping () -> Void) {
+    init(
+        model: CaptureModel, presentation: CapturePresentation, app: AppModel, choose: @escaping (HandoffTarget) -> Void,
+        notNow: @escaping () -> Void
+    ) {
         self.model = model
         self.presentation = presentation
         self.mark = model.mark
@@ -127,8 +126,6 @@ struct CaptureView: View {
         }
     }
 
-    // MARK: - Compose
-
     private var compose: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 11) {
@@ -156,7 +153,8 @@ struct CaptureView: View {
     }
 
     private var markView: some View {
-        let needsTicks = presentation.shown && !Motion.reduceMotion
+        let needsTicks =
+            presentation.shown && !Motion.reduceMotion
             && (model.isEmpty || mark.isAnimating || presentation.isNoping)
         return TimelineView(.animation(paused: !needsTicks)) { timeline in
             let t = timeline.date
@@ -181,7 +179,8 @@ struct CaptureView: View {
         let p = dt / 0.26
         let keys: [(Double, CGFloat)] = [(0, 0), (0.25, -4), (0.5, 4), (0.75, -2), (1, 0)]
         for i in 1..<keys.count where p <= keys[i].0 {
-            let (p0, v0) = keys[i - 1], (p1, v1) = keys[i]
+            let (p0, v0) = keys[i - 1]
+            let (p1, v1) = keys[i]
             return v0 + (v1 - v0) * CGFloat((p - p0) / (p1 - p0))
         }
         return 0
@@ -193,10 +192,12 @@ struct CaptureView: View {
                 Text(model.link != nil || model.image != nil ? "Add a note" : placeholders[placeholderIndex])
                     .id(model.link != nil || model.image != nil ? "note" : placeholders[placeholderIndex])
                     .textStyle(.captureInput, Palette.text3)
-                    .transition(.asymmetric(
-                        insertion: .offset(y: 7).combined(with: .opacity),
-                        removal: .offset(y: -7).combined(with: .opacity)
-                    ))
+                    .transition(
+                        .asymmetric(
+                            insertion: .offset(y: 7).combined(with: .opacity),
+                            removal: .offset(y: -7).combined(with: .opacity)
+                        )
+                    )
                     .allowsHitTesting(false)
             }
             TextField("", text: $model.text, axis: .vertical)
@@ -218,8 +219,6 @@ struct CaptureView: View {
         .frame(minHeight: 24, alignment: .topLeading)
         .clipped()
     }
-
-    // MARK: - Tray
 
     private var tray: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -245,12 +244,16 @@ struct CaptureView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Footer
-
     private var footer: some View {
         HStack(spacing: 14) {
-            HStack(spacing: 6) { Kbd("↵"); Text("Save") }
-            HStack(spacing: 6) { Kbd("⌘ ↵"); Text("Save and ask") }
+            HStack(spacing: 6) {
+                Kbd("↵")
+                Text("Save")
+            }
+            HStack(spacing: 6) {
+                Kbd("⌘ ↵")
+                Text("Save and ask")
+            }
             Spacer(minLength: 8)
             if let error = model.error {
                 Text(error).textStyle(.secondary, Palette.areas[4]).lineLimit(1)
@@ -266,7 +269,6 @@ struct CaptureView: View {
         .hairline(.top)
     }
 
-    /// The last segment of a group path, as words: "storytelling/cold-open" reads "cold open".
     private static func groupLeaf(_ path: String) -> String? {
         let leaf = path.split(separator: "/").last.map { $0.replacingOccurrences(of: "-", with: " ") }
         return leaf?.isEmpty == false ? leaf : nil
@@ -281,7 +283,8 @@ struct CaptureView: View {
                 let area = Text("Filing under ") + Text(app.spaceName(slug)).foregroundColor(Palette.text).fontWeight(.medium)
                 guard let leaf = group.flatMap(Self.groupLeaf) else { return (Palette.area(slug), area) }
                 return (Palette.area(slug), area + Text(" · ") + Text(leaf).foregroundColor(Palette.text))
-            case .saved(let slug): return (Palette.area(slug), Text("Saved to ") + Text(app.spaceName(slug)).foregroundColor(Palette.text).fontWeight(.medium))
+            case .saved(let slug):
+                return (Palette.area(slug), Text("Saved to ") + Text(app.spaceName(slug)).foregroundColor(Palette.text).fontWeight(.medium))
             }
         }()
         return HStack(spacing: 6) {
@@ -290,17 +293,16 @@ struct CaptureView: View {
                 text
                     .lineLimit(1)
                     .id(model.fileLabel.id)
-                    .transition(.asymmetric(
-                        insertion: .offset(y: 7).combined(with: .opacity),
-                        removal: .offset(y: -7).combined(with: .opacity)
-                    ))
+                    .transition(
+                        .asymmetric(
+                            insertion: .offset(y: 7).combined(with: .opacity),
+                            removal: .offset(y: -7).combined(with: .opacity)
+                        ))
             }
             .animation(.timingCurve(0.19, 1, 0.22, 1, duration: 0.22), value: model.fileLabel)
             .clipped()
         }
     }
-
-    // MARK: - Save and ask
 
     private func askAfter(_ slug: String) -> some View {
         VStack(spacing: 0) {
@@ -315,8 +317,10 @@ struct CaptureView: View {
                 HStack(spacing: 8) {
                     ForEach(Array(HandoffTarget.allCases.enumerated()), id: \.element) { index, target in
                         let preferred = app.handoffTarget ?? .claudeCode
-                        AgentChoice(target: target, number: index + 1, primary: target == preferred && model.handoffChoice == nil,
-                                    selected: model.handoffChoice == target, dimmed: model.handoffChoice != nil && model.handoffChoice != target) {
+                        AgentChoice(
+                            target: target, number: index + 1, primary: target == preferred && model.handoffChoice == nil,
+                            selected: model.handoffChoice == target, dimmed: model.handoffChoice != nil && model.handoffChoice != target
+                        ) {
                             choose(target)
                         }
                         .transition(.offset(y: 6).combined(with: .opacity))
@@ -327,8 +331,13 @@ struct CaptureView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 14) {
-                Button(action: notNow) { HStack(spacing: 6) { Kbd("esc"); Text("Not now") } }
-                    .buttonStyle(PlainPressStyle())
+                Button(action: notNow) {
+                    HStack(spacing: 6) {
+                        Kbd("esc")
+                        Text("Not now")
+                    }
+                }
+                .buttonStyle(PlainPressStyle())
                 Spacer()
                 if let result = model.handoffResult {
                     Text(result).textStyle(.secondary, Palette.ok).fontWeight(.medium)
@@ -346,11 +355,12 @@ struct CaptureView: View {
         .transition(.opacity)
     }
 
-    // MARK: - Fly
+    private struct FlyFrame {
+        let point: CGPoint
+        let scale: CGFloat
+        let opacity: Double
+    }
 
-    private struct FlyFrame { let point: CGPoint; let scale: CGFloat; let opacity: Double }
-
-    /// The prototype's path: x eases in-out the whole way; y holds, lifts 16pt over the mark, then drops in.
     private func flyState(_ fly: FlyingDot, at t: Date) -> FlyFrame {
         let p = min(1, max(0, t.timeIntervalSince(fly.start) / fly.duration))
         let ex = cubic(p, 0.645, 0.045, 0.355, 1)
@@ -373,7 +383,6 @@ struct CaptureView: View {
         return FlyFrame(point: CGPoint(x: x, y: y), scale: scale, opacity: p < 0.12 ? p / 0.12 : (p >= 1 ? 0 : 1))
     }
 
-    /// Solves a CSS cubic-bezier for y at progress x.
     private func cubic(_ x: Double, _ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) -> CGFloat {
         var t = x
         for _ in 0..<8 {
@@ -412,7 +421,9 @@ private struct AgentChoice: View {
             .background {
                 RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(filled ? Palette.accent : .clear)
-                    .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(filled ? .clear : Palette.line2, lineWidth: 1))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(
+                            filled ? .clear : Palette.line2, lineWidth: 1))
             }
             .contentShape(Rectangle())
         }
@@ -430,9 +441,6 @@ struct PressScaleStyle: ButtonStyle {
     }
 }
 
-// MARK: - Attachment cards
-
-/// A link that unfurls (.lk): a skeleton, then the title and a short description.
 private struct LinkCardView: View {
     let card: CaptureLinkCard
     let onRemove: () -> Void
@@ -464,7 +472,8 @@ private struct LinkCardView: View {
     }
 
     private var isVideo: Bool {
-        let type = card.preview?.captureType
+        let type =
+            card.preview?.captureType
             ?? card.page?.captureTypeHint
             ?? (PageExtractor.isYouTubeWatchURL(card.url) ? CaptureKind.video.apiValue : "link")
         return LibraryKind(type: type) == .videos
@@ -569,17 +578,21 @@ private struct AttachmentRemoveButton: View {
     }
 }
 
-/// Shimmering placeholder line (.sk).
 private struct Skeleton: View {
     let width: CGFloat
     var body: some View {
         TimelineView(.animation(paused: Motion.reduceMotion)) { timeline in
             let phase = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
             RoundedRectangle(cornerRadius: 5)
-                .fill(LinearGradient(
-                    stops: [.init(color: Palette.raised, location: 0), .init(color: Palette.line2, location: 0.5), .init(color: Palette.raised, location: 1)],
-                    startPoint: UnitPoint(x: -1 + 2 * phase, y: 0), endPoint: UnitPoint(x: 0 + 2 * phase, y: 0)
-                ))
+                .fill(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Palette.raised, location: 0), .init(color: Palette.line2, location: 0.5),
+                            .init(color: Palette.raised, location: 1),
+                        ],
+                        startPoint: UnitPoint(x: -1 + 2 * phase, y: 0), endPoint: UnitPoint(x: 0 + 2 * phase, y: 0)
+                    )
+                )
                 .frame(width: width, height: 9)
                 .padding(.vertical, 4)
         }

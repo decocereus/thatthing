@@ -1,6 +1,3 @@
-//! Engram local daemon: HTTP API (`/api/*` & `/api/v1/*`), SSE event bus, Streamable HTTP MCP
-//! (`/mcp`), filesystem watcher, background enrichment/decisions/auto-grouping, and sync loop.
-
 pub mod auto_group;
 pub mod mcp_http;
 pub mod routes;
@@ -12,17 +9,17 @@ pub(crate) mod tests;
 
 use anyhow::{Context, Result};
 use axum::{
+    Json, Router,
     extract::DefaultBodyLimit,
     middleware,
     routing::{delete, get, patch, post},
-    Json, Router,
 };
 use engram_core::{
-    list_captures, load_or_init_config, register_engram_mcp, register_engram_mcp_all, FileLock,
-    VaultPaths,
+    FileLock, VaultPaths, list_captures, load_or_init_config, register_engram_mcp,
+    register_engram_mcp_all,
 };
 use engram_crypto::VaultKey;
-use engram_index::{BrainIndex, VaultStore, ENRICHMENT_PENDING};
+use engram_index::{BrainIndex, ENRICHMENT_PENDING, VaultStore};
 use engram_protocol::{DaemonStatus, EngramConfig, HarnessId, McpRegistration};
 use engram_sync::SyncEngine;
 use std::net::SocketAddr;
@@ -35,8 +32,6 @@ pub use state::{ApiError, ApiResult, DaemonState, EventBus, VaultStoreIndexSink}
 
 const DAEMON_URL_FILE: &str = "daemon.url";
 
-/// Writes `<vault>/.engram/daemon.url` while the daemon is listening and removes it on drop
-/// (if another daemon has not overwritten it).
 pub struct DaemonUrlFile {
     path: PathBuf,
     value: String,
@@ -67,8 +62,6 @@ impl Drop for DaemonUrlFile {
     }
 }
 
-/// Loopback daemon URL for a stdio `engram mcp` process, from `ENGRAM_DAEMON_URL` or the vault's
-/// `.engram/daemon.url`. Returns `None` when no daemon is recorded for this vault.
 pub fn resolve_stdio_daemon_url(vault_root: &Path) -> Option<String> {
     let raw = std::env::var("ENGRAM_DAEMON_URL")
         .ok()
@@ -87,14 +80,16 @@ pub fn resolve_stdio_daemon_url(vault_root: &Path) -> Option<String> {
     if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    let is_loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1"));
+    let is_loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
     if !is_loopback {
         return None;
     }
     Some(raw.trim_end_matches('/').to_string())
 }
 
-/// Build the vault status summary shared by `GET /api/status` and `engram status`.
 pub fn build_status(cfg: &EngramConfig, idx: &BrainIndex, sync: &SyncEngine) -> DaemonStatus {
     DaemonStatus {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -112,8 +107,12 @@ pub fn build_status(cfg: &EngramConfig, idx: &BrainIndex, sync: &SyncEngine) -> 
     }
 }
 
-/// Register Engram's MCP server in one harness, or every installed one for `all`.
-pub fn connect_harnesses(home: &Path, harness: &str, bin: &str, vault_dir: &str) -> Vec<McpRegistration> {
+pub fn connect_harnesses(
+    home: &Path,
+    harness: &str,
+    bin: &str,
+    vault_dir: &str,
+) -> Vec<McpRegistration> {
     if harness.trim().eq_ignore_ascii_case("all") {
         return register_engram_mcp_all(home, bin, vault_dir);
     }
@@ -129,20 +128,47 @@ pub fn connect_harnesses(home: &Path, harness: &str, bin: &str, vault_dir: &str)
 
 fn local_api_routes() -> Router<DaemonState> {
     Router::new()
-        .route("/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
+        .route(
+            "/health",
+            get(|| async { Json(serde_json::json!({"ok": true})) }),
+        )
         .route("/status", get(routes::harnesses::api_status))
         .route("/events", get(routes::harnesses::api_events))
         .route("/scan", get(routes::harnesses::api_scan))
-        .route("/spaces", get(routes::spaces::api_spaces).post(routes::spaces::api_add_space))
-        .route("/spaces/notify", post(routes::spaces::api_notify_spaces_changed))
+        .route(
+            "/spaces",
+            get(routes::spaces::api_spaces).post(routes::spaces::api_add_space),
+        )
+        .route(
+            "/spaces/notify",
+            post(routes::spaces::api_notify_spaces_changed),
+        )
         .route("/spaces/{slug}", delete(routes::spaces::api_delete_space))
-        .route("/spaces/{slug}/auto-group", post(auto_group::api_auto_group))
-        .route("/profile", get(routes::profile::api_get_profile).put(routes::profile::api_put_profile))
-        .route("/profile/notify", post(routes::profile::api_notify_profile_changed))
-        .route("/classify/preview", post(routes::settings::api_classify_preview))
+        .route(
+            "/spaces/{slug}/auto-group",
+            post(auto_group::api_auto_group),
+        )
+        .route(
+            "/profile",
+            get(routes::profile::api_get_profile).put(routes::profile::api_put_profile),
+        )
+        .route(
+            "/profile/notify",
+            post(routes::profile::api_notify_profile_changed),
+        )
+        .route(
+            "/classify/preview",
+            post(routes::settings::api_classify_preview),
+        )
         .route("/config/settings", get(routes::settings::api_get_settings))
-        .route("/config/decisions", patch(routes::settings::api_patch_decisions))
-        .route("/config/agent-bridge", patch(routes::settings::api_patch_agent_bridge))
+        .route(
+            "/config/decisions",
+            patch(routes::settings::api_patch_decisions),
+        )
+        .route(
+            "/config/agent-bridge",
+            patch(routes::settings::api_patch_agent_bridge),
+        )
         .route(
             "/config/video-transcription",
             patch(routes::settings::api_patch_video_transcription),
@@ -162,34 +188,58 @@ fn local_api_routes() -> Router<DaemonState> {
                 .patch(routes::captures::api_patch_capture)
                 .delete(routes::captures::api_delete_capture),
         )
-        .route("/captures/{id}/enrich", post(routes::captures::api_enrich_capture))
-        .route("/captures/{id}/analyze", post(routes::captures::api_analyze_capture))
+        .route(
+            "/captures/{id}/enrich",
+            post(routes::captures::api_enrich_capture),
+        )
+        .route(
+            "/captures/{id}/analyze",
+            post(routes::captures::api_analyze_capture),
+        )
         .route("/captures/{id}/related", get(routes::brain::api_related))
         .route("/captures/{id}/links", post(routes::brain::api_add_link))
-        .route("/captures/{id}/links/{target}", delete(routes::brain::api_remove_link))
-        .route("/captures/{id}/access", post(routes::brain::api_record_access))
-        .route("/captures/{id}/agent-read", post(routes::brain::api_notify_agent_read))
+        .route(
+            "/captures/{id}/links/{target}",
+            delete(routes::brain::api_remove_link),
+        )
+        .route(
+            "/captures/{id}/access",
+            post(routes::brain::api_record_access),
+        )
+        .route(
+            "/captures/{id}/agent-read",
+            post(routes::brain::api_notify_agent_read),
+        )
         .route("/brain/graph", get(routes::brain::api_brain_graph))
         .route("/search", get(routes::captures::api_search))
         // Base64 attachments (up to the 40 MB cap) need more than axum's 2 MiB default.
         .route(
             "/capture",
-            post(routes::captures::api_capture).layer(DefaultBodyLimit::max(state::CAPTURE_BODY_LIMIT)),
+            post(routes::captures::api_capture)
+                .layer(DefaultBodyLimit::max(state::CAPTURE_BODY_LIMIT)),
         )
         .route("/preview", post(routes::captures::api_preview))
-        .route("/attachments/{filename}", get(routes::captures::api_attachment))
+        .route(
+            "/attachments/{filename}",
+            get(routes::captures::api_attachment),
+        )
         .route("/sync", post(routes::sync::api_sync))
         .route("/sync/register", post(routes::sync::api_sync_register))
         .route("/harnesses/status", get(routes::ask::api_harness_status))
         .route("/harnesses/recheck", post(routes::ask::api_harness_recheck))
-        .route("/harnesses/register-mcp", post(routes::harnesses::api_register_mcp))
-        .route("/harnesses/unregister-mcp", post(routes::harnesses::api_unregister_mcp))
+        .route(
+            "/harnesses/register-mcp",
+            post(routes::harnesses::api_register_mcp),
+        )
+        .route(
+            "/harnesses/unregister-mcp",
+            post(routes::harnesses::api_unregister_mcp),
+        )
         .route("/ask", post(routes::ask::api_ask))
         .route("/handoff", post(routes::ask::api_handoff))
         .route("/activity", get(routes::brain::api_activity))
 }
 
-/// Build the full Axum router with dual-mounted `/api/*` and `/api/v1/*` local routes plus `/mcp`.
 pub fn build_app(state: DaemonState) -> Router {
     let api = local_api_routes()
         .nest("/v1", local_api_routes())
@@ -212,7 +262,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             sig.recv().await;
         } else {
             std::future::pending::<()>().await;
@@ -226,7 +278,6 @@ async fn shutdown_signal() {
     }
 }
 
-/// Run the local Engram daemon until `SIGINT` or `SIGTERM`.
 pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>) -> Result<()> {
     let (paths, cfg) = load_or_init_config(&vault_root)?;
     let _daemon_lock = FileLock::try_acquire(&paths.local_state_dir.join("daemon.lock"))?
@@ -261,10 +312,10 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
         bearer: effective_mcp_token(&cfg),
     };
     let bridge = Arc::new(DaemonState::configured_bridge(&vault_root, Some(mcp)));
-    let state = DaemonState::with_store(vault_root.clone(), store, initial_key).with_agent_bridge(bridge);
+    let state =
+        DaemonState::with_store(vault_root.clone(), store, initial_key).with_agent_bridge(bridge);
     state.init_semantic();
 
-    // Finish enrichments a previous daemon run left pending (skipping archived items).
     for item in list_captures(&paths)? {
         if item.frontmatter.status != "archived"
             && item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING)
@@ -273,13 +324,14 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
         }
     }
 
-    // Keep the SQLite index live when captures are edited outside Engram (Obsidian, editors, sync).
     match watcher::spawn_capture_watcher(paths.clone(), state.clone()) {
-        Ok(_) => tracing::info!("watching {} for external edits", paths.captures_dir.display()),
+        Ok(_) => tracing::info!(
+            "watching {} for external edits",
+            paths.captures_dir.display()
+        ),
         Err(e) => tracing::warn!("capture watcher disabled: {e:#}"),
     }
 
-    // Background periodic sync loop when sync + passphrase are enabled, honoring `poll_interval_secs`.
     let bg_state = state.clone();
     let mut bg_shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {

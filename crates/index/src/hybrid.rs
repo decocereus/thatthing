@@ -1,11 +1,3 @@
-//! Pure-Rust hybrid reranker for local search.
-//!
-//! FTS5 finds candidates fast; this module rescores them by combining the normalized
-//! BM25 score, a token-IDF cosine over weighted fields, character-trigram fuzzy matching
-//! (typos, partial words), a phrase bonus, a pinned boost and a mild recency tie-breaker.
-//! When a query embedding is available, [`admit_semantic`] and [`rrf_fuse`] merge that lexical
-//! ranking with dense cosine similarity through Reciprocal Rank Fusion.
-
 use chrono::{DateTime, Utc};
 use engram_protocol::SearchHit;
 use std::collections::{HashMap, HashSet};
@@ -18,36 +10,161 @@ const STOPWORDS: &[&str] = &[
     "please", "related", "like", "at", "by", "as", "are", "into",
 ];
 
-/// Related-concept groups for common second-brain intents. A query term found in a group
-/// pulls in the group's other words as low-weight expansions.
 const CONCEPT_GROUPS: &[&[&str]] = &[
-    &["hook", "hooks", "retention", "pacing", "editing", "edit", "edits", "cuts", "cut", "transitions", "broll", "montage", "timeline", "jumpcut"],
-    &["design", "ui", "ux", "interface", "layout", "typography", "figma", "visual", "components", "landing"],
-    &["marketing", "growth", "outreach", "sales", "leads", "funnel", "copywriting", "ads", "conversion", "cold", "email", "positioning"],
-    &["ai", "agent", "agents", "llm", "llms", "prompt", "prompts", "model", "models", "claude", "gpt", "mcp", "rag"],
-    &["code", "coding", "engineering", "programming", "rust", "swift", "typescript", "api", "architecture", "backend", "frontend", "library"],
-    &["startup", "startups", "founder", "founders", "fundraising", "product", "pmf", "saas", "launch"],
-    &["story", "storytelling", "narrative", "script", "scripts", "scriptwriting", "writing", "copy"],
-    &["video", "videos", "youtube", "reel", "reels", "shorts", "tiktok", "clip", "clips", "vlog"],
-    &["productivity", "habits", "habit", "focus", "workflow", "systems", "routine"],
-    &["health", "fitness", "workout", "nutrition", "sleep", "exercise"],
-    &["finance", "investing", "money", "stocks", "budget", "wealth"],
+    &[
+        "hook",
+        "hooks",
+        "retention",
+        "pacing",
+        "editing",
+        "edit",
+        "edits",
+        "cuts",
+        "cut",
+        "transitions",
+        "broll",
+        "montage",
+        "timeline",
+        "jumpcut",
+    ],
+    &[
+        "design",
+        "ui",
+        "ux",
+        "interface",
+        "layout",
+        "typography",
+        "figma",
+        "visual",
+        "components",
+        "landing",
+    ],
+    &[
+        "marketing",
+        "growth",
+        "outreach",
+        "sales",
+        "leads",
+        "funnel",
+        "copywriting",
+        "ads",
+        "conversion",
+        "cold",
+        "email",
+        "positioning",
+    ],
+    &[
+        "ai", "agent", "agents", "llm", "llms", "prompt", "prompts", "model", "models", "claude",
+        "gpt", "mcp", "rag",
+    ],
+    &[
+        "code",
+        "coding",
+        "engineering",
+        "programming",
+        "rust",
+        "swift",
+        "typescript",
+        "api",
+        "architecture",
+        "backend",
+        "frontend",
+        "library",
+    ],
+    &[
+        "startup",
+        "startups",
+        "founder",
+        "founders",
+        "fundraising",
+        "product",
+        "pmf",
+        "saas",
+        "launch",
+    ],
+    &[
+        "story",
+        "storytelling",
+        "narrative",
+        "script",
+        "scripts",
+        "scriptwriting",
+        "writing",
+        "copy",
+    ],
+    &[
+        "video", "videos", "youtube", "reel", "reels", "shorts", "tiktok", "clip", "clips", "vlog",
+    ],
+    &[
+        "productivity",
+        "habits",
+        "habit",
+        "focus",
+        "workflow",
+        "systems",
+        "routine",
+    ],
+    &[
+        "health",
+        "fitness",
+        "workout",
+        "nutrition",
+        "sleep",
+        "exercise",
+    ],
+    &[
+        "finance",
+        "investing",
+        "money",
+        "stocks",
+        "budget",
+        "wealth",
+    ],
     &["recipe", "recipes", "cooking", "food", "meal"],
-    &["music", "sound", "audio", "sfx", "soundtrack", "sounddesign"],
-    &["color", "colour", "grading", "lut", "cinematic", "cinematography", "lighting"],
-    &["motion", "animation", "animations", "graphics", "keyframes", "aftereffects", "mograph"],
-    &["inspiration", "inspo", "reference", "references", "ideas", "examples"],
+    &[
+        "music",
+        "sound",
+        "audio",
+        "sfx",
+        "soundtrack",
+        "sounddesign",
+    ],
+    &[
+        "color",
+        "colour",
+        "grading",
+        "lut",
+        "cinematic",
+        "cinematography",
+        "lighting",
+    ],
+    &[
+        "motion",
+        "animation",
+        "animations",
+        "graphics",
+        "keyframes",
+        "aftereffects",
+        "mograph",
+    ],
+    &[
+        "inspiration",
+        "inspo",
+        "reference",
+        "references",
+        "ideas",
+        "examples",
+    ],
     &["thread", "tweet", "tweets", "post", "posts"],
-    &["article", "articles", "essay", "essays", "blog", "reading", "read"],
+    &[
+        "article", "articles", "essay", "essays", "blog", "reading", "read",
+    ],
 ];
 
 #[derive(Debug, Clone)]
 pub(crate) struct QueryPlan {
-    /// Lowercased original query terms (stopwords removed).
     pub terms: Vec<String>,
-    /// Concept-expansion terms (not in `terms`).
     pub expansions: Vec<String>,
-    /// Whitespace-normalized lowercase query for phrase matching.
     pub phrase: String,
 }
 
@@ -58,14 +175,17 @@ pub(crate) fn tokenize(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Very light English stemmer so `hooks`/`hook`, `editing`/`edit` meet.
 pub(crate) fn stem(token: &str) -> String {
     let t = token;
     let n = t.chars().count();
     for (suffix, min_len) in [("ing", 6), ("ies", 5), ("ed", 5), ("es", 5), ("s", 4)] {
         if n >= min_len && t.ends_with(suffix) && !t.ends_with("ss") {
             let base = &t[..t.len() - suffix.len()];
-            return if suffix == "ies" { format!("{base}y") } else { base.to_string() };
+            return if suffix == "ies" {
+                format!("{base}y")
+            } else {
+                base.to_string()
+            };
         }
     }
     t.to_string()
@@ -74,7 +194,8 @@ pub(crate) fn stem(token: &str) -> String {
 pub(crate) fn plan_query(query: &str) -> QueryPlan {
     let raw = tokenize(query);
     let keep = |t: &&String| {
-        !STOPWORDS.contains(&t.as_str()) && (t.chars().count() >= 2 || t.chars().all(|c| c.is_numeric()))
+        !STOPWORDS.contains(&t.as_str())
+            && (t.chars().count() >= 2 || t.chars().all(|c| c.is_numeric()))
     };
     let source: Vec<&String> = if raw.iter().any(|t| keep(&t)) {
         raw.iter().filter(keep).collect()
@@ -107,7 +228,6 @@ pub(crate) fn plan_query(query: &str) -> QueryPlan {
     }
 }
 
-/// FTS5 MATCH expression: prefix-matched original terms OR exact expansions.
 pub(crate) fn fts_match_expr(plan: &QueryPlan) -> String {
     plan.terms
         .iter()
@@ -120,12 +240,10 @@ pub(crate) fn fts_match_expr(plan: &QueryPlan) -> String {
 pub(crate) struct Candidate {
     pub hit: SearchHit,
     pub body: String,
-    /// Raw positive BM25 score when the candidate came from FTS5.
     pub fts_score: Option<f64>,
 }
 
 struct DocFeatures {
-    /// Stemmed token -> weighted term frequency.
     tf: HashMap<String, f64>,
     head_tokens: HashSet<String>,
     body_tokens: HashSet<String>,
@@ -240,7 +358,6 @@ fn best_fuzzy(
     for tok in tokens {
         let len = tok.chars().count();
         if len + 3 < term_len || len > term_len + 3 || len < 3 {
-            // Allow a prefix hit ("retent" -> "retention").
             if len > term_len && term_len >= 4 && tok.starts_with(term) {
                 best = best.max(0.85);
             }
@@ -261,14 +378,16 @@ fn best_fuzzy(
     best
 }
 
-/// Rescore candidates. Returns `(score, candidate)` sorted best-first, dropping irrelevant ones.
-pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime<Utc>) -> Vec<(f64, Candidate)> {
+pub(crate) fn rerank(
+    plan: &QueryPlan,
+    candidates: Vec<Candidate>,
+    now: DateTime<Utc>,
+) -> Vec<(f64, Candidate)> {
     if candidates.is_empty() {
         return Vec::new();
     }
     let feats: Vec<DocFeatures> = candidates.iter().map(features).collect();
 
-    // IDF over the candidate pool.
     let n = feats.len() as f64;
     let mut df: HashMap<String, usize> = HashMap::new();
     for f in &feats {
@@ -276,9 +395,9 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
             *df.entry(k.clone()).or_insert(0) += 1;
         }
     }
-    let idf = |tok: &str| -> f64 { (1.0 + n / (1.0 + *df.get(tok).unwrap_or(&0) as f64)).ln() + 0.1 };
+    let idf =
+        |tok: &str| -> f64 { (1.0 + n / (1.0 + *df.get(tok).unwrap_or(&0) as f64)).ln() + 0.1 };
 
-    // Query vector (stemmed): originals weight 1.0, expansions 0.35.
     let mut qvec: HashMap<String, f64> = HashMap::new();
     for t in &plan.terms {
         *qvec.entry(stem(t)).or_insert(0.0) += 1.0;
@@ -293,7 +412,12 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
             (k, w * i, i)
         })
         .collect();
-    let qnorm = qweights.iter().map(|(_, w, _)| w * w).sum::<f64>().sqrt().max(1e-9);
+    let qnorm = qweights
+        .iter()
+        .map(|(_, w, _)| w * w)
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-9);
     let term_stems: Vec<(String, f64)> = plan
         .terms
         .iter()
@@ -324,26 +448,26 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
     let mut scratch: Vec<[char; 3]> = Vec::with_capacity(32);
     let mut scored: Vec<(f64, Candidate)> = Vec::with_capacity(candidates.len());
     for (c, f) in candidates.into_iter().zip(feats) {
-        // 1. BM25 (normalized within this result set).
-        let fts_norm = c.fts_score.map(|s| (s / max_fts).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let fts_norm = c
+            .fts_score
+            .map(|s| (s / max_fts).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
 
-        // 2. Token-IDF cosine + query-term coverage.
         let mut dot = 0.0;
         for (tok, qw, tok_idf) in &qweights {
             if let Some(tf) = f.tf.get(tok) {
                 dot += qw * (1.0 + tf.ln()) * tok_idf;
             }
         }
-        let dnorm = f
-            .tf
-            .iter()
-            .map(|(tok, tf)| {
-                let w = (1.0 + tf.ln()) * idf(tok);
-                w * w
-            })
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-9);
+        let dnorm =
+            f.tf.iter()
+                .map(|(tok, tf)| {
+                    let w = (1.0 + tf.ln()) * idf(tok);
+                    w * w
+                })
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-9);
         let cosine = (dot / (qnorm * dnorm)).clamp(0.0, 1.0);
         let coverage = term_stems
             .iter()
@@ -351,10 +475,8 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
             .map(|(_, i)| *i)
             .sum::<f64>()
             / term_idf_total;
-        // Cosine is diluted by long bodies; scale it up before blending.
         let lexical = (0.4 * (cosine * 3.0).min(1.0) + 0.6 * coverage).clamp(0.0, 1.0);
 
-        // 3. Character-trigram fuzzy match per query term (typos, partial words).
         let fuzzy = if fuzzy_terms.is_empty() {
             0.0
         } else {
@@ -362,7 +484,6 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
                 .iter()
                 .map(|(t, tlen, grams)| {
                     let head = best_fuzzy(t, *tlen, grams, &f.head_tokens, &mut scratch);
-                    // Body match is weighted 0.75, so skip scanning body tokens when head >= 0.75.
                     let best = if head >= 0.75 {
                         head
                     } else {
@@ -375,12 +496,15 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
                 / fuzzy_terms.len() as f64
         };
 
-        // Candidates that FTS didn't find must earn their place by fuzzy/lexical evidence.
         if c.fts_score.is_none() && fuzzy < 0.34 && coverage <= 0.0 {
             continue;
         }
 
-        let phrase_bonus = if multiword_phrase && f.head_text.contains(&plan.phrase) { 0.15 } else { 0.0 };
+        let phrase_bonus = if multiword_phrase && f.head_text.contains(&plan.phrase) {
+            0.15
+        } else {
+            0.0
+        };
         let mut score = 0.4 * fts_norm + 0.35 * lexical + 0.25 * fuzzy + phrase_bonus;
         if score < 0.05 {
             continue;
@@ -405,20 +529,11 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
     scored
 }
 
-/// RRF smoothing constant: rank differences matter less the larger it is.
 pub(crate) const RRF_K: f64 = 60.0;
 pub(crate) const RRF_LEXICAL_WEIGHT: f64 = 1.0;
 pub(crate) const RRF_SEMANTIC_WEIGHT: f64 = 0.85;
-/// The relative (top-minus-margin) gate only applies once this many captures are embedded.
 pub(crate) const RELATIVE_GATE_MIN_POOL: usize = 3;
 
-/// Semantic candidates that may contribute to fusion, best first.
-///
-/// Below `floor` a similarity is noise for the model, so nothing under it counts. A capture
-/// that also matched lexically needs only the floor. A pure-semantic capture (no lexical or
-/// fuzzy evidence) must additionally be within `margin` of the best similarity in the pool
-/// when the pool has [`RELATIVE_GATE_MIN_POOL`]+ captures, so a broad query cannot pull in
-/// every mediocre capture.
 pub(crate) fn admit_semantic(
     sims: &[(String, f32)],
     lexical: &HashSet<&str>,
@@ -449,9 +564,6 @@ pub(crate) fn admit_semantic(
     admitted
 }
 
-/// Reciprocal Rank Fusion of a lexical ranking and admitted semantic candidates (both best
-/// first): `w_lex / (K + lex_rank) + w_sem / (K + sem_rank)`. Returns ids best first; ties keep
-/// lexical order.
 pub(crate) fn rrf_fuse(lexical: &[String], semantic: &[(String, f32)]) -> Vec<(String, f64)> {
     let mut order: Vec<String> = Vec::new();
     let mut scores: HashMap<String, f64> = HashMap::new();
@@ -479,7 +591,6 @@ pub(crate) fn rrf_fuse(lexical: &[String], semantic: &[(String, f32)]) -> Vec<(S
     fused
 }
 
-/// A query-focused excerpt: a window around the first body match, else `None`.
 pub(crate) fn focused_snippet(body: &str, plan: &QueryPlan, max_chars: usize) -> Option<String> {
     let lower = body.to_lowercase();
     let pos = if lower.len() == body.len() {
@@ -503,11 +614,10 @@ pub(crate) fn focused_snippet(body: &str, plan: &QueryPlan, max_chars: usize) ->
     while !body.is_char_boundary(start) {
         start -= 1;
     }
-    // Start at a word boundary.
-    if start > 0 {
-        if let Some(sp) = body[start..pos].find(char::is_whitespace) {
-            start += sp + 1;
-        }
+    if start > 0
+        && let Some(sp) = body[start..pos].find(char::is_whitespace)
+    {
+        start += sp + 1;
     }
     let window: String = body[start..].chars().take(max_chars * 2).collect();
     let cleaned = engram_core::collapse_whitespace(&window);
@@ -532,7 +642,10 @@ mod tests {
         assert_eq!(plan.terms, vec!["retention", "hooks"]);
         assert!(plan.expansions.contains(&"pacing".to_string()));
         assert!(!plan.expansions.contains(&"hook".to_string()));
-        assert_eq!(fts_match_expr(&plan).split(" OR ").next(), Some("\"retention\"*"));
+        assert_eq!(
+            fts_match_expr(&plan).split(" OR ").next(),
+            Some("\"retention\"*")
+        );
     }
 
     fn ids(v: &[(String, f64)]) -> Vec<&str> {
@@ -546,23 +659,25 @@ mod tests {
     #[test]
     fn semantic_gate_rejects_noise_and_vague_matches() {
         let none = HashSet::new();
-        // Rare absent word: every similarity sits under the floor.
         let pool = sims(&[("a", 0.685), ("b", 0.62), ("c", 0.678), ("d", 0.62)]);
         assert!(admit_semantic(&pool, &none, 0.83, 0.045).is_empty());
 
-        // Conceptual match: only the clear winner (and anything close to it) is admitted.
         let pool = sims(&[("a", 0.877), ("b", 0.818), ("c", 0.81), ("d", 0.766)]);
         let got = admit_semantic(&pool, &none, 0.83, 0.045);
-        assert_eq!(got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["a"]);
+        assert_eq!(
+            got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["a"]
+        );
 
-        // Above the floor but far from the best: pure-semantic is dropped, lexical is kept.
         let pool = sims(&[("a", 0.95), ("b", 0.86), ("c", 0.5)]);
         assert_eq!(admit_semantic(&pool, &none, 0.83, 0.045).len(), 1);
         let lex: HashSet<&str> = ["b"].into_iter().collect();
         let got = admit_semantic(&pool, &lex, 0.83, 0.045);
-        assert_eq!(got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert_eq!(
+            got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
 
-        // Tiny pools only use the floor.
         let pool = sims(&[("a", 0.95), ("b", 0.86)]);
         assert_eq!(admit_semantic(&pool, &none, 0.83, 0.045).len(), 2);
     }
@@ -574,10 +689,8 @@ mod tests {
         let fused = rrf_fuse(&lexical, &semantic);
         assert_eq!(ids(&fused), vec!["both", "lex-only", "sem-only"]);
 
-        // Top lexical match without semantic support still beats the best pure-semantic one.
         let fused = rrf_fuse(&["lex".to_string()], &sims(&[("sem", 0.99)]));
         assert_eq!(ids(&fused), vec!["lex", "sem"]);
-        // No lexical evidence at all: semantic order is the ranking.
         let fused = rrf_fuse(&[], &sims(&[("x", 0.9), ("y", 0.85)]));
         assert_eq!(ids(&fused), vec!["x", "y"]);
     }
@@ -589,9 +702,41 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-        assert!(best_fuzzy("edting", 6, &sorted_trigrams("edting"), &tokens, &mut scratch) >= 0.5);
-        assert!(best_fuzzy("typograpy", 9, &sorted_trigrams("typograpy"), &tokens, &mut scratch) >= 0.7);
-        assert!(best_fuzzy("retent", 6, &sorted_trigrams("retent"), &tokens, &mut scratch) >= 0.85);
-        assert!(best_fuzzy("design", 6, &sorted_trigrams("design"), &tokens, &mut scratch) < 0.4);
+        assert!(
+            best_fuzzy(
+                "edting",
+                6,
+                &sorted_trigrams("edting"),
+                &tokens,
+                &mut scratch
+            ) >= 0.5
+        );
+        assert!(
+            best_fuzzy(
+                "typograpy",
+                9,
+                &sorted_trigrams("typograpy"),
+                &tokens,
+                &mut scratch
+            ) >= 0.7
+        );
+        assert!(
+            best_fuzzy(
+                "retent",
+                6,
+                &sorted_trigrams("retent"),
+                &tokens,
+                &mut scratch
+            ) >= 0.85
+        );
+        assert!(
+            best_fuzzy(
+                "design",
+                6,
+                &sorted_trigrams("design"),
+                &tokens,
+                &mut scratch
+            ) < 0.4
+        );
     }
 }

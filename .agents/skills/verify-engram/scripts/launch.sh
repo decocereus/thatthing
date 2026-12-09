@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Launch an isolated Engram verification instance:
-# - Never touches ~/Engram or kills existing Engram processes.
-# - Allocates ephemeral 127.0.0.1 ports and a disposable temp vault.
-# - Creates a surviving evidence directory under /tmp/engram-verify-evidence/<run-id>/.
-# - Writes exact PIDs and metadata to /tmp/engram-verify-run-<run-id>/state.json.
-# - Prints state.json to stdout (progress logs go to stderr).
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 
@@ -53,7 +46,7 @@ while [[ $# -gt 0 ]]; do
             REBUILD=1
             shift
             ;;
-        -h|--help)
+        -h | --help)
             usage
             exit 0
             ;;
@@ -101,12 +94,12 @@ if [[ "$REBUILD" -eq 1 || ! -x "$ENGRAM_BIN" ]]; then
     (cd "$REPO_ROOT" && cargo build -p engram-cli) >&2
 fi
 
-if [[ "$WITH_SYNC" -eq 1 && ( "$REBUILD" -eq 1 || ! -x "$SERVER_BIN" ) ]]; then
+if [[ "$WITH_SYNC" -eq 1 && ("$REBUILD" -eq 1 || ! -x "$SERVER_BIN") ]]; then
     echo "[launch] Building engram-server (debug)..." >&2
     (cd "$REPO_ROOT" && cargo build -p engram-server) >&2
 fi
 
-if [[ "$WITH_MACOS" -eq 1 && ( "$REBUILD" -eq 1 || ! -x "$MACOS_BIN" ) ]]; then
+if [[ "$WITH_MACOS" -eq 1 && ("$REBUILD" -eq 1 || ! -x "$MACOS_BIN") ]]; then
     echo "[launch] Building EngramMac (debug)..." >&2
     if command -v xcrun >/dev/null 2>&1; then
         (cd "$REPO_ROOT/apps/macos" && xcrun swift build) >&2
@@ -163,7 +156,6 @@ DAEMON_PORT="$(free_port)"
 DAEMON_BIND="127.0.0.1:${DAEMON_PORT}"
 DAEMON_URL="http://${DAEMON_BIND}"
 
-# Never let an inherited ENGRAM_KEYCHAIN_BACKEND=default|macos touch the real macOS Keychain.
 if [[ "${ENGRAM_KEYCHAIN_BACKEND:-}" == "none" ]]; then
     KEYCHAIN_BACKEND="none"
 else
@@ -178,7 +170,6 @@ SPAWNED_PIDS+=("$DAEMON_PID")
 
 CANON_VAULT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$VAULT_DIR")"
 
-# Wait until BOTH /api/health and /api/status confirm usability against the temp vault
 READY=0
 for _ in $(seq 1 60); do
     if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
@@ -224,8 +215,8 @@ if [[ "$WITH_SYNC" -eq 1 ]]; then
 
     echo "[launch] Starting isolated engram-server on $SYNC_URL_STR" >&2
     ENGRAM_SERVER_BIND="127.0.0.1:${SYNC_PORT_NUM}" \
-    ENGRAM_PUBLIC_URL="$SYNC_URL_STR" \
-    ENGRAM_SERVER_DATA_DIR="$SYNC_DIR_PATH" \
+        ENGRAM_PUBLIC_URL="$SYNC_URL_STR" \
+        ENGRAM_SERVER_DATA_DIR="$SYNC_DIR_PATH" \
         "$SERVER_BIN" >"$SYNC_LOG_PATH" 2>&1 &
     SYNC_PID_NUM=$!
     SPAWNED_PIDS+=("$SYNC_PID_NUM")
@@ -342,7 +333,7 @@ for sid in regular_spaces:
 print("[launch] No inactive Desktop space is available; refusing to launch EngramMac on the active desktop with global hotkeys. Add a second Desktop space and retry.", file=sys.stderr)
 sys.exit(1)
 PY
-)"
+    )"
     if [[ ! "$DEV_SPACE" =~ ^[1-9][0-9]*$ ]]; then
         echo "[launch] Failed to resolve a valid inactive ENGRAM_DEV_SPACE." >&2
         exit 1
@@ -424,7 +415,8 @@ jq -n \
         macos_pid: $macos_pid,
         macos_log: $macos_log,
         extra_pids: []
-    }' > "$STATE_FILE"
+    }' >"$STATE_FILE.tmp"
+mv "$STATE_FILE.tmp" "$STATE_FILE"
 
 trap - EXIT
 echo "[launch] Ready. State file: $STATE_FILE" >&2

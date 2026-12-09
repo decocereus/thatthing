@@ -1,23 +1,19 @@
-//! Core daemon state, SSE event bus, structured API error envelope, and loopback security guards.
-
 use crate::auto_group::AutoGroupGate;
 use crate::mcp_http::McpSessions;
 use anyhow::{Context, Result};
 use axum::{
+    Json,
     extract::Request,
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
 use engram_agent_bridge::{AgentBridge, BridgeError, BridgeOptions, McpEndpoint};
-use engram_core::{
-    load_or_init_config, lock_config, ConfigFileLock, SecretStore, VaultPaths,
-};
+use engram_core::{ConfigFileLock, SecretStore, VaultPaths, load_or_init_config, lock_config};
 use engram_crypto::VaultKey;
 use engram_index::{
-    build_decision_engine, DecisionEngine, LocalDecisionsEngine, PatchError, SemanticEngine,
-    SpaceError, VaultStore, ENRICHMENT_PENDING,
+    DecisionEngine, ENRICHMENT_PENDING, LocalDecisionsEngine, PatchError, SemanticEngine,
+    SpaceError, VaultStore, build_decision_engine,
 };
 use engram_protocol::{
     ApiErrorBody, CaptureItem, DaemonEvent, DaemonEventKind, VideoModelDownloadState,
@@ -26,20 +22,14 @@ use engram_sync::{CaptureTouch, SyncCycleReport, SyncEngine, VaultIndexSink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, watch, Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 
-/// Background URL enrichments allowed to run at once.
 pub(crate) const MAX_BACKGROUND_ENRICHMENTS: usize = 4;
-/// Concurrent background Decisions calls allowed at once.
 pub(crate) const MAX_BACKGROUND_DECISIONS: usize = 4;
-/// Searches fall back to lexical-only if the query cannot be embedded this fast.
 pub(crate) const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
-/// Request body cap for `POST /api/capture`: a 40 MB attachment is ~53.4 MB as base64 + JSON.
 pub(crate) const CAPTURE_BODY_LIMIT: usize = 56 * 1024 * 1024;
-/// Events buffered per `GET /api/events` subscriber before a slow one is told to refresh.
 pub(crate) const EVENT_BUFFER: usize = 128;
 
-/// Broadcasts vault changes to `GET /api/events` subscribers.
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<DaemonEvent>,
@@ -87,7 +77,6 @@ impl EventBus {
         });
     }
 
-    /// Atomically subscribe and snapshot the current revision under one lock.
     pub fn subscribe_with_revision(&self) -> (broadcast::Receiver<DaemonEvent>, u64) {
         let revision = self.lock_revision();
         (self.tx.subscribe(), *revision)
@@ -107,14 +96,15 @@ pub(crate) struct WeakEventBus {
 }
 
 impl WeakEventBus {
-    pub(crate) fn resubscribe_with_revision(&self) -> Option<(broadcast::Receiver<DaemonEvent>, u64)> {
+    pub(crate) fn resubscribe_with_revision(
+        &self,
+    ) -> Option<(broadcast::Receiver<DaemonEvent>, u64)> {
         let tx = self.tx.upgrade()?;
         let revision = self.revision.lock().unwrap_or_else(|p| p.into_inner());
         Some((tx.subscribe(), *revision))
     }
 }
 
-/// Bridges `engram-sync` pull events into [`VaultStore`] without coupling `engram-sync` to SQLite.
 pub struct VaultStoreIndexSink(pub Arc<VaultStore>);
 
 impl VaultIndexSink for VaultStoreIndexSink {
@@ -125,7 +115,10 @@ impl VaultIndexSink for VaultStoreIndexSink {
         for touch in changes {
             match touch {
                 CaptureTouch::Updated(rel) => changed.push(rel.clone()),
-                CaptureTouch::Deleted { rel_path, id: Some(id) } => {
+                CaptureTouch::Deleted {
+                    rel_path,
+                    id: Some(id),
+                } => {
                     removed.push(rel_path.clone());
                     if self.0.write(|idx| idx.delete_capture(id)).is_err() {
                         fallback_reindex = true;
@@ -152,41 +145,30 @@ pub(crate) struct VideoModelDownloadTracker {
 #[derive(Clone)]
 pub struct DaemonState {
     pub vault_root: PathBuf,
-    /// Unified vault file + lock + pooled SQLite store shared across HTTP routes, MCP, watcher, and sync.
     pub store: Arc<VaultStore>,
     pub vault_key: Arc<Mutex<Option<VaultKey>>>,
-    /// Serializes `sync_once` between the background loop and manual `POST /api/sync`.
     pub sync_lock: Arc<Mutex<()>>,
-    /// Reusable sync client holding a single HTTP/TLS connection pool and [`VaultStoreIndexSink`].
     pub sync_engine: Arc<SyncEngine>,
     pub enrich_slots: Arc<Semaphore>,
     pub events: EventBus,
-    /// Signaled on graceful daemon shutdown (`SIGINT`/`SIGTERM`) to close open SSE streams.
     pub shutdown: Arc<watch::Sender<bool>>,
-    /// Semantic embedder, set once loaded in the background.
     pub semantic: Arc<OnceLock<Arc<SemanticEngine>>>,
-    /// Routes saved captures in the background; hot-swapped when Settings change `[decisions]`.
     pub decisions: Arc<std::sync::RwLock<Arc<dyn DecisionEngine>>>,
     pub decision_slots: Arc<Semaphore>,
-    /// Local harnesses for Ask and handoffs.
     pub agent_bridge: Arc<AgentBridge>,
-    /// Serializes read-modify-write cycles of `engram.toml` made through the API.
     pub config_lock: Arc<Mutex<()>>,
     pub secrets: SecretStore,
     pub(crate) auto_group_gate: Arc<std::sync::Mutex<AutoGroupGate>>,
     harness_home: Option<PathBuf>,
     pub(crate) mcp_sessions: Arc<std::sync::Mutex<McpSessions>>,
-    /// Tracks explicit user-triggered Cohere Transcribe 2 downloads started from Settings.
     pub(crate) video_download: Arc<std::sync::Mutex<VideoModelDownloadTracker>>,
-    /// Binary & ASR cache search overrides (default on host; isolated in tests).
     pub(crate) video_tools: engram_mcp::video::VideoToolConfig,
 }
 
 impl DaemonState {
     pub fn new(vault_root: PathBuf, vault_key: Option<VaultKey>) -> Self {
-        let store = Arc::new(
-            VaultStore::open(&vault_root).expect("open vault store for daemon state"),
-        );
+        let store =
+            Arc::new(VaultStore::open(&vault_root).expect("open vault store for daemon state"));
         Self::with_store(vault_root, store, vault_key)
     }
 
@@ -210,7 +192,9 @@ impl DaemonState {
             events: EventBus::new(),
             shutdown: Arc::new(shutdown_tx),
             semantic: Arc::new(OnceLock::new()),
-            decisions: Arc::new(std::sync::RwLock::new(Self::configured_decisions(&vault_root))),
+            decisions: Arc::new(std::sync::RwLock::new(Self::configured_decisions(
+                &vault_root,
+            ))),
             decision_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_DECISIONS)),
             agent_bridge: Arc::new(Self::configured_bridge(&vault_root, None)),
             config_lock: Arc::new(Mutex::new(())),
@@ -226,7 +210,10 @@ impl DaemonState {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_video_tools(mut self, video_tools: engram_mcp::video::VideoToolConfig) -> Self {
+    pub(crate) fn with_video_tools(
+        mut self,
+        video_tools: engram_mcp::video::VideoToolConfig,
+    ) -> Self {
         self.video_tools = video_tools;
         self
     }
@@ -240,20 +227,29 @@ impl DaemonState {
     }
 
     pub(crate) fn set_video_download_stage(&self, stage: impl Into<String>) {
-        let mut guard = self.video_download.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self
+            .video_download
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if guard.state.status == "downloading" {
             guard.state.stage = Some(stage.into());
         }
     }
 
     pub(crate) fn finish_video_download(&self, next: VideoModelDownloadState) {
-        let mut guard = self.video_download.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self
+            .video_download
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         guard.state = next;
         guard.cancel_tx = None;
     }
 
     pub(crate) fn cancel_video_download(&self) -> bool {
-        let mut guard = self.video_download.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self
+            .video_download
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let had = guard.cancel_tx.is_some();
         if let Some(tx) = guard.cancel_tx.take() {
             let _ = tx.send(true);
@@ -314,7 +310,10 @@ impl DaemonState {
     }
 
     pub fn decisions(&self) -> Arc<dyn DecisionEngine> {
-        self.decisions.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.decisions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn set_decisions(&self, engine: Arc<dyn DecisionEngine>) {
@@ -325,14 +324,15 @@ impl DaemonState {
         self.semantic.get().cloned()
     }
 
-    /// Load the configured embedder off async workers, then backfill missing/stale vectors via `BrainPool`.
     pub fn init_semantic(&self) {
         let state = self.clone();
         tokio::spawn(async move {
             let Ok((_paths, cfg)) = load_or_init_config(&state.vault_root) else {
                 return;
             };
-            let loaded = tokio::task::spawn_blocking(move || SemanticEngine::from_config(&cfg.embeddings)).await;
+            let loaded =
+                tokio::task::spawn_blocking(move || SemanticEngine::from_config(&cfg.embeddings))
+                    .await;
             let Ok(Some(engine)) = loaded else {
                 tracing::info!("semantic search disabled; using lexical + fuzzy search");
                 return;
@@ -372,10 +372,15 @@ impl DaemonState {
         let model = engine.model_id().to_string();
         let floor = engine.auto_link_floor();
         let target = id.clone();
-        let result = tokio::task::spawn_blocking(move || store.apply_auto_links(&target, &model, floor)).await;
+        let result =
+            tokio::task::spawn_blocking(move || store.apply_auto_links(&target, &model, floor))
+                .await;
         match result {
             Ok(Ok(Some(item))) => {
-                tracing::debug!("auto-linked {id} ({} link(s))", item.frontmatter.links.len());
+                tracing::debug!(
+                    "auto-linked {id} ({} link(s))",
+                    item.frontmatter.links.len()
+                );
                 self.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id));
             }
             Ok(Ok(None)) => {}
@@ -427,7 +432,10 @@ impl DaemonState {
                         "background enrichment of {id}: {:?}",
                         item.frontmatter.enrichment_status
                     );
-                    state.emit(DaemonEventKind::CaptureEnriched, Some(item.frontmatter.id.clone()));
+                    state.emit(
+                        DaemonEventKind::CaptureEnriched,
+                        Some(item.frontmatter.id.clone()),
+                    );
                     state.spawn_decisions(item.frontmatter.id);
                 }
                 Ok(None) => tracing::debug!("capture {id} was deleted before enrichment finished"),
@@ -445,12 +453,23 @@ impl DaemonState {
             match state.run_decisions(&id).await {
                 Ok(Some((item, changed))) => {
                     if changed {
-                        tracing::debug!("decisions ({}) updated {id}", state.decisions().provider_name());
-                        state.emit(DaemonEventKind::CaptureUpdated, Some(item.frontmatter.id.clone()));
+                        tracing::debug!(
+                            "decisions ({}) updated {id}",
+                            state.decisions().provider_name()
+                        );
+                        state.emit(
+                            DaemonEventKind::CaptureUpdated,
+                            Some(item.frontmatter.id.clone()),
+                        );
                         if let Some(engine) = state.semantic()
-                            && let Err(e) = engine.embed_capture_pool(state.store.pool(), &item.frontmatter.id).await
+                            && let Err(e) = engine
+                                .embed_capture_pool(state.store.pool(), &item.frontmatter.id)
+                                .await
                         {
-                            tracing::debug!("could not re-embed {} after decisions: {e:#}", item.frontmatter.id);
+                            tracing::debug!(
+                                "could not re-embed {} after decisions: {e:#}",
+                                item.frontmatter.id
+                            );
                         }
                     }
                     state.spawn_auto_group_if_ready(item.frontmatter.space);
@@ -471,17 +490,15 @@ impl DaemonState {
                 Err(e) => tracing::debug!("could not embed capture {id} before decisions: {e:#}"),
             }
         }
-        let neighbors = semantic.as_ref().map(|e| (e.model_id(), e.auto_link_floor()));
+        let neighbors = semantic
+            .as_ref()
+            .map(|e| (e.model_id(), e.auto_link_floor()));
         let engine = self.decisions();
         self.store
             .analyze_capture(&cfg, engine.as_ref(), neighbors, id)
             .await
     }
 }
-
-// ----------------------------------------------------------------------------
-// Structured Error Envelope
-// ----------------------------------------------------------------------------
 
 /// HTTP API error returning `{ "code": "<machine_code>", "error": "<message>" }`.
 #[derive(Debug)]
@@ -576,7 +593,9 @@ impl From<BridgeError> for ApiError {
             | BridgeError::NotInstalled(_)
             | BridgeError::Unsupported { .. }
             | BridgeError::InvalidUrl(_) => StatusCode::BAD_REQUEST,
-            BridgeError::NoHarness(_) | BridgeError::T3NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
+            BridgeError::NoHarness(_) | BridgeError::T3NotConfigured => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             BridgeError::Upstream(_) => StatusCode::BAD_GATEWAY,
         };
         ApiError::new(status, e.to_string())
@@ -592,16 +611,19 @@ pub(crate) async fn lock_vault_config(vault_root: &Path) -> Result<ConfigFileLoc
         .context("config lock task failed")?
 }
 
-// ----------------------------------------------------------------------------
-// Loopback & Origin Security Guards
-// ----------------------------------------------------------------------------
-
 pub(crate) fn is_loopback_host_header(headers: &HeaderMap) -> bool {
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(str::trim) else {
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
         return false;
     };
     let bare = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().map(|h| format!("[{h}]")).unwrap_or_default()
+        rest.split(']')
+            .next()
+            .map(|h| format!("[{h}]"))
+            .unwrap_or_default()
     } else {
         host.split(':').next().unwrap_or(host).to_string()
     };
@@ -629,7 +651,10 @@ pub(crate) async fn require_safe_origin(req: Request, next: Next) -> Result<Resp
     Ok(next.run(req).await)
 }
 
-pub(crate) async fn require_localhost_and_origin(req: Request, next: Next) -> Result<Response, StatusCode> {
+pub(crate) async fn require_localhost_and_origin(
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
     if !is_loopback_host_header(req.headers()) || !is_loopback_origin_header(req.headers()) {
         return Err(StatusCode::FORBIDDEN);
     }

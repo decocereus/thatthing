@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Dev-only offscreen PNG snapshot renderer triggered when `ENGRAM_DEV_SNAPSHOT_DIR` is set.
-/// Renders key SwiftUI surfaces completely offscreen (no windows shown, no Desktop Space needed,
-/// no daemon or Keychain touched) so automated verification and agents can visually inspect real
-/// rendered pixels even when Desktop 3 is offscreen.
 @MainActor
 enum UISnapshotRenderer {
     static func renderAll(to directoryPath: String) throws {
@@ -16,7 +12,6 @@ enum UISnapshotRenderer {
         let client = DaemonClient(baseURLString: "http://127.0.0.1:9")
         let app = AppModel(client: client)
 
-        // 1. Quick Capture with YouTube video link card (dark & light)
         let youtubeModel = CaptureModel(client: client)
         youtubeModel.link = CaptureLinkCard(
             url: "https://www.youtube.com/watch?v=O_zcc6Xl12g",
@@ -47,7 +42,6 @@ enum UISnapshotRenderer {
             to: dir.appendingPathComponent("capture-youtube-light.png")
         )
 
-        // 2. Quick Capture with link loading skeleton + remove button
         let loadingModel = CaptureModel(client: client)
         loadingModel.link = CaptureLinkCard(
             url: "https://draw.decocereus.com/",
@@ -65,7 +59,6 @@ enum UISnapshotRenderer {
             to: dir.appendingPathComponent("capture-loading-dark.png")
         )
 
-        // 3. Quick Capture with screenshot card + highlight quote + remove buttons
         let richModel = CaptureModel(client: client)
         richModel.text = "Key takeaway to review with agents"
         let sampleImage = makeSampleThumbnailPNG()
@@ -86,7 +79,6 @@ enum UISnapshotRenderer {
             to: dir.appendingPathComponent("capture-image-and-quote-dark.png")
         )
 
-        // 4. Save-and-Ask handoff view
         let askModel = CaptureModel(client: client)
         askModel.enterAskView(spaceSlug: "building", captureID: "01SNAPSHOT")
         try writeSnapshot(
@@ -97,7 +89,6 @@ enum UISnapshotRenderer {
             to: dir.appendingPathComponent("capture-ask-after-dark.png")
         )
 
-        // 5. Settings -> Capture pane
         app.settingsPane = .capture
         try writeSnapshot(
             SettingsView(app: app, client: client),
@@ -107,7 +98,6 @@ enum UISnapshotRenderer {
             to: dir.appendingPathComponent("settings-capture-dark.png")
         )
 
-        // 6. Video transcription Settings — reusing on-disk model vs explicit download confirmation
         if let reuseSettings = decodedSettings(
             #"{"decisions":{"provider":"auto","link_threshold":0.72},"active_decisions_provider":"local","agent_bridge":{},"sync":{"enabled":false,"token_in_keychain":false},"video_transcription":{"enabled":true,"provider":"auto"},"video_transcription_status":{"apple_silicon":true,"detected_models":[{"engine":"cohere-mlx","name":"Cohere Transcribe 2 (8-bit MLX)","path":"/Users/demo/.cache/huggingface/hub/cohere","source":"HuggingFace cache","size_bytes":2410000000,"runtime_ready":true},{"engine":"whisper-cli","name":"Whisper Large v3 Turbo (q5_0)","path":"/Users/demo/models/ggml-large-v3-turbo-q5_0.bin","source":"Dex Editor","size_bytes":547000000,"runtime_ready":true}],"active_engine":"cohere-mlx","ready":true,"cohere_model_present":true,"cohere_runtime_ready":true,"cohere_model_id":"mlx-community/cohere-transcribe-2.0-8bit","cohere_download_size_gb":2.4,"missing_tools":[],"download":{"status":"idle"}}}"#
         ) {
@@ -185,18 +175,20 @@ enum UISnapshotRenderer {
         host.layoutSubtreeIfNeeded()
 
         let scale: CGFloat = 2.0
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: Int(size.width * scale),
-            pixelsHigh: Int(size.height * scale),
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
+        guard
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(size.width * scale),
+                pixelsHigh: Int(size.height * scale),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )
+        else {
             throw NSError(domain: "UISnapshotRenderer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate bitmap"])
         }
         rep.size = size

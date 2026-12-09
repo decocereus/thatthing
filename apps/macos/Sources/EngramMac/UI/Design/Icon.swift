@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// The design's line icons: 16-unit SVG paths stroked at 1.4 with round caps,
-/// copied from `P` in docs/design/explorations/kit/kit.js.
 enum Icon: String {
     case note, article, video, image, up, link, edit, chev, plus, settings, library, grip, right, left, check, close, arrowUpRight, globe
 
@@ -47,7 +45,6 @@ struct IconView: View {
     }
 }
 
-/// A tiny SVG path parser: M L H V C A Z, absolute and relative. Arcs are flattened.
 struct SVGPathShape: Shape {
     let d: String
     var viewBox: CGFloat = 16
@@ -96,31 +93,48 @@ struct SVGPathShape: Shape {
                 var p = CGPoint(x: num(), y: num())
                 if rel { p = p + cur }
                 path.move(to: p)
-                cur = p; start = p
+                cur = p
+                start = p
                 cmd = rel ? "l" : "L"
             case "L":
                 var p = CGPoint(x: num(), y: num())
                 if rel { p = p + cur }
-                path.addLine(to: p); cur = p
+                path.addLine(to: p)
+                cur = p
             case "H":
-                var x = num(); if rel { x += cur.x }
-                cur = CGPoint(x: x, y: cur.y); path.addLine(to: cur)
+                var x = num()
+                if rel { x += cur.x }
+                cur = CGPoint(x: x, y: cur.y)
+                path.addLine(to: cur)
             case "V":
-                var y = num(); if rel { y += cur.y }
-                cur = CGPoint(x: cur.x, y: y); path.addLine(to: cur)
+                var y = num()
+                if rel { y += cur.y }
+                cur = CGPoint(x: cur.x, y: y)
+                path.addLine(to: cur)
             case "C":
-                var c1 = CGPoint(x: num(), y: num()), c2 = CGPoint(x: num(), y: num()), p = CGPoint(x: num(), y: num())
-                if rel { c1 = c1 + cur; c2 = c2 + cur; p = p + cur }
-                path.addCurve(to: p, control1: c1, control2: c2); cur = p
+                var c1 = CGPoint(x: num(), y: num())
+                var c2 = CGPoint(x: num(), y: num())
+                var p = CGPoint(x: num(), y: num())
+                if rel {
+                    c1 = c1 + cur
+                    c2 = c2 + cur
+                    p = p + cur
+                }
+                path.addCurve(to: p, control1: c1, control2: c2)
+                cur = p
             case "A":
-                let r = num(); _ = num(); _ = num()
-                let large = num() != 0, sweep = num() != 0
+                let r = num()
+                _ = num()
+                _ = num()
+                let large = num() != 0
+                let sweep = num() != 0
                 var p = CGPoint(x: num(), y: num())
                 if rel { p = p + cur }
                 addArc(&path, from: cur, to: p, r: r, large: large, sweep: sweep)
                 cur = p
             case "Z":
-                path.closeSubpath(); cur = start
+                path.closeSubpath()
+                cur = start
                 while hasNumber() { tokens = tokens.dropFirst() }
                 continue
             default:
@@ -131,7 +145,8 @@ struct SVGPathShape: Shape {
     }
 
     private static func addArc(_ path: inout Path, from p1: CGPoint, to p2: CGPoint, r rIn: CGFloat, large: Bool, sweep: Bool) {
-        let x1p = (p1.x - p2.x) / 2, y1p = (p1.y - p2.y) / 2
+        let x1p = (p1.x - p2.x) / 2
+        let y1p = (p1.y - p2.y) / 2
         var r = abs(rIn)
         let lambda = (x1p * x1p + y1p * y1p) / (r * r)
         if lambda > 1 { r *= sqrt(lambda) }
@@ -139,7 +154,8 @@ struct SVGPathShape: Shape {
         let den = x1p * x1p + y1p * y1p
         var coef = den == 0 ? 0 : sqrt(max(0, num / den))
         if large == sweep { coef = -coef }
-        let cxp = coef * y1p, cyp = -coef * x1p
+        let cxp = coef * y1p
+        let cyp = -coef * x1p
         let c = CGPoint(x: cxp + (p1.x + p2.x) / 2, y: cyp + (p1.y + p2.y) / 2)
         let a1 = atan2((y1p - cyp) / r, (x1p - cxp) / r)
         var da = atan2((-y1p - cyp) / r, (-x1p - cxp) / r) - a1
@@ -152,7 +168,10 @@ struct SVGPathShape: Shape {
         }
     }
 
-    private enum Token { case command(Character), number(CGFloat) }
+    private enum Token {
+        case command(Character)
+        case number(CGFloat)
+    }
 
     private static func tokenize(_ d: String) -> [Token] {
         var out: [Token] = []
@@ -163,9 +182,15 @@ struct SVGPathShape: Shape {
         }
         for ch in d {
             if ch.isLetter {
-                flush(); out.append(.command(ch))
+                flush()
+                out.append(.command(ch))
             } else if ch == "-" {
-                if let last = buf.last, last == "e" { buf.append(ch) } else { flush(); buf = "-" }
+                if let last = buf.last, last == "e" {
+                    buf.append(ch)
+                } else {
+                    flush()
+                    buf = "-"
+                }
             } else if ch == "." {
                 if buf.contains(".") { flush() }
                 buf.append(ch)

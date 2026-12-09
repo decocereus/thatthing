@@ -1,7 +1,3 @@
-//! Best-effort URL enrichment: YouTube (oEmbed + player response + captions),
-//! X / Twitter (fxtwitter, including long-form X Articles), and generic web pages
-//! (meta tags + a small pure-Rust readability pass). Never fails a capture.
-
 use engram_core::{collapse_whitespace, count_words, extract_domain, first_sentences};
 use engram_protocol::CaptureType;
 use serde_json::Value;
@@ -32,8 +28,6 @@ fn shared_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-/// Reject non-HTTP(S) schemes and cloud metadata hosts. Loopback stays allowed so local mock
-/// servers and dev fixtures work.
 fn is_safe_enrich_url(parsed: &Url) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
@@ -41,7 +35,9 @@ fn is_safe_enrich_url(parsed: &Url) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let h = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     !matches!(
         h.as_str(),
         "169.254.169.254" | "169.254.170.2" | "metadata.google.internal" | "fd00:ec2::254"
@@ -62,9 +58,7 @@ pub struct EnrichedContent {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EnrichOptions {
-    /// Per-request timeout.
     pub timeout: Duration,
-    /// Fetch heavy extras (YouTube captions). Previews turn this off.
     pub deep: bool,
 }
 
@@ -77,12 +71,10 @@ impl Default for EnrichOptions {
     }
 }
 
-/// Full enrichment used when saving a capture.
 pub async fn enrich_url(raw_url: &str, capture_type: &CaptureType) -> EnrichedContent {
     enrich_url_with(raw_url, capture_type, EnrichOptions::default()).await
 }
 
-/// Lightweight enrichment for the capture sheet's link preview (no captions, short timeout).
 pub async fn preview_url(raw_url: &str, capture_type: &CaptureType) -> EnrichedContent {
     enrich_url_with(
         raw_url,
@@ -135,24 +127,23 @@ pub async fn enrich_url_with(
 }
 
 fn is_x_host(host: &str) -> bool {
-    host == "x.com" || host.ends_with(".x.com") || host == "twitter.com" || host.ends_with(".twitter.com")
+    host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com")
 }
 
 fn is_youtube_host(host: &str) -> bool {
     host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be"
 }
 
-// ============================================================================
-// YouTube
-// ============================================================================
-
-/// Extract the video ID only when the URL actually belongs to a YouTube host.
 pub fn is_youtube_url(url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
-    is_youtube_host(&host).then(|| youtube_video_id(url)).flatten()
+    is_youtube_host(&host)
+        .then(|| youtube_video_id(url))
+        .flatten()
 }
 
-/// Extract the 11-char video ID from watch / youtu.be / shorts / embed / live URLs.
 pub fn youtube_video_id(url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
     let segs: Vec<&str> = url
@@ -171,7 +162,9 @@ pub fn youtube_video_id(url: &Url) -> Option<String> {
     }?;
     let valid = !id.is_empty()
         && id.len() <= 16
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     valid.then_some(id)
 }
 
@@ -199,7 +192,10 @@ async fn enrich_youtube(
             fetch_youtube_watch_page(client, video_id.as_deref(), opts.timeout),
         )
     } else {
-        (fetch_youtube_oembed(client, &canonical, opts.timeout).await, None)
+        (
+            fetch_youtube_oembed(client, &canonical, opts.timeout).await,
+            None,
+        )
     };
     let (player, api_key) = watch.unwrap_or_default();
 
@@ -231,7 +227,11 @@ async fn enrich_youtube(
     ))
 }
 
-async fn fetch_youtube_oembed(client: &reqwest::Client, canonical: &str, timeout: Duration) -> Option<YouTubeOembed> {
+async fn fetch_youtube_oembed(
+    client: &reqwest::Client,
+    canonical: &str,
+    timeout: Duration,
+) -> Option<YouTubeOembed> {
     let encoded: String = url::form_urlencoded::byte_serialize(canonical.as_bytes()).collect();
     let api_url = format!("https://www.youtube.com/oembed?url={encoded}&format=json");
     let resp = client.get(&api_url).timeout(timeout).send().await.ok()?;
@@ -246,7 +246,6 @@ async fn fetch_youtube_oembed(client: &reqwest::Client, canonical: &str, timeout
     })
 }
 
-/// Fetch the watch page; returns its player response and the page's InnerTube API key.
 async fn fetch_youtube_watch_page(
     client: &reqwest::Client,
     video_id: Option<&str>,
@@ -290,7 +289,9 @@ async fn fetch_innertube_player(
         "videoId": video_id
     });
     let resp = client
-        .post(format!("https://www.youtube.com/youtubei/v1/player?key={key}"))
+        .post(format!(
+            "https://www.youtube.com/youtubei/v1/player?key={key}"
+        ))
         .timeout(timeout)
         .header("Accept-Language", ACCEPT_LANGUAGE)
         .json(&body)
@@ -303,22 +304,24 @@ async fn fetch_innertube_player(
     resp.json().await.ok()
 }
 
-/// Pull the `ytInitialPlayerResponse = {...};` JSON out of a watch page.
 pub fn extract_player_response(html: &str) -> Option<Value> {
-    for marker in ["ytInitialPlayerResponse = ", "ytInitialPlayerResponse=", "var ytInitialPlayerResponse = "] {
+    for marker in [
+        "ytInitialPlayerResponse = ",
+        "ytInitialPlayerResponse=",
+        "var ytInitialPlayerResponse = ",
+    ] {
         if let Some(pos) = html.find(marker) {
             let after = &html[pos + marker.len()..];
-            if let Some(obj) = extract_balanced_json(after) {
-                if let Ok(v) = serde_json::from_str::<Value>(obj) {
-                    return Some(v);
-                }
+            if let Some(obj) = extract_balanced_json(after)
+                && let Ok(v) = serde_json::from_str::<Value>(obj)
+            {
+                return Some(v);
             }
         }
     }
     None
 }
 
-/// Return the leading `{...}` JSON object of `s`, respecting strings and escapes.
 fn extract_balanced_json(s: &str) -> Option<&str> {
     let start = s.find('{')?;
     if !s[..start].trim().is_empty() {
@@ -361,9 +364,10 @@ pub struct CaptionTrack {
     pub is_asr: bool,
 }
 
-/// Pick the best caption track for `preferred_lang` (manual before ASR), falling back to
-/// manual `en`/`en-*`, then English ASR, then the first track.
-pub fn pick_caption_track_for_lang(player: &Value, preferred_lang: Option<&str>) -> Option<CaptionTrack> {
+pub fn pick_caption_track_for_lang(
+    player: &Value,
+    preferred_lang: Option<&str>,
+) -> Option<CaptionTrack> {
     let tracks = player
         .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")?
         .as_array()?;
@@ -386,14 +390,13 @@ pub fn pick_caption_track_for_lang(player: &Value, preferred_lang: Option<&str>)
         let w = wanted.to_ascii_lowercase();
         lc == w || lc.starts_with(&format!("{w}-"))
     };
-    if let Some(wanted) = preferred_lang.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(found) = parsed
+    if let Some(wanted) = preferred_lang.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = parsed
             .iter()
             .find(|t| matches_lang(t, wanted) && !t.is_asr)
             .or_else(|| parsed.iter().find(|t| matches_lang(t, wanted)))
-        {
-            return Some(found.clone());
-        }
+    {
+        return Some(found.clone());
     }
     parsed
         .iter()
@@ -435,13 +438,15 @@ async fn fetch_youtube_captions_inner(
     timeout: Duration,
 ) -> CaptionFetch {
     let is_playable = |p: &Value| {
-        p.pointer("/playabilityStatus/status").and_then(|v| v.as_str()) == Some("OK")
+        p.pointer("/playabilityStatus/status")
+            .and_then(|v| v.as_str())
+            == Some("OK")
     };
     if let Some(track) = watch_player.and_then(|p| pick_caption_track_for_lang(p, preferred_lang)) {
-        if !track.base_url.contains("exp=xpe") {
-            if let Some(segs) = fetch_caption_segments(client, &track, timeout).await {
-                return CaptionFetch::Found(track, segs);
-            }
+        if !track.base_url.contains("exp=xpe")
+            && let Some(segs) = fetch_caption_segments(client, &track, timeout).await
+        {
+            return CaptionFetch::Found(track, segs);
         }
     } else if watch_player.is_some_and(is_playable) {
         return CaptionFetch::NoCaptions;
@@ -463,8 +468,6 @@ async fn fetch_youtube_captions_inner(
     }
 }
 
-/// Pure-Rust on-demand YouTube caption fetch (zero external dependencies).
-/// Distinguishes captions found, video confirmed playable with no captions, and fetch failure.
 pub async fn fetch_youtube_captions_on_demand(
     raw_url: &str,
     preferred_lang: Option<&str>,
@@ -510,7 +513,6 @@ pub async fn fetch_youtube_captions_on_demand(
     }
 }
 
-/// Caption URLs to try for a track: json3 first, then the default XML format.
 pub fn caption_urls(base_url: &str) -> Vec<String> {
     if let Ok(mut parsed) = Url::parse(base_url) {
         let kept: Vec<(String, String)> = parsed
@@ -574,7 +576,6 @@ pub struct CaptionSegment {
     pub text: String,
 }
 
-/// Parse either json3 or XML (`<text start dur>` / srv3 `<p t d>`) caption payloads.
 pub fn parse_captions(raw: &str) -> Vec<CaptionSegment> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('{') {
@@ -620,7 +621,9 @@ pub fn parse_caption_xml(raw: &str) -> Vec<CaptionSegment> {
             };
             let Some(start_ms) = start_ms else { continue };
             // YouTube double-encodes entities (`&amp;#39;`), so decode twice.
-            let text = strip_tags(&decode_html_entities(&decode_html_entities(&strip_tags(&inner))));
+            let text = strip_tags(&decode_html_entities(&decode_html_entities(&strip_tags(
+                &inner,
+            ))));
             let text = collapse_whitespace(&text);
             if !text.is_empty() {
                 out.push(CaptionSegment { start_ms, text });
@@ -640,14 +643,14 @@ fn format_timestamp(ms: u64) -> String {
     }
 }
 
-/// Group caption segments into ~30s `[mm:ss] ...` paragraphs, capped at `max_chars`.
-/// Returns `(formatted, truncated)`.
 pub fn format_transcript_checked(segments: &[CaptionSegment], max_chars: usize) -> (String, bool) {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current: Option<(u64, String)> = None;
     for seg in segments {
         match current.as_mut() {
-            Some((start, text)) if seg.start_ms.saturating_sub(*start) < TRANSCRIPT_PARAGRAPH_MS => {
+            Some((start, text))
+                if seg.start_ms.saturating_sub(*start) < TRANSCRIPT_PARAGRAPH_MS =>
+            {
                 // ASR captions often repeat the tail of the previous segment.
                 if !text.ends_with(&seg.text) {
                     text.push(' ');
@@ -691,7 +694,6 @@ pub fn format_transcript_checked(segments: &[CaptionSegment], max_chars: usize) 
     (out, truncated)
 }
 
-/// Group caption segments into ~30s `[mm:ss] ...` paragraphs, capped at `max_chars`.
 pub fn format_transcript(segments: &[CaptionSegment], max_chars: usize) -> String {
     format_transcript_checked(segments, max_chars).0
 }
@@ -699,7 +701,8 @@ pub fn format_transcript(segments: &[CaptionSegment], max_chars: usize) -> Strin
 fn clean_youtube_description(desc: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for line in desc.lines().map(str::trim) {
-        let is_bare_link = (line.starts_with("http://") || line.starts_with("https://")) && !line.contains(' ');
+        let is_bare_link =
+            (line.starts_with("http://") || line.starts_with("https://")) && !line.contains(' ');
         let is_hashtags = !line.is_empty() && line.split_whitespace().all(|w| w.starts_with('#'));
         if is_bare_link || is_hashtags {
             continue;
@@ -717,7 +720,6 @@ fn clean_youtube_description(desc: &str) -> String {
     }
 }
 
-/// Summary from the prose lines of a text (ignoring links, timestamps, hashtags).
 fn prose_summary(text: &str) -> Option<String> {
     let prose: Vec<&str> = text
         .lines()
@@ -727,12 +729,15 @@ fn prose_summary(text: &str) -> Option<String> {
     if prose.is_empty() {
         return None;
     }
-    // Description lines often lack punctuation; treat each as its own sentence.
     let sentences: Vec<String> = prose
         .iter()
         .map(|l| {
             let l = collapse_whitespace(l);
-            if l.ends_with(['.', '!', '?', '…', ':', '"', '”']) { l } else { format!("{l}.") }
+            if l.ends_with(['.', '!', '?', '…', ':', '"', '”']) {
+                l
+            } else {
+                format!("{l}.")
+            }
         })
         .collect();
     Some(first_sentences(&sentences.join(" "), 2, 280))
@@ -753,16 +758,20 @@ fn build_youtube_content(
         .or_else(|| details.and_then(|d| json_str(d, "/author")));
     let duration_secs = details
         .and_then(|d| d.get("lengthSeconds"))
-        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        })
         .filter(|d| *d > 0);
     let description = details
         .and_then(|d| d.get("shortDescription"))
         .and_then(|v| v.as_str())
         .map(clean_youtube_description)
         .filter(|d| !d.is_empty());
-    let thumbnail_url = oembed.thumbnail_url.or_else(|| {
-        video_id.map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
-    });
+    let thumbnail_url = oembed
+        .thumbnail_url
+        .or_else(|| video_id.map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
 
     let mut sections: Vec<String> = Vec::new();
     match (&title, &author) {
@@ -777,20 +786,17 @@ fn build_youtube_content(
         sections.push(format!("## Transcript\n\n{t}"));
     }
 
-    let summary = description
-        .as_deref()
-        .and_then(prose_summary)
-        .or_else(|| {
-            transcript.and_then(|t| {
-                let text: String = t
-                    .lines()
-                    .map(|l| l.split_once("] ").map(|(_, rest)| rest).unwrap_or(l))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let text = collapse_whitespace(&text);
-                (!text.is_empty()).then(|| first_sentences(&text, 2, 280))
-            })
-        });
+    let summary = description.as_deref().and_then(prose_summary).or_else(|| {
+        transcript.and_then(|t| {
+            let text: String = t
+                .lines()
+                .map(|l| l.split_once("] ").map(|(_, rest)| rest).unwrap_or(l))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = collapse_whitespace(&text);
+            (!text.is_empty()).then(|| first_sentences(&text, 2, 280))
+        })
+    });
 
     EnrichedContent {
         title,
@@ -804,19 +810,22 @@ fn build_youtube_content(
     }
 }
 
-// ============================================================================
-// X / Twitter (via api.fxtwitter.com)
-// ============================================================================
-
-async fn enrich_x_status(client: &reqwest::Client, parsed: &Url, timeout: Duration) -> Option<EnrichedContent> {
-    // Expect paths like /<user>/status/<id> or /i/web/status/<id>
+async fn enrich_x_status(
+    client: &reqwest::Client,
+    parsed: &Url,
+    timeout: Duration,
+) -> Option<EnrichedContent> {
     let segs: Vec<&str> = parsed
         .path_segments()
         .map(|s| s.filter(|p| !p.is_empty()).collect())
         .unwrap_or_default();
     let status_idx = segs.iter().position(|&s| s == "status")?;
     let status_id = *segs.get(status_idx + 1)?;
-    let user = if status_idx >= 1 { segs[status_idx - 1] } else { "i" };
+    let user = if status_idx >= 1 {
+        segs[status_idx - 1]
+    } else {
+        "i"
+    };
 
     let api_url = format!("https://api.fxtwitter.com/{user}/status/{status_id}");
     debug!("enriching X status via {api_url}");
@@ -828,11 +837,11 @@ async fn enrich_x_status(client: &reqwest::Client, parsed: &Url, timeout: Durati
     enrich_from_fxtwitter(&json, user)
 }
 
-/// Turn an fxtwitter `/status` response into enriched content (pure; used by tests).
 pub fn enrich_from_fxtwitter(json: &Value, fallback_user: &str) -> Option<EnrichedContent> {
     let tweet = json.get("tweet")?;
     let author_name = json_str(tweet, "/author/name").unwrap_or_default();
-    let screen_name = json_str(tweet, "/author/screen_name").unwrap_or_else(|| fallback_user.to_string());
+    let screen_name =
+        json_str(tweet, "/author/screen_name").unwrap_or_else(|| fallback_user.to_string());
     let author = if author_name.is_empty() {
         format!("@{screen_name}")
     } else {
@@ -840,7 +849,6 @@ pub fn enrich_from_fxtwitter(json: &Value, fallback_user: &str) -> Option<Enrich
     };
     let avatar = json_str(tweet, "/author/avatar_url");
 
-    // Long-form X Article
     if let Some(article) = tweet.get("article").filter(|v| v.is_object()) {
         let title = json_str(article, "/title");
         let rendered = article
@@ -895,7 +903,13 @@ pub fn enrich_from_fxtwitter(json: &Value, fallback_user: &str) -> Option<Enrich
             parts.push(
                 quote_lines
                     .iter()
-                    .map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") })
+                    .map(|l| {
+                        if l.is_empty() {
+                            ">".to_string()
+                        } else {
+                            format!("> {l}")
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
@@ -952,7 +966,10 @@ fn render_tweet_media(tweet: &Value) -> Vec<String> {
         for p in photos {
             if let Some(url) = json_str(p, "/url") {
                 let alt = json_str(p, "/altText").unwrap_or_default();
-                out.push(format!("![{}]({url})", alt.replace(['[', ']', '\n'], " ").trim()));
+                out.push(format!(
+                    "![{}]({url})",
+                    alt.replace(['[', ']', '\n'], " ").trim()
+                ));
             }
         }
     }
@@ -969,7 +986,6 @@ fn render_tweet_media(tweet: &Value) -> Vec<String> {
     out
 }
 
-/// Render DraftJS `content.blocks` (X Articles) into Markdown.
 pub fn render_draftjs_blocks(blocks: &[Value]) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut list_run: Vec<String> = Vec::new();
@@ -1033,10 +1049,6 @@ pub fn render_draftjs_blocks(blocks: &[Value]) -> String {
     out.join("\n\n")
 }
 
-// ============================================================================
-// Generic web pages (meta tags + readability)
-// ============================================================================
-
 async fn fetch_html_page(
     client: &reqwest::Client,
     raw_url: &str,
@@ -1077,22 +1089,17 @@ async fn enrich_generic_html(
     timeout: Duration,
 ) -> Option<EnrichedContent> {
     let (html, final_url) = fetch_html_page(client, raw_url, timeout).await?;
-    // Follow one `<meta http-equiv="refresh">` hop (static-site redirects).
-    if let Some(target) = meta_refresh_target(&html, &final_url) {
-        if target != final_url {
-            if let Some((hop_html, hop_url)) = fetch_html_page(client, &target, timeout).await {
-                if let Some(res) = enrich_from_html(&hop_html, &hop_url) {
-                    return Some(res);
-                }
-            }
-        }
+    if let Some(target) = meta_refresh_target(&html, &final_url)
+        && target != final_url
+        && let Some((hop_html, hop_url)) = fetch_html_page(client, &target, timeout).await
+        && let Some(res) = enrich_from_html(&hop_html, &hop_url)
+    {
+        return Some(res);
     }
     enrich_from_html(&html, &final_url)
 }
 
-/// Target of a `<meta http-equiv="refresh" content="0; url=...">` tag, resolved against `base`.
 pub fn meta_refresh_target(html: &str, base: &str) -> Option<String> {
-    // Redirect stubs are tiny; skip the scan for real pages.
     let mut end = html.len().min(16 * 1024);
     while !html.is_char_boundary(end) {
         end -= 1;
@@ -1105,19 +1112,21 @@ pub fn meta_refresh_target(html: &str, base: &str) -> Option<String> {
         let at = from + pos;
         let (tag, next) = parse_tag(head, at)?;
         from = next.max(at + 5);
-        let is_refresh = attr(&tag.attrs, "http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh"));
+        let is_refresh =
+            attr(&tag.attrs, "http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh"));
         if !is_refresh {
             continue;
         }
         let content = attr(&tag.attrs, "content")?;
         let idx = content.to_ascii_lowercase().find("url=")?;
-        let target = content[idx + 4..].trim().trim_matches(|c| c == '\'' || c == '"');
+        let target = content[idx + 4..]
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"');
         return resolve_url(base, target);
     }
     None
 }
 
-/// Read a response body as (lossy) UTF-8, stopping after `max_bytes`.
 async fn read_capped_text(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
     let mut buf: Vec<u8> = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
@@ -1133,7 +1142,6 @@ async fn read_capped_text(mut resp: reqwest::Response, max_bytes: usize) -> Opti
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Extract title/author/thumbnail/summary and a readable Markdown body from page HTML.
 pub fn enrich_from_html(html: &str, page_url: &str) -> Option<EnrichedContent> {
     let tokens = tokenize_html(html);
     let mut meta: Vec<(String, String)> = Vec::new();
@@ -1145,7 +1153,7 @@ pub fn enrich_from_html(html: &str, page_url: &str) -> Option<EnrichedContent> {
                     .or_else(|| attr(attrs, "name"))
                     .or_else(|| attr(attrs, "itemprop"));
                 if let (Some(k), Some(c)) = (key, attr(attrs, "content")) {
-                    let c = collapse_whitespace(&decode_html_entities(&c));
+                    let c = collapse_whitespace(&decode_html_entities(c));
                     if !c.is_empty() {
                         meta.push((k.to_ascii_lowercase(), c));
                     }
@@ -1166,19 +1174,32 @@ pub fn enrich_from_html(html: &str, page_url: &str) -> Option<EnrichedContent> {
     };
 
     let title = get_meta(&["og:title", "twitter:title"]).or(doc_title);
-    let author = get_meta(&["author", "article:author", "parsely-author", "sailthru.author"])
-        .filter(|a| !a.starts_with("http"))
-        .or_else(|| get_meta(&["twitter:creator"]).filter(|c| c.starts_with('@')));
-    let thumbnail_url = get_meta(&["og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"])
-        .and_then(|img| resolve_url(page_url, &img));
+    let author = get_meta(&[
+        "author",
+        "article:author",
+        "parsely-author",
+        "sailthru.author",
+    ])
+    .filter(|a| !a.starts_with("http"))
+    .or_else(|| get_meta(&["twitter:creator"]).filter(|c| c.starts_with('@')));
+    let thumbnail_url = get_meta(&[
+        "og:image",
+        "og:image:url",
+        "og:image:secure_url",
+        "twitter:image",
+        "twitter:image:src",
+    ])
+    .and_then(|img| resolve_url(page_url, &img));
     let description = get_meta(&["og:description", "description", "twitter:description"]);
 
     let mut markdown = extract_readable_markdown_from_tokens(&tokens, MAX_ARTICLE_CHARS);
-    // Drop a leading H1 that just repeats the page title.
-    if let (Some(t), Some(first)) = (&title, markdown.split("\n\n").next()) {
-        if first.trim_start_matches('#').trim().eq_ignore_ascii_case(t.trim()) {
-            markdown = markdown[first.len()..].trim_start().to_string();
-        }
+    if let (Some(t), Some(first)) = (&title, markdown.split("\n\n").next())
+        && first
+            .trim_start_matches('#')
+            .trim()
+            .eq_ignore_ascii_case(t.trim())
+    {
+        markdown = markdown[first.len()..].trim_start().to_string();
     }
     let words = count_words(&markdown);
     let is_article = words >= ARTICLE_MIN_WORDS;
@@ -1190,7 +1211,9 @@ pub fn enrich_from_html(html: &str, page_url: &str) -> Option<EnrichedContent> {
     let body = if is_article {
         Some(markdown)
     } else {
-        description.clone().or_else(|| (words >= 12).then_some(markdown))
+        description
+            .clone()
+            .or_else(|| (words >= 12).then_some(markdown))
     };
 
     if title.is_none() && body.is_none() && thumbnail_url.is_none() {
@@ -1213,16 +1236,64 @@ const VOID_TAGS: &[&str] = &[
     "track", "wbr",
 ];
 const SKIP_TAGS: &[&str] = &[
-    "nav", "footer", "header", "aside", "form", "button", "select", "dialog", "menu", "figcaption",
+    "nav",
+    "footer",
+    "header",
+    "aside",
+    "form",
+    "button",
+    "select",
+    "dialog",
+    "menu",
+    "figcaption",
 ];
 const BLOCK_TAGS: &[&str] = &[
-    "p", "div", "section", "article", "main", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul",
-    "ol", "blockquote", "pre", "table", "tr", "td", "th", "dd", "dt", "dl", "figure", "hr",
-    "br", "body",
+    "p",
+    "div",
+    "section",
+    "article",
+    "main",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "li",
+    "ul",
+    "ol",
+    "blockquote",
+    "pre",
+    "table",
+    "tr",
+    "td",
+    "th",
+    "dd",
+    "dt",
+    "dl",
+    "figure",
+    "hr",
+    "br",
+    "body",
 ];
 const NOISE_WORDS: &[&str] = &[
-    "share", "social", "newsletter", "related", "comment", "comments", "advert", "ad-", "ads",
-    "promo", "subscribe", "cookie", "sidebar", "breadcrumb", "popup", "modal", "byline-share",
+    "share",
+    "social",
+    "newsletter",
+    "related",
+    "comment",
+    "comments",
+    "advert",
+    "ad-",
+    "ads",
+    "promo",
+    "subscribe",
+    "cookie",
+    "sidebar",
+    "breadcrumb",
+    "popup",
+    "modal",
+    "byline-share",
 ];
 
 struct OpenEl {
@@ -1243,7 +1314,10 @@ fn is_noise_element(name: &str, attrs: &[(String, String)]) -> bool {
     if attr(attrs, "hidden").is_some() || attr(attrs, "aria-hidden") == Some("true") {
         return true;
     }
-    if !matches!(name, "div" | "section" | "ul" | "ol" | "figure" | "span" | "p") {
+    if !matches!(
+        name,
+        "div" | "section" | "ul" | "ol" | "figure" | "span" | "p"
+    ) {
         return false;
     }
     ["class", "id"]
@@ -1262,8 +1336,6 @@ fn is_noise_element(name: &str, attrs: &[(String, String)]) -> bool {
         })
 }
 
-/// Pick the token range for the main content: the largest `<article>`, else `<main>`, else `<body>`.
-/// The flag is true when the range is a semantic content element (article/main).
 fn content_range(tokens: &[HtmlToken]) -> (usize, usize, bool) {
     let text_len = |range: (usize, usize)| -> usize {
         tokens[range.0..range.1]
@@ -1304,11 +1376,10 @@ fn content_range(tokens: &[HtmlToken]) -> (usize, usize, bool) {
                 i += 1;
             }
         }
-        // Accept an <article>/<main> only if it carries real text.
-        if let Some((range, len)) = best {
-            if tag == "body" || len >= 400 {
-                return (range.0, range.1, tag != "body");
-            }
+        if let Some((range, len)) = best
+            && (tag == "body" || len >= 400)
+        {
+            return (range.0, range.1, tag != "body");
         }
     }
     (0, tokens.len(), false)
@@ -1325,9 +1396,9 @@ fn extract_readable_markdown_from_tokens(tokens: &[HtmlToken], max_chars: usize)
     let skipping = |stack: &[OpenEl]| stack.last().is_some_and(|e| e.skip);
 
     let flush = |stack: &mut Vec<OpenEl>,
-                     buf: &mut String,
-                     blocks: &mut Vec<(BlockKind, String)>,
-                     total: &mut usize| {
+                 buf: &mut String,
+                 blocks: &mut Vec<(BlockKind, String)>,
+                 total: &mut usize| {
         if buf.trim().is_empty() {
             buf.clear();
             return;
@@ -1360,12 +1431,13 @@ fn extract_readable_markdown_from_tokens(tokens: &[HtmlToken], max_chars: usize)
             }
             (BlockKind::Other, format!("{} {text}", "#".repeat(level)))
         } else if let Some(li) = li_idx {
-            // Inside <article>/<main> keep terse items (API names, specs); elsewhere they're usually menus.
             let is_code_item = text.starts_with('`');
             if words < 3 && !ends_sentence && !is_code_item && !(semantic && words >= 1) {
                 return;
             }
-            let list_idx = stack[..li].iter().rposition(|e| e.name == "ul" || e.name == "ol");
+            let list_idx = stack[..li]
+                .iter()
+                .rposition(|e| e.name == "ul" || e.name == "ol");
             let depth = stack
                 .iter()
                 .filter(|e| e.name == "ul" || e.name == "ol")
@@ -1469,7 +1541,11 @@ fn extract_readable_markdown_from_tokens(tokens: &[HtmlToken], max_chars: usize)
             break;
         }
         if let Some(pk) = prev_kind {
-            out.push_str(if pk == BlockKind::List && kind == BlockKind::List { "\n" } else { "\n\n" });
+            out.push_str(if pk == BlockKind::List && kind == BlockKind::List {
+                "\n"
+            } else {
+                "\n\n"
+            });
         }
         out.push_str(&text);
         prev_kind = Some(kind);
@@ -1480,22 +1556,24 @@ fn extract_readable_markdown_from_tokens(tokens: &[HtmlToken], max_chars: usize)
     out
 }
 
-// ============================================================================
-// Minimal HTML tokenizer + helpers
-// ============================================================================
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum HtmlToken {
-    Open { name: String, attrs: Vec<(String, String)> },
+    Open {
+        name: String,
+        attrs: Vec<(String, String)>,
+    },
     Close(String),
     Text(String),
-    /// Raw-text element whose inner content is kept verbatim (`title`, `text`/`p` in captions).
-    Element { name: String, attrs: Vec<(String, String)>, inner: String },
+    Element {
+        name: String,
+        attrs: Vec<(String, String)>,
+        inner: String,
+    },
 }
 
-/// Elements whose contents are dropped entirely.
-const DROP_CONTENT: &[&str] = &["script", "style", "noscript", "svg", "template", "iframe", "canvas", "math"];
-/// Elements whose inner content is captured as a single raw string.
+const DROP_CONTENT: &[&str] = &[
+    "script", "style", "noscript", "svg", "template", "iframe", "canvas", "math",
+];
 const RAW_CONTENT: &[&str] = &["title", "text", "textarea"];
 
 pub(crate) fn tokenize_html(html: &str) -> Vec<HtmlToken> {
@@ -1516,10 +1594,12 @@ pub(crate) fn tokenize_html(html: &str) -> Vec<HtmlToken> {
             i += 1;
             continue;
         }
-        // Comments, doctype, processing instructions.
         if lower[i..].starts_with("<!--") {
             push_text(&mut out, text_start, i);
-            i = lower[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(bytes.len());
+            i = lower[i + 4..]
+                .find("-->")
+                .map(|p| i + 4 + p + 3)
+                .unwrap_or(bytes.len());
             text_start = i;
             continue;
         }
@@ -1533,7 +1613,10 @@ pub(crate) fn tokenize_html(html: &str) -> Vec<HtmlToken> {
         }
         if lower[i..].starts_with("<!") || lower[i..].starts_with("<?") {
             push_text(&mut out, text_start, i);
-            i = lower[i..].find('>').map(|p| i + p + 1).unwrap_or(bytes.len());
+            i = lower[i..]
+                .find('>')
+                .map(|p| i + p + 1)
+                .unwrap_or(bytes.len());
             text_start = i;
             continue;
         }
@@ -1544,8 +1627,17 @@ pub(crate) fn tokenize_html(html: &str) -> Vec<HtmlToken> {
         push_text(&mut out, text_start, i);
         i = next;
         match tag {
-            ParsedTag { name, closing: true, .. } => out.push(HtmlToken::Close(name)),
-            ParsedTag { name, attrs, self_closing, .. } => {
+            ParsedTag {
+                name,
+                closing: true,
+                ..
+            } => out.push(HtmlToken::Close(name)),
+            ParsedTag {
+                name,
+                attrs,
+                self_closing,
+                ..
+            } => {
                 if !self_closing && DROP_CONTENT.contains(&name.as_str()) {
                     let close = format!("</{name}");
                     i = lower[i..]
@@ -1554,14 +1646,31 @@ pub(crate) fn tokenize_html(html: &str) -> Vec<HtmlToken> {
                         .unwrap_or(bytes.len());
                 } else if !self_closing && RAW_CONTENT.contains(&name.as_str()) {
                     let close = format!("</{name}");
-                    let end = lower[i..].find(&close).map(|p| i + p).unwrap_or(bytes.len());
-                    out.push(HtmlToken::Element { name, attrs, inner: html[i..end].to_string() });
-                    i = lower[end..].find('>').map(|q| end + q + 1).unwrap_or(bytes.len());
-                } else if name == "p" && attr(&attrs, "t").is_some() && attr(&attrs, "d").is_some() {
-                    // srv3 caption paragraph: <p t="ms" d="ms">...</p>
+                    let end = lower[i..]
+                        .find(&close)
+                        .map(|p| i + p)
+                        .unwrap_or(bytes.len());
+                    out.push(HtmlToken::Element {
+                        name,
+                        attrs,
+                        inner: html[i..end].to_string(),
+                    });
+                    i = lower[end..]
+                        .find('>')
+                        .map(|q| end + q + 1)
+                        .unwrap_or(bytes.len());
+                } else if name == "p" && attr(&attrs, "t").is_some() && attr(&attrs, "d").is_some()
+                {
                     let end = lower[i..].find("</p").map(|p| i + p).unwrap_or(bytes.len());
-                    out.push(HtmlToken::Element { name, attrs, inner: html[i..end].to_string() });
-                    i = lower[end..].find('>').map(|q| end + q + 1).unwrap_or(bytes.len());
+                    out.push(HtmlToken::Element {
+                        name,
+                        attrs,
+                        inner: html[i..end].to_string(),
+                    });
+                    i = lower[end..]
+                        .find('>')
+                        .map(|q| end + q + 1)
+                        .unwrap_or(bytes.len());
                 } else {
                     out.push(HtmlToken::Open { name, attrs });
                 }
@@ -1580,7 +1689,6 @@ struct ParsedTag {
     attrs: Vec<(String, String)>,
 }
 
-/// Parse a tag starting at `start` (which must be `<`). Returns the tag and the index after `>`.
 fn parse_tag(html: &str, start: usize) -> Option<(ParsedTag, usize)> {
     let b = html.as_bytes();
     let mut i = start + 1;
@@ -1603,7 +1711,15 @@ fn parse_tag(html: &str, start: usize) -> Option<(ParsedTag, usize)> {
             i += 1;
         }
         if i >= b.len() {
-            return Some((ParsedTag { name, closing, self_closing, attrs }, b.len()));
+            return Some((
+                ParsedTag {
+                    name,
+                    closing,
+                    self_closing,
+                    attrs,
+                },
+                b.len(),
+            ));
         }
         match b[i] {
             b'>' => {
@@ -1638,7 +1754,11 @@ fn parse_tag(html: &str, start: usize) -> Option<(ParsedTag, usize)> {
             if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
                 let q = b[i];
                 let v_start = i + 1;
-                let v_end = html[v_start..].bytes().position(|c| c == q).map(|p| v_start + p).unwrap_or(b.len());
+                let v_end = html[v_start..]
+                    .bytes()
+                    .position(|c| c == q)
+                    .map(|p| v_start + p)
+                    .unwrap_or(b.len());
                 value = html[v_start..v_end].to_string();
                 i = (v_end + 1).min(b.len());
             } else {
@@ -1652,11 +1772,22 @@ fn parse_tag(html: &str, start: usize) -> Option<(ParsedTag, usize)> {
         self_closing = false;
         attrs.push((attr_name, value));
     }
-    Some((ParsedTag { name, closing, self_closing, attrs }, i))
+    Some((
+        ParsedTag {
+            name,
+            closing,
+            self_closing,
+            attrs,
+        },
+        i,
+    ))
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 fn strip_tags(s: &str) -> String {
@@ -1673,7 +1804,6 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-/// Decode named (common) and numeric HTML entities. Unknown entities are left as-is.
 pub fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
@@ -1687,12 +1817,14 @@ pub fn decode_html_entities(s: &str) -> String {
         let decoded = semi.and_then(|p| {
             let ent = &after[..p];
             let ch = if let Some(num) = ent.strip_prefix('#') {
-                let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    num.parse::<u32>().ok()
-                };
-                code.and_then(char::from_u32).map(|c| if c == '\u{a0}' { ' ' } else { c })
+                let code =
+                    if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num.parse::<u32>().ok()
+                    };
+                code.and_then(char::from_u32)
+                    .map(|c| if c == '\u{a0}' { ' ' } else { c })
             } else {
                 Some(match ent {
                     "amp" => '&',
@@ -1765,7 +1897,11 @@ fn resolve_url(base: &str, href: &str) -> Option<String> {
     if let Ok(abs) = Url::parse(href) {
         return Some(abs.to_string());
     }
-    Url::parse(base).ok()?.join(href).ok().map(|u| u.to_string())
+    Url::parse(base)
+        .ok()?
+        .join(href)
+        .ok()
+        .map(|u| u.to_string())
 }
 
 fn json_str(v: &Value, pointer: &str) -> Option<String> {
@@ -1783,7 +1919,9 @@ mod tests {
     #[test]
     fn decodes_named_and_numeric_entities() {
         assert_eq!(
-            decode_html_entities("Tom &amp; Jerry &quot;hi&quot; it&#39;s &apos;x&apos;&nbsp;&mdash; a&ndash;b&hellip; &#x1F600; &#8217; &bogus; & done"),
+            decode_html_entities(
+                "Tom &amp; Jerry &quot;hi&quot; it&#39;s &apos;x&apos;&nbsp;&mdash; a&ndash;b&hellip; &#x1F600; &#8217; &bogus; & done"
+            ),
             "Tom & Jerry \"hi\" it's 'x' — a–b… 😀 ’ &bogus; & done"
         );
     }
@@ -1820,21 +1958,29 @@ mod tests {
 
         let srv3 = r#"<timedtext format="3"><body><p t="1000" d="900">Hello <s>world</s></p><p t="2000" d="500">again</p></body></timedtext>"#;
         let segs = parse_captions(srv3);
-        assert_eq!(segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), vec!["Hello world", "again"]);
+        assert_eq!(
+            segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            vec!["Hello world", "again"]
+        );
     }
 
     #[test]
     fn transcript_is_capped() {
         let segs: Vec<CaptionSegment> = (0..2000)
-            .map(|i| CaptionSegment { start_ms: i * 31_000, text: format!("segment number {i} with some words") })
+            .map(|i| CaptionSegment {
+                start_ms: i * 31_000,
+                text: format!("segment number {i} with some words"),
+            })
             .collect();
         let (t, truncated) = format_transcript_checked(&segs, 1_000);
         assert!(truncated);
         assert!(t.chars().count() <= 1_100);
         assert!(t.ends_with("(transcript truncated)"));
 
-        // Single overlong paragraph also sets truncated = true.
-        let single = vec![CaptionSegment { start_ms: 0, text: "word ".repeat(300) }];
+        let single = vec![CaptionSegment {
+            start_ms: 0,
+            text: "word ".repeat(300),
+        }];
         let (_, truncated_single) = format_transcript_checked(&single, 100);
         assert!(truncated_single);
     }
@@ -1848,47 +1994,76 @@ mod tests {
         assert!(!track.is_asr);
 
         let content = build_youtube_content(
-            YouTubeOembed { title: Some("Hook Masterclass".into()), author: Some("Editor".into()), thumbnail_url: None },
+            YouTubeOembed {
+                title: Some("Hook Masterclass".into()),
+                author: Some("Editor".into()),
+                thumbnail_url: None,
+            },
             Some(&player),
             Some("[00:00] hello there"),
             Some("abc123DEF45"),
         );
         assert_eq!(content.duration_secs, Some(754));
-        assert_eq!(content.thumbnail_url.as_deref(), Some("https://i.ytimg.com/vi/abc123DEF45/hqdefault.jpg"));
+        assert_eq!(
+            content.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/abc123DEF45/hqdefault.jpg")
+        );
         let body = content.body.unwrap();
         assert!(body.starts_with("Hook Masterclass — by Editor"));
         assert!(body.contains("## Description\n\nIn this video"));
         assert!(!body.contains("https://example.com/course"));
         assert!(!body.contains("#editing"));
         assert!(body.ends_with("## Transcript\n\n[00:00] hello there"));
-        assert!(content.summary.unwrap().starts_with("In this video I break down"));
+        assert!(
+            content
+                .summary
+                .unwrap()
+                .starts_with("In this video I break down")
+        );
         assert_eq!(content.suggested_type, Some(CaptureType::Video));
     }
 
     #[test]
     fn youtube_degrades_to_oembed_only() {
         let content = build_youtube_content(
-            YouTubeOembed { title: Some("T".into()), author: Some("A".into()), thumbnail_url: Some("https://i.ytimg.com/x.jpg".into()) },
+            YouTubeOembed {
+                title: Some("T".into()),
+                author: Some("A".into()),
+                thumbnail_url: Some("https://i.ytimg.com/x.jpg".into()),
+            },
             None,
             None,
             Some("abc"),
         );
         assert_eq!(content.body.as_deref(), Some("T — by A"));
-        assert_eq!(content.thumbnail_url.as_deref(), Some("https://i.ytimg.com/x.jpg"));
+        assert_eq!(
+            content.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/x.jpg")
+        );
         assert_eq!(content.duration_secs, None);
     }
 
     #[test]
     fn youtube_video_id_variants() {
         for (u, id) in [
-            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1", "dQw4w9WgXcQ"),
+            (
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1",
+                "dQw4w9WgXcQ",
+            ),
             ("https://youtu.be/dQw4w9WgXcQ?si=x", "dQw4w9WgXcQ"),
             ("https://youtube.com/shorts/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
             ("https://www.youtube.com/embed/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
         ] {
-            assert_eq!(youtube_video_id(&Url::parse(u).unwrap()).as_deref(), Some(id), "{u}");
+            assert_eq!(
+                youtube_video_id(&Url::parse(u).unwrap()).as_deref(),
+                Some(id),
+                "{u}"
+            );
         }
-        assert_eq!(youtube_video_id(&Url::parse("https://youtube.com/@channel").unwrap()), None);
+        assert_eq!(
+            youtube_video_id(&Url::parse("https://youtube.com/@channel").unwrap()),
+            None
+        );
     }
 
     fn article_fixture() -> String {
@@ -1935,20 +2110,38 @@ zoom 1.1x</code></pre>
         let res = enrich_from_html(&html, "https://blog.example.com/posts/retention").unwrap();
         assert_eq!(res.title.as_deref(), Some("The Retention Editing Playbook"));
         assert_eq!(res.author.as_deref(), Some("Jane Doe"));
-        assert_eq!(res.thumbnail_url.as_deref(), Some("https://blog.example.com/img/cover.png"));
+        assert_eq!(
+            res.thumbnail_url.as_deref(),
+            Some("https://blog.example.com/img/cover.png")
+        );
         assert_eq!(res.domain.as_deref(), Some("blog.example.com"));
-        assert_eq!(res.summary.as_deref(), Some("How top editors keep viewers watching. A field guide."));
+        assert_eq!(
+            res.summary.as_deref(),
+            Some("How top editors keep viewers watching. A field guide.")
+        );
         assert_eq!(res.suggested_type, Some(CaptureType::Article));
 
         let body = res.body.unwrap();
         assert!(body.starts_with("## Why hooks matter"), "{body}");
         assert!(body.contains("Point 0 & more."));
-        assert!(body.contains("- Cut the first breath before speaking.\n- Use pattern interrupts every few seconds."));
+        assert!(body.contains(
+            "- Cut the first breath before speaking.\n- Use pattern interrupts every few seconds."
+        ));
         assert!(body.contains("1. Open with the payoff.\n2. Then explain the setup."));
         assert!(body.contains("> Every frame must earn its place on screen."));
         assert!(body.contains("```\ncut --silence 0.3s\nzoom 1.1x\n```"));
         assert!(body.contains("Use `J-cuts` to lead audio"));
-        for junk in ["not content", "Home", "Site Header", "Share this", "Related posts", "Copyright", "icon", "Enable JavaScript", "color:red"] {
+        for junk in [
+            "not content",
+            "Home",
+            "Site Header",
+            "Share this",
+            "Related posts",
+            "Copyright",
+            "icon",
+            "Enable JavaScript",
+            "color:red",
+        ] {
             assert!(!body.contains(junk), "leaked {junk:?} into body:\n{body}");
         }
     }
@@ -1957,10 +2150,20 @@ zoom 1.1x</code></pre>
     fn detects_meta_refresh_redirects() {
         let html = r#"<html><head><meta charset="utf-8"><noscript><meta http-equiv="Refresh" content="0; URL='/2024/11/28/Rust-1.83.0/'"></noscript><title>Redirect</title></head></html>"#;
         assert_eq!(
-            meta_refresh_target(html, "https://blog.rust-lang.org/2024/11/28/Rust-1.83.0.html").as_deref(),
+            meta_refresh_target(
+                html,
+                "https://blog.rust-lang.org/2024/11/28/Rust-1.83.0.html"
+            )
+            .as_deref(),
             Some("https://blog.rust-lang.org/2024/11/28/Rust-1.83.0/")
         );
-        assert_eq!(meta_refresh_target("<html><head><title>x</title></head></html>", "https://a.dev"), None);
+        assert_eq!(
+            meta_refresh_target(
+                "<html><head><title>x</title></head></html>",
+                "https://a.dev"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2026,7 +2229,10 @@ zoom 1.1x</code></pre>
             res.body.as_deref().unwrap(),
             "# Intro\n\nSpeed is a habit.\n\n## Rules\n\n- Small PRs\n  - Nested\n1. Plan\n2. Ship\n\n> Done beats perfect.\n\n```\ngit push\n  --force-with-lease\n```\n\n### Outro"
         );
-        assert_eq!(res.summary.as_deref(), Some("Notes on shipping fast without breaking things. Second line."));
+        assert_eq!(
+            res.summary.as_deref(),
+            Some("Notes on shipping fast without breaking things. Second line.")
+        );
     }
 
     #[test]
@@ -2044,7 +2250,10 @@ zoom 1.1x</code></pre>
             }
         });
         let res = enrich_from_fxtwitter(&json, "cutpro").unwrap();
-        assert_eq!(res.title.as_deref(), Some("Cut Pro: Best editing tip I know."));
+        assert_eq!(
+            res.title.as_deref(),
+            Some("Cut Pro: Best editing tip I know.")
+        );
         assert_eq!(res.thumbnail_url.as_deref(), Some("https://pbs/p1.jpg"));
         assert_eq!(res.duration_secs, Some(13));
         let body = res.body.unwrap();

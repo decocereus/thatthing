@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// The item card (.det): why you saved it, connected to, agent activity. All filled by Engram, all editable.
 struct ItemCard: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -34,10 +33,18 @@ struct ItemCard: View {
         .task(id: captureID) { await recordOpen() }
     }
 
-    private struct TaskKey: Equatable { let id: String?; let revision: Int }
+    private struct TaskKey: Equatable {
+        let id: String?
+        let revision: Int
+    }
 
     private func load() async {
-        guard let captureID else { item = nil; related = []; reads = nil; return }
+        guard let captureID else {
+            item = nil
+            related = []
+            reads = nil
+            return
+        }
         if let current = reads, current.captureID != captureID && !current.captureID.hasPrefix(captureID) {
             reads = nil
         }
@@ -96,20 +103,24 @@ struct ItemCard: View {
         }
     }
 
-    // MARK: Title
-
     @ViewBuilder private func title(_ c: CaptureFrontmatter) -> some View {
         if editingTitle {
             TextField("Title", text: $titleDraft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .textStyle(.heading)
                 .onSubmit { saveTitle(c) }
-                .onKeyPress(.escape) { editingTitle = false; return .handled }
+                .onKeyPress(.escape) {
+                    editingTitle = false
+                    return .handled
+                }
         } else {
             Text(c.displayTitle)
                 .textStyle(.heading)
                 .fixedSize(horizontal: false, vertical: true)
-                .onTapGesture(count: 2) { titleDraft = c.title; editingTitle = true }
+                .onTapGesture(count: 2) {
+                    titleDraft = c.title
+                    editingTitle = true
+                }
                 .help("Double-click to rename")
         }
     }
@@ -121,14 +132,20 @@ struct ItemCard: View {
         Task { _ = try? await client.updateCapture(id: c.id, patch: CapturePatch(title: t)) }
     }
 
-    // MARK: Why you saved it
-
     private func whyBlock(_ c: CaptureFrontmatter) -> some View {
-        Block(title: "Why you saved it", action: editingWhy ? nil : (Icon.edit, "Edit", {
-            whyDraft = c.intent
-            editingWhy = true
-            DispatchQueue.main.async { whyFocused = true }
-        })) {
+        Block(
+            title: "Why you saved it",
+            action: editingWhy
+                ? nil
+                : (
+                    Icon.edit, "Edit",
+                    {
+                        whyDraft = c.intent
+                        editingWhy = true
+                        DispatchQueue.main.async { whyFocused = true }
+                    }
+                )
+        ) {
             if editingWhy {
                 VStack(alignment: .trailing, spacing: 8) {
                     TextField("Why this matters, in your words", text: $whyDraft, axis: .vertical)
@@ -138,7 +155,10 @@ struct ItemCard: View {
                         .focused($whyFocused)
                         .padding(8)
                         .ringed(Palette.panel, radius: Radius.control, ring: Palette.line2)
-                        .onKeyPress(.escape) { editingWhy = false; return .handled }
+                        .onKeyPress(.escape) {
+                            editingWhy = false
+                            return .handled
+                        }
                     HStack(spacing: 6) {
                         Button("Cancel") { editingWhy = false }.buttonStyle(.outlineSmall)
                         Button("Save") { saveWhy(c) }.buttonStyle(.primarySmall).keyboardShortcut(.return, modifiers: .command)
@@ -154,7 +174,6 @@ struct ItemCard: View {
         }
     }
 
-    /// A note's summary is its own text, which says nothing about why it was saved.
     static func repeatsTitle(_ summary: String, _ title: String) -> Bool {
         let a = summary.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         let b = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
@@ -167,8 +186,6 @@ struct ItemCard: View {
         guard text != c.intent else { return }
         Task { _ = try? await client.updateCapture(id: c.id, patch: CapturePatch(intent: text)) }
     }
-
-    // MARK: Connected to
 
     private func connectedBlock(_ c: CaptureFrontmatter) -> some View {
         Block(title: "Connected to", action: (Icon.plus, "Connect to another save", { addingLink = true })) {
@@ -194,8 +211,6 @@ struct ItemCard: View {
         }
     }
 
-    // MARK: Agent activity
-
     private func activityBlock(_ c: CaptureFrontmatter) -> some View {
         Block(title: "Agent activity", action: nil) {
             VStack(alignment: .leading, spacing: 0) {
@@ -207,7 +222,9 @@ struct ItemCard: View {
                     HStack(spacing: 9) {
                         Dot(color: event.agent ? Palette.accent : Palette.text3)
                         if let url = event.url {
-                            Button { NSWorkspace.shared.open(url) } label: {
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
                                 Text(event.text).textStyle(.secondary, event.agent ? Palette.accent : Palette.text2)
                             }
                             .buttonStyle(PlainPressStyle())
@@ -221,13 +238,19 @@ struct ItemCard: View {
         }
     }
 
-    private struct Activity { let text: String; let agent: Bool; var url: URL? = nil }
+    private struct Activity {
+        let text: String
+        let agent: Bool
+        var url: URL? = nil
+    }
 
-    /// Built from hand-offs, agent reads and how Engram filed it. Times exist only for hand-offs.
     private func activity(_ c: CaptureFrontmatter) -> [Activity] {
         var out: [Activity] = []
         for h in c.handoffs.sorted(by: { $0.startedAt > $1.startedAt }) {
-            out.append(Activity(text: "Handed to \(HandoffTarget.named(h.harness)), \(When.long(h.startedAt).lowercased())", agent: true, url: h.threadURL.flatMap(URL.init(string:))))
+            out.append(
+                Activity(
+                    text: "Handed to \(HandoffTarget.named(h.harness)), \(When.long(h.startedAt).lowercased())", agent: true,
+                    url: h.threadURL.flatMap(URL.init(string:))))
         }
         let matchingReads = reads?.captureID == c.id ? reads : nil
         let agentReads = matchingReads?.agentReads ?? 0
@@ -249,11 +272,9 @@ struct ItemCard: View {
     }
 }
 
-/// How to name the way out to a save's source: "Watch on YouTube", "Open on X", "Read article".
 private struct SourceLink {
     let icon: Icon
     let label: String
-    /// The domain, shown after the label when the label doesn't already name the site.
     let domain: String?
 
     init(_ c: CaptureFrontmatter) {
@@ -276,13 +297,14 @@ private struct SourceLink {
     var help: String { domain.map { "\(label) on \($0)" } ?? label }
 }
 
-/// The labelled way out to the source: icon, label, domain, ↗.
 private struct SourceButton: View {
     let link: SourceLink
     let url: URL
 
     var body: some View {
-        Button { NSWorkspace.shared.open(url) } label: {
+        Button {
+            NSWorkspace.shared.open(url)
+        } label: {
             HStack(spacing: 7) {
                 IconView(link.icon, size: 14)
                 Text(link.label)
@@ -298,7 +320,6 @@ private struct SourceButton: View {
     }
 }
 
-/// The thumbnail. With a source it opens it; a video gets a centred play badge.
 private struct Thumbnail: View {
     let url: URL
     let source: URL?
@@ -318,12 +339,16 @@ private struct Thumbnail: View {
             .animation(Motion.shift, value: hovering)
 
         if let source {
-            Button { NSWorkspace.shared.open(source) } label: { image }
-                .buttonStyle(PlainPressStyle())
-                .onHover { hovering = $0 }
-                .pointingHandCursor()
-                .help(help)
-                .accessibilityLabel(Text(help))
+            Button {
+                NSWorkspace.shared.open(source)
+            } label: {
+                image
+            }
+            .buttonStyle(PlainPressStyle())
+            .onHover { hovering = $0 }
+            .pointingHandCursor()
+            .help(help)
+            .accessibilityLabel(Text(help))
         } else {
             image
         }
@@ -359,9 +384,9 @@ private struct PlayTriangle: Shape {
     }
 }
 
-private extension View {
+extension View {
     /// The pointing hand over something that opens a link. `.pointerStyle(.link)` needs macOS 15.
-    func pointingHandCursor() -> some View {
+    fileprivate func pointingHandCursor() -> some View {
         modifier(PointingHandCursor())
     }
 }
@@ -372,14 +397,24 @@ private struct PointingHandCursor: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onHover { inside in
-                if inside, !pushed { NSCursor.pointingHand.push(); pushed = true }
-                if !inside, pushed { NSCursor.pop(); pushed = false }
+                if inside, !pushed {
+                    NSCursor.pointingHand.push()
+                    pushed = true
+                }
+                if !inside, pushed {
+                    NSCursor.pop()
+                    pushed = false
+                }
             }
-            .onDisappear { if pushed { NSCursor.pop(); pushed = false } }
+            .onDisappear {
+                if pushed {
+                    NSCursor.pop()
+                    pushed = false
+                }
+            }
     }
 }
 
-/// A labelled block (.blk) with an optional trailing action icon.
 private struct Block<Content: View>: View {
     let title: String
     let action: (Icon, String, () -> Void)?
@@ -404,7 +439,6 @@ private struct Block<Content: View>: View {
     }
 }
 
-/// A connected save (.cn): kind icon, title, on a ground-coloured ring.
 private struct ConnectionRow: View {
     @ObservedObject var app: AppModel
     let related: RelatedHit
@@ -430,7 +464,6 @@ private struct ConnectionRow: View {
     }
 }
 
-/// Moves a save to another area. The chip itself is the control.
 private struct AreaPicker: View {
     @ObservedObject var app: AppModel
     let capture: CaptureFrontmatter
@@ -453,7 +486,6 @@ private struct AreaPicker: View {
     }
 }
 
-/// Search to connect this save to another one.
 private struct LinkPicker: View {
     let client: DaemonClient
     let excluding: String
@@ -469,7 +501,9 @@ private struct LinkPicker: View {
                 .padding(8)
                 .ringed(Palette.panel, radius: Radius.control, ring: Palette.line2)
             ForEach(hits.filter { $0.id != excluding }.prefix(6)) { hit in
-                Button { pick(hit.id) } label: {
+                Button {
+                    pick(hit.id)
+                } label: {
                     HStack(spacing: 8) {
                         KindIcon(kind: LibraryKind(type: hit.type), size: 14)
                         Text(hit.displayTitle).textStyle(.secondary).lineLimit(1)

@@ -1,29 +1,17 @@
-//! On-demand video inspection tools (`brain_video_transcript`, `brain_video_frames`).
-//!
-//! Nothing is auto-fetched or stored in captures on save. YouTube transcripts use pure Rust first
-//! (zero external dependencies). Non-YouTube transcripts and keyframe extraction use `yt-dlp` and
-//! `ffmpeg`/`ffprobe` only when already installed, otherwise returning a structured
-//! `dependency_missing` response instructing the agent to ask user permission before installing.
-//!
-//! Downloaded media is cached locally under `<vault>/.engram/cache/video-media/` (never synced,
-//! auto-pruned) so follow-up frame timestamps or local ASR reuse the same file in sub-second time.
-//! Optional on-device speech-to-text (Cohere Transcribe 2 MLX or `whisper-cli`) is strictly opt-in
-//! via `[video_transcription]` in `engram.toml` and never downloads models silently.
-
 pub use crate::video_asr::{
-    detect_local_asr_status, download_cohere_model, format_asr_transcript_checked,
-    transcribe_media_locally, COHERE_DOWNLOAD_SIZE_GB, COHERE_MODEL_ID,
+    COHERE_DOWNLOAD_SIZE_GB, COHERE_MODEL_ID, detect_local_asr_status, download_cohere_model,
+    format_asr_transcript_checked, transcribe_media_locally,
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use engram_core::VaultPaths;
 use engram_index::{
-    fetch_youtube_captions_on_demand, format_transcript_checked, is_youtube_url, CaptionSegment,
-    YouTubeCaptionOutcome,
+    CaptionSegment, YouTubeCaptionOutcome, fetch_youtube_captions_on_demand,
+    format_transcript_checked, is_youtube_url,
 };
 use engram_protocol::{VideoModelDownloadState, VideoTranscriptionConfig};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -66,7 +54,6 @@ const FRAMES_OVERALL_BUDGET: Duration = Duration::from_secs(75);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(400);
 pub(crate) const FFMPEG_FORMAT_WHITELIST: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts";
 
-/// Optional search-root overrides used by tests so host caches are never probed.
 #[derive(Debug, Clone, Default)]
 pub struct AsrSearchRoots {
     pub hf_hub_dirs: Vec<PathBuf>,
@@ -76,25 +63,18 @@ pub struct AsrSearchRoots {
 
 #[derive(Debug, Clone, Default)]
 pub struct VideoToolConfig {
-    /// Override binary search directories (tests use this to isolate from host Homebrew installs).
     pub bin_dirs: Option<Vec<PathBuf>>,
-    /// Skip live DNS lookups in unit tests using mock `yt-dlp`/`ffmpeg` binaries.
     pub skip_dns_check: bool,
-    /// Skip pure-Rust live YouTube network calls (used when server is offline or in unit tests).
     pub skip_youtube_network: bool,
-    /// Override local ASR model search directories (used in unit tests).
     pub asr_search_roots: Option<AsrSearchRoots>,
 }
 
-/// Target media for `brain_video_transcript` and `brain_video_frames`.
 #[derive(Debug, Clone)]
 pub enum VideoTarget {
     Url(String),
     LocalFile(PathBuf),
 }
 
-/// Controls whether `brain_video_transcript` prefers instant platform captions (`Auto`) or
-/// forces on-device speech-to-text (`High`) for cleaner technical terms & sentence timestamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TranscriptQuality {
     #[default]
@@ -107,7 +87,9 @@ impl TranscriptQuality {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(Self::Auto),
             Some(s) if s.eq_ignore_ascii_case("auto") => Ok(Self::Auto),
-            Some(s) if s.eq_ignore_ascii_case("high") || s.eq_ignore_ascii_case("local") => Ok(Self::High),
+            Some(s) if s.eq_ignore_ascii_case("high") || s.eq_ignore_ascii_case("local") => {
+                Ok(Self::High)
+            }
             Some(other) => bail!("invalid quality `{other}`; use `auto` or `high`"),
         }
     }
@@ -140,7 +122,6 @@ pub async fn fetch_video_transcript(
         .map(|n| (n as usize).clamp(MIN_MAX_CHARS, MAX_MAX_CHARS))
         .unwrap_or(DEFAULT_MAX_CHARS);
 
-    // Local video attachment capture: transcribe directly on device (no network needed).
     if let VideoTarget::LocalFile(local_path) = target {
         let verified = validate_local_media_path(paths, local_path)?;
         return transcribe_local_file_response(
@@ -161,8 +142,6 @@ pub async fn fetch_video_transcript(
     };
     let url = validate_video_url(raw_url, cfg.skip_dns_check).await?;
 
-    // Explicit `quality: "high"` requests local on-device ASR directly (sentence-level timestamps,
-    // cleaner technical terminology than YouTube auto-captions).
     if quality == TranscriptQuality::High {
         return transcribe_url_locally_response(
             paths,
@@ -179,7 +158,6 @@ pub async fn fetch_video_transcript(
 
     let is_yt = is_youtube_url(&url).is_some();
 
-    // 1. Pure-Rust YouTube captions first (zero external dependencies).
     if is_yt && !offline && !cfg.skip_youtube_network {
         match fetch_youtube_captions_on_demand(url.as_str(), lang.as_deref(), cap).await {
             YouTubeCaptionOutcome::Captions(yt) => {
@@ -198,9 +176,9 @@ pub async fn fetch_video_transcript(
                 }));
             }
             YouTubeCaptionOutcome::NoCaptions { video_id } => {
-                // If local ASR is enabled & ready, seamlessly fall through to Tier-3 local ASR.
                 if asr_cfg.enabled {
-                    let asr_status = detect_local_asr_status(asr_cfg, cfg, VideoModelDownloadState::idle());
+                    let asr_status =
+                        detect_local_asr_status(asr_cfg, cfg, VideoModelDownloadState::idle());
                     if asr_status.ready
                         && find_executable("yt-dlp", cfg).is_some()
                         && find_executable("ffmpeg", cfg).is_some()
@@ -233,7 +211,6 @@ pub async fn fetch_video_transcript(
         }
     }
 
-    // 2. Fallback to yt-dlp subtitles when installed; otherwise instruct the agent to ask permission first.
     let Some(yt_dlp) = find_executable("yt-dlp", cfg) else {
         let reason = if is_yt {
             "Pure-Rust YouTube captions were unavailable for this video, and yt-dlp is not installed."
@@ -314,8 +291,6 @@ pub async fn fetch_video_transcript(
         }
     }
 
-    // 3. Tier-3 fallback: opt-in local on-device ASR when no subtitle track exists (X clips,
-    // Reels, TikToks, Looms, podcasts, uncaptioned YouTube).
     if asr_cfg.enabled {
         let asr_status = detect_local_asr_status(asr_cfg, cfg, VideoModelDownloadState::idle());
         if asr_status.ready && find_executable("ffmpeg", cfg).is_some() {
@@ -611,7 +586,6 @@ pub async fn extract_video_frames(
     };
     let target_times = compute_timestamps(timestamps, desired_count, duration_secs);
 
-    // Prepare local-only frame cache under <vault>/.engram/cache/video-frames/<run-id>/ (never synced).
     let cache_root = paths.local_state_dir.join("cache").join("video-frames");
     ensure_private_dir(&cache_root)?;
     prune_frame_cache(&cache_root);
@@ -619,7 +593,6 @@ pub async fn extract_video_frames(
     let run_dir = cache_root.join(Uuid::new_v4().simple().to_string());
     ensure_private_dir(&run_dir)?;
 
-    // Extract up to 4 frames concurrently while honoring the overall budget.
     let frame_sem = Arc::new(Semaphore::new(4));
     let mut join_set = tokio::task::JoinSet::new();
     let video_path = Arc::new(video_path);
@@ -732,8 +705,6 @@ fn url_cache_key(url: &str, prefix: &str) -> String {
     format!("{prefix}-{}", &hash.as_str()[..24])
 }
 
-/// Download (or reuse a valid 24h local-only cached copy of) media under
-/// `<vault>/.engram/cache/video-media/`. Returns `(path, cache_hit)`.
 async fn ensure_cached_media(
     paths: &VaultPaths,
     url: &str,
@@ -745,7 +716,6 @@ async fn ensure_cached_media(
     prune_media_cache(&cache_root);
 
     let video_dir = cache_root.join(url_cache_key(url, "vid"));
-    // Both Video and AudioOnly modes can reuse a valid cached video file (with audio track).
     if let Some(existing) = find_valid_cached_media(&video_dir) {
         return Ok((existing, true));
     }
@@ -756,7 +726,6 @@ async fn ensure_cached_media(
         }
     }
 
-    // Download into a temp sibling directory inside `cache_root` so partial files never pollute cache.
     let tmp_dir = tempfile::Builder::new()
         .prefix("engram-dl-")
         .tempdir_in(&cache_root)
@@ -801,8 +770,9 @@ async fn ensure_cached_media(
         bail!("yt-dlp failed to download media ({detail})");
     }
 
-    let downloaded = find_downloaded_video(tmp_dir.path())?
-        .ok_or_else(|| anyhow!("yt-dlp finished without producing a media file (it may exceed the 250 MB cap)"))?;
+    let downloaded = find_downloaded_video(tmp_dir.path())?.ok_or_else(|| {
+        anyhow!("yt-dlp finished without producing a media file (it may exceed the 250 MB cap)")
+    })?;
 
     let target_dir = match mode {
         MediaMode::Video => video_dir,
@@ -815,7 +785,6 @@ async fn ensure_cached_media(
         .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("mp4");
     let final_path = target_dir.join(format!("media.{ext}"));
-    // Clear any stale sibling in `target_dir` before atomic rename.
     if let Ok(entries) = fs::read_dir(&target_dir) {
         for entry in entries.flatten() {
             let _ = fs::remove_file(entry.path());
@@ -861,7 +830,6 @@ fn prune_media_cache(cache_root: &Path) {
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.starts_with("engram-dl-") {
-            // Skip in-flight downloads unless abandoned for > 1h.
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(3600) {
                 let _ = fs::remove_dir_all(&path);
@@ -875,16 +843,19 @@ fn prune_media_cache(cache_root: &Path) {
             dirs.push((mtime, path));
         }
     }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, stale) in dirs.into_iter().skip(MAX_CACHED_MEDIA_ENTRIES) {
         let _ = fs::remove_dir_all(&stale);
     }
 }
 
-/// Ensure a local attachment file stays strictly inside `<vault>/attachments/` and within size cap.
 pub(crate) fn validate_local_media_path(paths: &VaultPaths, candidate: &Path) -> Result<PathBuf> {
-    let canon_root = fs::canonicalize(&paths.attachments_dir)
-        .with_context(|| format!("attachments dir missing: {}", paths.attachments_dir.display()))?;
+    let canon_root = fs::canonicalize(&paths.attachments_dir).with_context(|| {
+        format!(
+            "attachments dir missing: {}",
+            paths.attachments_dir.display()
+        )
+    })?;
     let canon_file = fs::canonicalize(candidate)
         .with_context(|| format!("local video attachment not found: {}", candidate.display()))?;
     if !canon_file.starts_with(&canon_root) {
@@ -895,7 +866,10 @@ pub(crate) fn validate_local_media_path(paths: &VaultPaths, candidate: &Path) ->
         bail!("local video attachment is missing or empty");
     }
     if meta.len() > MAX_DOWNLOAD_FILE_BYTES {
-        bail!("local video attachment exceeds {} byte cap", MAX_DOWNLOAD_FILE_BYTES);
+        bail!(
+            "local video attachment exceeds {} byte cap",
+            MAX_DOWNLOAD_FILE_BYTES
+        );
     }
     Ok(canon_file)
 }
@@ -920,10 +894,6 @@ fn dependency_missing(
     })
 }
 
-// ============================================================================
-// URL / SSRF Validation
-// ============================================================================
-
 pub async fn validate_video_url(raw: &str, skip_dns_check: bool) -> Result<Url> {
     let trimmed = raw.trim();
     let url = Url::parse(trimmed).map_err(|_| anyhow!("invalid video URL"))?;
@@ -947,7 +917,6 @@ pub async fn validate_video_url(raw: &str, skip_dns_check: bool) -> Result<Url> 
         bail!("refusing local or internal video URL host `{host}`");
     }
 
-    // Check IP literal immediately (stripping IPv6 brackets if present).
     let unbracketed = host_lower
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -1055,10 +1024,6 @@ fn validate_language(raw: &str) -> Result<String> {
     Ok(raw.to_string())
 }
 
-// ============================================================================
-// Binary Discovery & Bounded Subprocess Execution
-// ============================================================================
-
 pub fn find_executable(name: &str, cfg: &VideoToolConfig) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = if let Some(override_dirs) = &cfg.bin_dirs {
         override_dirs.clone()
@@ -1122,14 +1087,14 @@ fn kill_process_group(pgid: u32) {
         unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        // SIGKILL = 9 on macOS and Linux; negative pid targets the entire process group.
+        const SIGKILL: i32 = 9;
+        // A negative pid targets the entire process group.
         unsafe {
-            let _ = kill(-pid, 9);
+            let _ = kill(-pid, SIGKILL);
         }
     }
 }
 
-/// Ensures the entire spawned process group is killed if the future is dropped or times out.
 struct ProcessGroupGuard {
     pgid: Option<u32>,
 }
@@ -1214,7 +1179,13 @@ pub(crate) async fn run_command_bounded_with_env(
             let _ = child.wait().await;
             stdout_task.abort();
             stderr_task.abort();
-            bail!("{} timed out after {}s", bin.file_name().and_then(|n| n.to_str()).unwrap_or("command"), timeout.as_secs());
+            bail!(
+                "{} timed out after {}s",
+                bin.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("command"),
+                timeout.as_secs()
+            );
         }
     };
 
@@ -1264,11 +1235,10 @@ pub(crate) fn sanitize_stderr(raw: &str) -> String {
     last.chars().take(240).collect()
 }
 
-// ============================================================================
-// Subtitle Discovery & VTT/SRT Parsing
-// ============================================================================
-
-fn pick_subtitle_file(dir: &Path, preferred_lang: Option<&str>) -> Result<Option<(PathBuf, Option<String>)>> {
+fn pick_subtitle_file(
+    dir: &Path,
+    preferred_lang: Option<&str>,
+) -> Result<Option<(PathBuf, Option<String>)>> {
     let mut candidates: Vec<(PathBuf, Option<String>, bool)> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1316,7 +1286,6 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Parse WebVTT or SRT subtitle files into deduplicated timestamped [`CaptionSegment`]s.
 pub fn parse_vtt_or_srt(raw: &str) -> Vec<CaptionSegment> {
     let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut segments: Vec<CaptionSegment> = Vec::new();
@@ -1324,30 +1293,34 @@ pub fn parse_vtt_or_srt(raw: &str) -> Vec<CaptionSegment> {
     let mut current_start_ms: Option<u64> = None;
     let mut current_lines: Vec<String> = Vec::new();
 
-    let flush = |start_ms: &mut Option<u64>, lines: &mut Vec<String>, out: &mut Vec<CaptionSegment>| {
-        if let Some(ms) = start_ms.take() {
-            let joined = lines.join(" ");
-            let cleaned = clean_subtitle_text(&joined);
-            if !cleaned.is_empty() {
-                // YouTube rolling VTT repeats the previous cue's line as a prefix of the next cue.
-                let deduped = if let Some(prev) = out.last() {
-                    if prev.text == cleaned {
-                        String::new()
-                    } else if let Some(rest) = cleaned.strip_prefix(&prev.text) {
-                        rest.trim().to_string()
+    let flush =
+        |start_ms: &mut Option<u64>, lines: &mut Vec<String>, out: &mut Vec<CaptionSegment>| {
+            if let Some(ms) = start_ms.take() {
+                let joined = lines.join(" ");
+                let cleaned = clean_subtitle_text(&joined);
+                if !cleaned.is_empty() {
+                    // YouTube rolling VTT repeats the previous cue's line as a prefix of the next cue.
+                    let deduped = if let Some(prev) = out.last() {
+                        if prev.text == cleaned {
+                            String::new()
+                        } else if let Some(rest) = cleaned.strip_prefix(&prev.text) {
+                            rest.trim().to_string()
+                        } else {
+                            cleaned
+                        }
                     } else {
                         cleaned
+                    };
+                    if !deduped.is_empty() {
+                        out.push(CaptionSegment {
+                            start_ms: ms,
+                            text: deduped,
+                        });
                     }
-                } else {
-                    cleaned
-                };
-                if !deduped.is_empty() {
-                    out.push(CaptionSegment { start_ms: ms, text: deduped });
                 }
             }
-        }
-        lines.clear();
-    };
+            lines.clear();
+        };
 
     for line in normalized.lines() {
         let trimmed = line.trim();
@@ -1366,7 +1339,10 @@ pub fn parse_vtt_or_srt(raw: &str) -> Vec<CaptionSegment> {
             {
                 continue;
             }
-            if trimmed.starts_with("NOTE") || trimmed.starts_with("STYLE") || trimmed.starts_with("REGION") {
+            if trimmed.starts_with("NOTE")
+                || trimmed.starts_with("STYLE")
+                || trimmed.starts_with("REGION")
+            {
                 in_skip_block = true;
                 continue;
             }
@@ -1375,7 +1351,6 @@ pub fn parse_vtt_or_srt(raw: &str) -> Vec<CaptionSegment> {
             }
             continue;
         }
-        // If a new cue timestamp starts without a blank line, flush first.
         if let Some(ms) = parse_cue_start_ms(trimmed) {
             flush(&mut current_start_ms, &mut current_lines, &mut segments);
             current_start_ms = Some(ms);
@@ -1400,10 +1375,17 @@ fn parse_cue_start_ms(line: &str) -> Option<u64> {
         .collect::<Option<Vec<_>>>()?;
     let secs = match parts.as_slice() {
         [m, s] => m.checked_mul(60)?.checked_add(*s)?,
-        [h, m, s] => h.checked_mul(3600)?.checked_add(m.checked_mul(60)?)?.checked_add(*s)?,
+        [h, m, s] => h
+            .checked_mul(3600)?
+            .checked_add(m.checked_mul(60)?)?
+            .checked_add(*s)?,
         _ => return None,
     };
-    let ms_digits: String = frac.chars().filter(|c| c.is_ascii_digit()).take(3).collect();
+    let ms_digits: String = frac
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(3)
+        .collect();
     let ms: u64 = match ms_digits.len() {
         0 => 0,
         1 => ms_digits.parse::<u64>().ok()? * 100,
@@ -1435,10 +1417,6 @@ fn clean_subtitle_text(raw: &str) -> String {
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-// ============================================================================
-// Video File, Duration, Timestamps & Frame Cache Hygiene
-// ============================================================================
-
 fn find_downloaded_video(dir: &Path) -> Result<Option<PathBuf>> {
     let mut best: Option<(u64, PathBuf)> = None;
     for entry in fs::read_dir(dir)? {
@@ -1453,7 +1431,10 @@ fn find_downloaded_video(dir: &Path) -> Result<Option<PathBuf>> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if matches!(ext.as_str(), "part" | "ytdl" | "json" | "vtt" | "srt" | "txt") {
+        if matches!(
+            ext.as_str(),
+            "part" | "ytdl" | "json" | "vtt" | "srt" | "txt"
+        ) {
             continue;
         }
         let len = meta.len();
@@ -1555,8 +1536,11 @@ fn prune_frame_cache(cache_root: &Path) {
             dirs.push((mtime, path));
         }
     }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, stale) in dirs.into_iter().skip(MAX_CACHED_FRAME_RUNS.saturating_sub(1)) {
+    dirs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, stale) in dirs
+        .into_iter()
+        .skip(MAX_CACHED_FRAME_RUNS.saturating_sub(1))
+    {
         let _ = fs::remove_dir_all(&stale);
     }
 }
@@ -1617,9 +1601,16 @@ Second line here
             "http://[2001:0::1]/v",
             "http://printer.local/v",
         ] {
-            assert!(validate_video_url(bad, true).await.is_err(), "should reject {bad}");
+            assert!(
+                validate_video_url(bad, true).await.is_err(),
+                "should reject {bad}"
+            );
         }
-        assert!(validate_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true).await.is_ok());
+        assert!(
+            validate_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1627,7 +1618,14 @@ Second line here
         assert!(validate_language("en").is_ok());
         assert!(validate_language("en-US").is_ok());
         assert!(validate_language("zh-Hans").is_ok());
-        for bad in ["--exec", "en,all;rm", "", "english-too-long", "en_US", "../en"] {
+        for bad in [
+            "--exec",
+            "en,all;rm",
+            "",
+            "english-too-long",
+            "en_US",
+            "../en",
+        ] {
             assert!(validate_language(bad).is_err(), "should reject `{bad}`");
         }
     }
@@ -1680,15 +1678,34 @@ Second line here
         assert_eq!(tr["status"], "dependency_missing", "{tr}");
         assert_eq!(tr["missing"], json!(["yt-dlp"]));
         assert_eq!(tr["install_command"], "brew install yt-dlp");
-        assert!(tr["agent_instruction"].as_str().unwrap().contains("permission"));
+        assert!(
+            tr["agent_instruction"]
+                .as_str()
+                .unwrap()
+                .contains("permission")
+        );
 
-        let fr = extract_video_frames(&paths, &target, Some("01CAP"), None, Some(4), None, false, &cfg)
-            .await
-            .unwrap();
+        let fr = extract_video_frames(
+            &paths,
+            &target,
+            Some("01CAP"),
+            None,
+            Some(4),
+            None,
+            false,
+            &cfg,
+        )
+        .await
+        .unwrap();
         assert_eq!(fr["status"], "dependency_missing", "{fr}");
         assert_eq!(fr["missing"], json!(["yt-dlp", "ffmpeg"]));
         assert_eq!(fr["install_command"], "brew install yt-dlp ffmpeg");
-        assert!(fr["agent_instruction"].as_str().unwrap().contains("permission"));
+        assert!(
+            fr["agent_instruction"]
+                .as_str()
+                .unwrap()
+                .contains("permission")
+        );
     }
 
     #[cfg(unix)]
@@ -1700,7 +1717,6 @@ Second line here
         paths.ensure_dirs().unwrap();
         let dl_counter = vault.path().join("dl_count.txt");
 
-        // Mock yt-dlp: handles both --skip-download (subtitles) and video download, counting downloads.
         write_script(
             bin_dir.path(),
             "yt-dlp",
@@ -1770,13 +1786,31 @@ printf '\xff\xd8\xff\xe0fake-jpeg' > "$LAST"
         .unwrap();
         assert_eq!(tr["status"], "ok", "{tr}");
         assert_eq!(tr["source"], "yt-dlp");
-        assert!(tr["transcript"].as_str().unwrap().contains("Hook the viewer in two seconds."));
-        assert!(tr["transcript"].as_str().unwrap().contains("Cut straight to the visual proof."));
+        assert!(
+            tr["transcript"]
+                .as_str()
+                .unwrap()
+                .contains("Hook the viewer in two seconds.")
+        );
+        assert!(
+            tr["transcript"]
+                .as_str()
+                .unwrap()
+                .contains("Cut straight to the visual proof.")
+        );
 
-        // First frames call downloads the media and defaults to 1280px max width.
-        let fr = extract_video_frames(&paths, &target, Some("01VID"), None, Some(3), None, false, &cfg)
-            .await
-            .unwrap();
+        let fr = extract_video_frames(
+            &paths,
+            &target,
+            Some("01VID"),
+            None,
+            Some(3),
+            None,
+            false,
+            &cfg,
+        )
+        .await
+        .unwrap();
         assert_eq!(fr["status"], "ok", "{fr}");
         assert_eq!(fr["duration_secs"], 40.0);
         assert_eq!(fr["max_width"], 1280);
@@ -1789,7 +1823,6 @@ printf '\xff\xd8\xff\xe0fake-jpeg' > "$LAST"
             assert!(p.starts_with(paths.local_state_dir.join("cache/video-frames")));
         }
 
-        // Second targeted frames call reuses the cached mp4 without invoking yt-dlp again.
         let fr2 = extract_video_frames(
             &paths,
             &target,
@@ -1806,9 +1839,11 @@ printf '\xff\xd8\xff\xe0fake-jpeg' > "$LAST"
         assert_eq!(fr2["media_cached"], true);
         assert_eq!(fr2["frames"].as_array().unwrap().len(), 2);
         let downloads = fs::read_to_string(&dl_counter).unwrap().lines().count();
-        assert_eq!(downloads, 1, "follow-up frame call must reuse cached media without re-downloading");
+        assert_eq!(
+            downloads, 1,
+            "follow-up frame call must reuse cached media without re-downloading"
+        );
 
-        // Vault captures/ stays completely untouched (zero auto-storage).
         assert_eq!(fs::read_dir(&paths.captures_dir).unwrap().count(), 0);
     }
 
@@ -1822,7 +1857,6 @@ printf '\xff\xd8\xff\xe0fake-jpeg' > "$LAST"
         let paths = VaultPaths::from_root(vault.path());
         paths.ensure_dirs().unwrap();
 
-        // Populate a fake cached Cohere Transcribe 2 MLX snapshot in HF cache.
         let snap = hf_hub
             .path()
             .join("models--mlx-community--cohere-transcribe-2.0-8bit/snapshots/abc123");
@@ -1830,11 +1864,9 @@ printf '\xff\xd8\xff\xe0fake-jpeg' > "$LAST"
         fs::write(snap.join("config.json"), b"{\"model_type\":\"cohere_asr\"}").unwrap();
         fs::write(snap.join("model.safetensors"), vec![0u8; 2048]).unwrap();
 
-        // Populate a fake existing Whisper ggml model in Dex Editor dir.
         let whisper_bin = dex_dir.path().join("ggml-large-v3-turbo-q5_0.bin");
         fs::write(&whisper_bin, vec![1u8; 4096]).unwrap();
 
-        // Mock yt-dlp (returns no subtitles, downloads audio when not --skip-download).
         write_script(
             bin_dir.path(),
             "yt-dlp",
@@ -1864,7 +1896,6 @@ for arg in "$@"; do LAST="$arg"; done
 printf 'RIFFfakewav' > "$LAST"
 "#,
         );
-        // Mock mlx_audio.stt.generate: asserts HF_HUB_OFFLINE=1 and writes sentence-level SRT.
         write_script(
             bin_dir.path(),
             "mlx_audio.stt.generate",
@@ -1891,7 +1922,6 @@ We use TLA Plus and Lean to check invariants.
 EOF
 "#,
         );
-        // Mock whisper-cli for fallback testing.
         write_script(
             bin_dir.path(),
             "whisper-cli",
@@ -1922,7 +1952,6 @@ EOF
             }),
         };
 
-        // 1. Auto-detection discovers both models on disk with zero network calls.
         let status = detect_local_asr_status(
             &VideoTranscriptionConfig::default(),
             &tool_cfg,
@@ -1934,7 +1963,6 @@ EOF
         assert_eq!(status.active_engine.as_deref(), Some("cohere-mlx"));
         assert_eq!(status.detected_models.len(), 2);
 
-        // 2. When disabled, uncaptioned X video returns no_captions with Settings hint (no ASR run).
         let x_target = VideoTarget::Url("https://x.com/poteto/status/999".into());
         let disabled_res = fetch_video_transcript(
             &paths,
@@ -1951,9 +1979,13 @@ EOF
         .unwrap();
         assert_eq!(disabled_res["status"], "no_captions", "{disabled_res}");
         assert_eq!(disabled_res["local_asr_enabled"], false);
-        assert!(disabled_res["note"].as_str().unwrap().contains("Settings -> Vault"));
+        assert!(
+            disabled_res["note"]
+                .as_str()
+                .unwrap()
+                .contains("Settings -> Vault")
+        );
 
-        // 3. When enabled, uncaptioned X video seamlessly transcribes via cached Cohere MLX.
         let enabled_cfg = VideoTranscriptionConfig {
             enabled: true,
             provider: "auto".into(),
@@ -1977,10 +2009,12 @@ EOF
         assert_eq!(cohere_res["engine"], "cohere-mlx");
         assert_eq!(cohere_res["timestamp_granularity"], "sentence");
         let text = cohere_res["transcript"].as_str().unwrap();
-        assert!(text.contains("[00:02] So in Grokbot and in DuneApps"), "{text}");
+        assert!(
+            text.contains("[00:02] So in Grokbot and in DuneApps"),
+            "{text}"
+        );
         assert!(text.contains("[01:12] We use TLA Plus and Lean"), "{text}");
 
-        // 4. Local attachment capture works offline and rejects paths outside vault attachments/.
         let local_mp4 = paths.attachments_dir.join("clip.mp4");
         fs::write(&local_mp4, b"fake-local-video").unwrap();
         let whisper_cfg = VideoTranscriptionConfig {
@@ -1995,7 +2029,7 @@ EOF
             None,
             None,
             TranscriptQuality::Auto,
-            true, // works even when offline!
+            true,
             &whisper_cfg,
             &tool_cfg,
         )
@@ -2003,10 +2037,12 @@ EOF
         .unwrap();
         assert_eq!(local_res["status"], "ok", "{local_res}");
         assert_eq!(local_res["engine"], "whisper-cli");
-        assert!(local_res["transcript"]
-            .as_str()
-            .unwrap()
-            .contains("whisper-cli fallback"));
+        assert!(
+            local_res["transcript"]
+                .as_str()
+                .unwrap()
+                .contains("whisper-cli fallback")
+        );
 
         let outside = vault.path().join("outside.mp4");
         fs::write(&outside, b"nope").unwrap();

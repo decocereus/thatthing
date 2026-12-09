@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""Semantic invariant linter for Engram's native macOS SwiftUI/AppKit app.
-
-Catches bug classes that `swift build` and generic style linters miss:
-  1. Auto-context capture silently reading NSPasteboard / clipboard state.
-  2. Accessibility (`AXUIElementCreateApplication`) calls without a bounded messaging timeout.
-  3. AppleScript (`executeAndReturnError`) calls without failure diagnostics (`Diagnostics.log`).
-  4. Quick Capture attachment cards missing an explicit remove callback or accessibility label.
-  5. Quick Capture open/hide lifecycle conflating auto-attached context with user drafts.
-  6. Ignored `title` parameter in `CaptureModel.attachLink`.
-  7. Isolation regressions in macOS tests (`~/Engram`, `pkill`/`killall`, real Keychain).
-"""
 
 from __future__ import annotations
 
@@ -39,7 +28,6 @@ def line_number(text: str, index: int) -> int:
 
 
 def extract_braced_block(text: str, start_brace_idx: int) -> str:
-    """Extracts the balanced `{ ... }` slice starting at `start_brace_idx`, ignoring strings/comments."""
     depth = 0
     i = start_brace_idx
     n = len(text)
@@ -85,7 +73,6 @@ def extract_braced_block(text: str, start_brace_idx: int) -> str:
 
 
 def strip_comments(text: str) -> str:
-    """Strips Swift // and /* */ comments while preserving line count."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -134,10 +121,16 @@ def check_context_grabber(violations: list[Violation]) -> None:
     raw = path.read_text(encoding="utf-8")
     code = strip_comments(raw)
 
-    # 1. ContextGrabber.capture(...) must never read clipboard / NSPasteboard.
     m = re.search(r"\bstatic\s+func\s+capture\s*\([^)]*\)[^{]*\{", code)
     if not m:
-        violations.append(Violation("context_grabber_missing_capture", path, 1, "Could not locate ContextGrabber.capture(...)"))
+        violations.append(
+            Violation(
+                "context_grabber_missing_capture",
+                path,
+                1,
+                "Could not locate ContextGrabber.capture(...)",
+            )
+        )
     else:
         body = extract_braced_block(code, m.end() - 1)
         for forbidden in ("NSPasteboard", "clipboardImagePNG"):
@@ -153,7 +146,6 @@ def check_context_grabber(violations: list[Violation]) -> None:
                     )
                 )
 
-    # 2. AX tree walk must not use naive first-hit AXTextField without address-bar check.
     if "isLikelyAddressBar" not in code:
         violations.append(
             Violation(
@@ -170,7 +162,6 @@ def check_ax_and_applescript_boundaries(violations: list[Violation]) -> None:
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
 
-        # Every file calling AXUIElementCreateApplication must set a bounded AX messaging timeout.
         ax_match = re.search(r"\bAXUIElementCreateApplication\s*\(", code)
         if ax_match and "AXUIElementSetMessagingTimeout" not in code:
             violations.append(
@@ -182,7 +173,6 @@ def check_ax_and_applescript_boundaries(violations: list[Violation]) -> None:
                 )
             )
 
-        # Every file executing AppleScript must log failures via Diagnostics.log.
         as_match = re.search(r"\bexecuteAndReturnError\s*\(", code)
         if as_match and "Diagnostics.log" not in code:
             violations.append(
@@ -200,7 +190,9 @@ def check_capture_cards_removable(violations: list[Violation]) -> None:
     raw = path.read_text(encoding="utf-8")
     code = strip_comments(raw)
 
-    card_pattern = re.compile(r"\bstruct\s+((?:Link|Image|Highlight)CardView)\s*:\s*View\s*\{")
+    card_pattern = re.compile(
+        r"\bstruct\s+((?:Link|Image|Highlight)CardView)\s*:\s*View\s*\{"
+    )
     found_cards: set[str] = set()
     for m in card_pattern.finditer(code):
         name = m.group(1)
@@ -292,11 +284,16 @@ def check_test_isolation(violations: list[Violation]) -> None:
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
         for pattern, msg in (
-            (r"~/Engram\b", "Tests must never reference the user's real ~/Engram vault."),
+            (
+                r"~/Engram\b",
+                "Tests must never reference the user's real ~/Engram vault.",
+            ),
             (r"\b(?:pkill|killall)\b", "Tests must never call pkill or killall."),
         ):
             for m in re.finditer(pattern, code):
-                violations.append(Violation("test_isolation", path, line_number(code, m.start()), msg))
+                violations.append(
+                    Violation("test_isolation", path, line_number(code, m.start()), msg)
+                )
 
 
 def main() -> int:
@@ -310,7 +307,10 @@ def main() -> int:
     if violations:
         for v in violations:
             print(v.format(), file=sys.stderr)
-        print(f"\n[lint-macos] FAILED with {len(violations)} invariant violation(s).", file=sys.stderr)
+        print(
+            f"\n[lint-macos] FAILED with {len(violations)} invariant violation(s).",
+            file=sys.stderr,
+        )
         return 1
 
     print("[lint-macos] OK (all macOS invariants passed)")
