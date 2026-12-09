@@ -1,9 +1,9 @@
+use crate::fs_util::{atomic_write, FileLock, SymlinkPolicy};
 use anyhow::{Context, Result};
 use engram_crypto::VaultKey;
 use engram_protocol::{
-    AgentBridgeConfig, ClassifierConfig, EngramConfig, HarnessConfig, SourceMountConfig, SpaceDef, SyncConfig,
+    AgentBridgeConfig, EngramConfig, SpaceDef, SyncConfig, VideoTranscriptionConfig,
 };
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -13,12 +13,8 @@ pub struct VaultPaths {
     pub root: PathBuf,
     pub config_file: PathBuf,
     pub profile_file: PathBuf,
-    pub rules_file: PathBuf,
-    pub skills_dir: PathBuf,
-    pub mcps_file: PathBuf,
     pub captures_dir: PathBuf,
     pub attachments_dir: PathBuf,
-    pub adapters_dir: PathBuf,
     pub local_state_dir: PathBuf,
     pub index_db: PathBuf,
     pub sync_state_file: PathBuf,
@@ -31,12 +27,8 @@ impl VaultPaths {
         Self {
             config_file: root.join("engram.toml"),
             profile_file: root.join("profile.md"),
-            rules_file: root.join("rules").join("AGENTS.md"),
-            skills_dir: root.join("skills"),
-            mcps_file: root.join("mcps.toml"),
             captures_dir: root.join("captures"),
             attachments_dir: root.join("attachments"),
-            adapters_dir: root.join("adapters"),
             index_db: local_state_dir.join("index.sqlite"),
             sync_state_file: local_state_dir.join("sync_state.json"),
             local_state_dir,
@@ -47,11 +39,8 @@ impl VaultPaths {
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [
             &self.root,
-            self.rules_file.parent().unwrap(),
-            &self.skills_dir,
             &self.captures_dir,
             &self.attachments_dir,
-            &self.adapters_dir,
             &self.local_state_dir,
         ] {
             fs::create_dir_all(dir)
@@ -137,31 +126,17 @@ fn default_device_name() -> String {
         })
 }
 
-pub fn init_vault(vault_root: impl AsRef<Path>, mounts: Vec<SourceMountConfig>) -> Result<EngramConfig> {
+pub fn init_vault(vault_root: impl AsRef<Path>) -> Result<EngramConfig> {
     let paths = VaultPaths::from_root(vault_root);
     paths.ensure_dirs()?;
+    let _lock = lock_config(&paths)?;
+    init_vault_locked(&paths)
+}
 
-    if !paths.rules_file.exists() {
-        fs::write(
-            &paths.rules_file,
-            "# Global Agent Rules\n\nShared instructions managed by Engram across your AI harnesses.\n",
-        )?;
-    }
-    if !paths.mcps_file.exists() {
-        fs::write(
-            &paths.mcps_file,
-            "# Managed MCP servers (secrets should use ${SECRET:NAME} placeholders)\n",
-        )?;
-    }
-    // Keep local SQLite index and daemon state out of Git if user initializes Git in their vault.
+fn init_vault_locked(paths: &VaultPaths) -> Result<EngramConfig> {
     let gitignore = paths.root.join(".gitignore");
     if !gitignore.exists() {
         fs::write(&gitignore, ".engram/\n.DS_Store\n")?;
-    }
-
-    let mut harnesses = BTreeMap::new();
-    for name in ["claude-code", "codex", "opencode", "antigravity"] {
-        harnesses.insert(name.to_string(), HarnessConfig::default());
     }
 
     let cfg = EngramConfig {
@@ -170,24 +145,19 @@ pub fn init_vault(vault_root: impl AsRef<Path>, mounts: Vec<SourceMountConfig>) 
         device_id: Uuid::new_v4().to_string(),
         device_name: default_device_name(),
         spaces: default_spaces(),
-        sources: mounts,
-        harnesses,
-        classifier: ClassifierConfig::default(),
         decisions: Default::default(),
         sync: SyncConfig {
-            enabled: false,
-            server_url: None,
             vault_id: Some(Uuid::new_v4().to_string()),
-            auth_token: None,
             key_salt_b64: Some(VaultKey::generate_salt_b64()),
-            poll_interval_secs: 15,
+            ..SyncConfig::default()
         },
         embeddings: Default::default(),
         mcp_http_token: None,
         agent_bridge: AgentBridgeConfig::default(),
+        video_transcription: VideoTranscriptionConfig::default(),
     };
 
-    save_config(&paths, &cfg)?;
+    save_config(paths, &cfg)?;
     Ok(cfg)
 }
 
@@ -196,9 +166,8 @@ pub fn load_config(paths: &VaultPaths) -> Result<EngramConfig> {
         .with_context(|| format!("failed to read {}", paths.config_file.display()))?;
     let mut cfg: EngramConfig = toml::from_str(&raw)
         .with_context(|| format!("failed to parse {}", paths.config_file.display()))?;
-    if cfg.vault_dir.is_empty() {
-        cfg.vault_dir = paths.root.to_string_lossy().to_string();
-    }
+    // Always reflect the actual opened vault location (handles moved/renamed vaults cleanly).
+    cfg.vault_dir = paths.root.to_string_lossy().to_string();
     if cfg.spaces.is_empty() {
         cfg.spaces = default_spaces();
     }
@@ -209,72 +178,34 @@ pub fn load_or_init_config(vault_root: impl AsRef<Path>) -> Result<(VaultPaths, 
     let paths = VaultPaths::from_root(vault_root);
     if paths.config_file.exists() {
         let cfg = load_config(&paths)?;
-        paths.ensure_dirs()?;
-        Ok((paths, cfg))
-    } else {
-        let cfg = init_vault(&paths.root, Vec::new())?;
-        Ok((paths, cfg))
+        return Ok((paths, cfg));
     }
+    paths.ensure_dirs()?;
+    let _lock = lock_config(&paths)?;
+    // Re-check under the cross-process lock so concurrent startup never clobbers device_id/salt.
+    let cfg = if paths.config_file.exists() {
+        load_config(&paths)?
+    } else {
+        init_vault_locked(&paths)?
+    };
+    Ok((paths, cfg))
 }
 
-pub struct ConfigFileLock(#[allow(dead_code)] fs::File);
+pub type ConfigFileLock = FileLock;
 
 /// Wait for an exclusive cross-process OS lock on `<vault>/.engram/config.lock`.
-/// Hold this around any read-modify-write of `engram.toml` so the daemon, CLI, and stdio MCP
-/// never clobber each other's writes.
 pub fn lock_config(paths: &VaultPaths) -> Result<ConfigFileLock> {
-    fs::create_dir_all(&paths.local_state_dir)
-        .with_context(|| format!("failed to create {}", paths.local_state_dir.display()))?;
-    let path = paths.local_state_dir.join("config.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("failed to lock {}", path.display()))?;
-    Ok(ConfigFileLock(file))
+    FileLock::acquire(&paths.local_state_dir.join("config.lock"))
 }
 
 pub fn save_config(paths: &VaultPaths, cfg: &EngramConfig) -> Result<()> {
-    paths.ensure_dirs()?;
     let serialized = toml::to_string_pretty(cfg)?;
-    let parent = paths
-        .config_file
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!(".engram.toml.engram-tmp-{}-{}", std::process::id(), seq));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("failed to create temp config {}", tmp.display()))?;
-        if let Err(e) = f.write_all(serialized.as_bytes()).and_then(|_| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("failed to write {}", paths.config_file.display()));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if let Err(e) = fs::write(&tmp, serialized.as_bytes()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("failed to write {}", paths.config_file.display()));
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, &paths.config_file) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("failed to replace {}", paths.config_file.display()));
-    }
-    Ok(())
+    atomic_write(
+        &paths.config_file,
+        serialized.as_bytes(),
+        Some(0o600),
+        SymlinkPolicy::Reject,
+    )
 }
 
 #[cfg(test)]
@@ -284,23 +215,30 @@ mod tests {
     #[test]
     fn init_writes_agent_bridge_defaults_and_legacy_configs_still_load() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let cfg = init_vault(tmp.path()).unwrap();
         assert_eq!(cfg.agent_bridge, AgentBridgeConfig::default());
         let paths = VaultPaths::from_root(tmp.path());
+        assert!(!paths.root.join("rules").exists());
+        assert!(!paths.root.join("skills").exists());
+        assert!(!paths.root.join("adapters").exists());
         let raw = fs::read_to_string(&paths.config_file).unwrap();
         assert!(raw.contains("[agent_bridge]"), "{raw}");
         assert!(raw.contains("ask_timeout_secs = 120"));
         assert!(!raw.contains("default_harness"), "unset options are omitted");
+        assert!(!raw.contains("[classifier]"), "{raw}");
         assert_eq!(load_config(&paths).unwrap().agent_bridge, AgentBridgeConfig::default());
 
-        // A config written before `[agent_bridge]` existed.
-        let legacy: String = raw.split("[agent_bridge]").next().unwrap().to_string();
-        let legacy = legacy
+        // Existing `engram.toml` files with unknown/removed tables still deserialize cleanly.
+        let older: String = raw.split("[agent_bridge]").next().unwrap().to_string();
+        let older = older
             .lines()
             .filter(|l| !l.starts_with("ask_timeout_secs") && !l.starts_with("probe_timeout_secs"))
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(&paths.config_file, legacy).unwrap();
+        let older = format!(
+            "{older}\n[classifier]\nprovider = \"jev\"\n\n[[sources]]\nname = \"toolkit\"\npath = \"~/Documents/agent-toolkit\"\n\n[harnesses.claude-code]\nenabled = true\n"
+        );
+        fs::write(&paths.config_file, older).unwrap();
         let loaded = load_config(&paths).unwrap();
         assert_eq!(loaded.agent_bridge.ask_timeout_secs, 120);
         assert_eq!(loaded.device_id, cfg.device_id);

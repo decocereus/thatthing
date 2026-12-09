@@ -8,6 +8,7 @@ fn main() {
     cc::Build::new()
         .file("native/apple_embed.m")
         .flag("-fobjc-arc")
+        .flag("-fobjc-arc-exceptions")
         .warnings(true)
         .compile("engram_apple_embed");
     println!("cargo:rustc-link-lib=framework=NaturalLanguage");

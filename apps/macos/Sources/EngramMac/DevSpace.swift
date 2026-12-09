@@ -1,30 +1,61 @@
 import AppKit
+import Darwin
 
 /// Dev-only test mode, on when `ENGRAM_DEV_SPACE=<managed space id>` is set.
 /// Every window is placed on that desktop, and the app never activates, shows a Dock icon,
 /// adds a menu bar item or registers global shortcuts, so test runs leave the
-/// desktop in use alone. Uses private CoreGraphics calls; never on in a normal launch.
+/// desktop in use alone. Resolves CoreGraphics Space symbols lazily at runtime via `dlsym`
+/// so the shipped binary has zero link-time private API imports and degrades safely if absent.
 enum DevSpace {
-    typealias CID = UInt32
-    @_silgen_name("CGSMainConnectionID") private static func mainConnection() -> CID
-    @_silgen_name("CGSAddWindowsToSpaces") private static func add(_ cid: CID, _ windows: CFArray, _ spaces: CFArray)
-    @_silgen_name("CGSRemoveWindowsFromSpaces") private static func remove(_ cid: CID, _ windows: CFArray, _ spaces: CFArray)
-    @_silgen_name("CGSCopySpacesForWindows") private static func spaces(_ cid: CID, _ mask: Int32, _ windows: CFArray) -> CFArray
+    private typealias CID = UInt32
+    private typealias MainConnectionFn = @convention(c) () -> CID
+    private typealias AddWindowsFn = @convention(c) (CID, CFArray, CFArray) -> Void
+    private typealias RemoveWindowsFn = @convention(c) (CID, CFArray, CFArray) -> Void
+    private typealias CopySpacesFn = @convention(c) (CID, Int32, CFArray) -> Unmanaged<CFArray>?
+
+    private struct SpaceAPI {
+        let mainConnection: MainConnectionFn
+        let add: AddWindowsFn
+        let remove: RemoveWindowsFn
+        let copySpaces: CopySpacesFn
+
+        static let loaded: SpaceAPI? = {
+            guard let handle = dlopen(nil, RTLD_LAZY) else { return nil }
+            guard
+                let pMain = dlsym(handle, "CGSMainConnectionID"),
+                let pAdd = dlsym(handle, "CGSAddWindowsToSpaces"),
+                let pRem = dlsym(handle, "CGSRemoveWindowsFromSpaces"),
+                let pCopy = dlsym(handle, "CGSCopySpacesForWindows")
+            else {
+                return nil
+            }
+            return SpaceAPI(
+                mainConnection: unsafeBitCast(pMain, to: MainConnectionFn.self),
+                add: unsafeBitCast(pAdd, to: AddWindowsFn.self),
+                remove: unsafeBitCast(pRem, to: RemoveWindowsFn.self),
+                copySpaces: unsafeBitCast(pCopy, to: CopySpacesFn.self)
+            )
+        }()
+    }
 
     static let target: UInt64? = ProcessInfo.processInfo.environment["ENGRAM_DEV_SPACE"].flatMap(UInt64.init)
     static var isOn: Bool { target != nil }
 
     private static func spaces(of window: NSWindow) -> [UInt64] {
-        (spaces(mainConnection(), 0x7, [window.windowNumber] as CFArray) as? [NSNumber])?.map(\.uint64Value) ?? []
+        guard let api = SpaceAPI.loaded,
+              let raw = api.copySpaces(api.mainConnection(), 0x7, [window.windowNumber] as CFArray)?.takeRetainedValue()
+        else { return [] }
+        return (raw as? [NSNumber])?.map(\.uint64Value) ?? []
     }
 
     /// Moves an ordered-in window to the test desktop and off every other one.
     private static func move(_ window: NSWindow, to target: UInt64) {
-        let cid = mainConnection()
+        guard let api = SpaceAPI.loaded else { return }
+        let cid = api.mainConnection()
         let wid = [window.windowNumber] as CFArray
-        add(cid, wid, [target] as CFArray)
+        api.add(cid, wid, [target] as CFArray)
         let others = spaces(of: window).filter { $0 != target }
-        if !others.isEmpty { remove(cid, wid, others as CFArray) }
+        if !others.isEmpty { api.remove(cid, wid, others as CFArray) }
     }
 
     /// `NSApp.activate`, except in test mode.
@@ -40,6 +71,11 @@ enum DevSpace {
     static func show(_ window: NSWindow, key: Bool = true) {
         guard let target else {
             if key { window.makeKeyAndOrderFront(nil) } else { window.orderFrontRegardless() }
+            return
+        }
+        guard SpaceAPI.loaded != nil else {
+            window.orderOut(nil)
+            NSLog("DevSpace: CGS space symbols unavailable; keeping window %d hidden", window.windowNumber)
             return
         }
         window.collectionBehavior.remove([.canJoinAllSpaces, .moveToActiveSpace])

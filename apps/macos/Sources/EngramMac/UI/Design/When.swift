@@ -51,9 +51,4 @@ enum When {
         if cal.isDateInToday(date) { return "Today, \(time)" }
         return "\(short(date, now: now)), \(time)"
     }
-
-    static func clockTime(_ raw: String) -> String {
-        guard let date = Format.date(raw) else { return "" }
-        return clock.string(from: date)
-    }
 }

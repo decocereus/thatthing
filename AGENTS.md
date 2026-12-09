@@ -1,0 +1,38 @@
+# Engram Agent Engineering & Verification Guide
+
+Engram is a local-first Second Brain: Rust workspace (`crates/` — CLI, daemon HTTP API, SQLite/FTS5/embeddings index, MCP server, E2EE sync server) + native macOS SwiftUI/AppKit app (`apps/macos`) + marketing site (`apps/web`).
+
+## Hard Isolation Rules
+
+A live user `engram daemon` (port `47821`, vault `~/Engram`) and `/Applications/Engram.app` may be running on this Mac.
+- **NEVER** touch `~/Engram`, `~/Library/Logs/Engram`, the real macOS Keychain (`ai.engram.sync`), port `47821` or `47890`, `/Applications/Engram.app`, or the user's active Desktop Space during automated checks.
+- **NEVER** run `pkill` or `killall`. Track exact spawned PIDs (use `.agents/skills/verify-engram/scripts/launch.sh` + `cleanup.sh`).
+
+## Default Verification Loop (Run Before Finishing)
+
+Every change must be verified before reporting done:
+
+1. **Automated lint, invariants, and tests:**
+   - macOS changes (`apps/macos/`): `./scripts/check.sh --macos` (runs `swiftlint --strict`, `scripts/lint-macos.py`, and `xcrun swift test`).
+   - Rust changes (`crates/`): `./scripts/check.sh --rust` (runs `ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets`).
+   - Both / unsure: `./scripts/check.sh --all`.
+2. **Visual & live verification for macOS UI / capture changes:**
+   - Render offscreen 2x Retina PNGs with `.agents/skills/verify-engram/scripts/render-ui-snapshots.sh /tmp/engram-verify-evidence/<run>/snapshots --rebuild` and **visually inspect the rendered PNGs** (`read_file`). Never skip visual inspection just because Desktop 3 is offscreen.
+   - Verify live launch + diagnostics against an isolated daemon via `.agents/skills/verify-engram/scripts/launch.sh --with-macos`, `doctor.sh`, and `cleanup.sh` (see `.agents/skills/verify-engram/features/macos-app-window-and-hud.md`).
+3. **Live verification for daemon / CLI / MCP / sync changes:**
+   - Follow `.agents/skills/verify-engram/SKILL.md` and the matching recipe under `.agents/skills/verify-engram/features/`.
+   - Any change to `crates/sync/src/lib.rs`, `crates/server/src/lib.rs`, `crates/server/src/store.rs`, or sync types in `crates/protocol/src/lib.rs` must also run `.agents/skills/verify-engram-sync-formal/SKILL.md` (TLA+/TLC).
+
+## macOS App & Quick Capture Invariants
+
+These invariants are enforced mechanically by `apps/macos/.swiftlint.yml`, `scripts/lint-macos.py`, and `apps/macos/Tests/EngramMacTests/`:
+
+- **Auto-attached context is ephemeral, never a sticky draft.** Distinguish `AttachmentOrigin.autoContext` from `.user`. Always open via `CaptureModel.prepareForOpen(with:)` and check `hasUserDraft` (not raw `hasContent`) when deciding whether to keep state across `Esc` / click-away.
+- **Every attachment card must be visibly dismissable.** Link, image, and highlight cards must render an always-visible remove button (`×`) with an `.accessibilityLabel` (never keyboard-only or hidden behind hover).
+- **Active context means active app only.** `ContextGrabber.capture(targetApp:)` must never silently read `NSPasteboard.general` (clipboard URLs or images). Clipboard reads belong exclusively to explicit user paste (`⌘V`).
+- **OS & IPC boundaries must be bounded and observable.**
+  - Any `AXUIElementCreateApplication` path must set `AXUIElementSetMessagingTimeout` (default macOS AX timeout is 6s).
+  - Never sleep on the main thread in `ContextGrabber.swift`.
+  - Any `NSAppleScript.executeAndReturnError` path must capture the error dictionary and log failures via `Diagnostics.log` so TCC (`-1743`) and runtime errors are visible in `app.jsonl`.
+  - Accessibility URL extraction must target the active tab (focused element's outermost `AXWebArea` -> largest visible `AXWebArea` intersecting the window -> explicit browser address bar), never naive first-hit DFS over background tabs or form inputs.
+- **No silent drops of context metadata.** Keep title / capture-type hints from `ContextGrabber` (`CaptureLinkCard.initialTitle`, YouTube video hint) through preview loading and save payload construction.

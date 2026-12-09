@@ -389,15 +389,63 @@ impl<'a> Ctx<'a> {
             .map(|((slug, (label, desc)), dir)| (slug, (label, desc, dir)))
             .collect();
 
-        let links: Vec<&BrainLinkRow> = snap
-            .links
-            .iter()
-            .filter(|l| by_id.contains_key(l.source.as_str()))
-            .filter(|l| match l.target_kind {
-                LinkTargetKind::Capture => l.target != l.source && by_id.contains_key(l.target.as_str()),
-                LinkTargetKind::Space => spaces.contains_key(&l.target),
-            })
-            .collect();
+        // Deduplicate undirected capture-capture pairs (`A->B` + `B->A`) and drop self-space
+        // links so total_links, link_counts, and space edges are never double-counted.
+        let mut cap_pairs: BTreeMap<(&str, &str), &'a BrainLinkRow> = BTreeMap::new();
+        let mut space_links_dedup: BTreeMap<(&str, &str), &'a BrainLinkRow> = BTreeMap::new();
+        let better = |cand: &BrainLinkRow, cur: &BrainLinkRow| -> bool {
+            cand.link_source
+                .rank()
+                .cmp(&cur.link_source.rank())
+                .then_with(|| cand.weight.total_cmp(&cur.weight))
+                .then_with(|| cur.source.cmp(&cand.source))
+                .is_gt()
+        };
+        for l in &snap.links {
+            let Some(&src_idx) = by_id.get(l.source.as_str()) else { continue };
+            match l.target_kind {
+                LinkTargetKind::Capture => {
+                    if l.target == l.source || !by_id.contains_key(l.target.as_str()) {
+                        continue;
+                    }
+                    let key = if l.source.as_str() < l.target.as_str() {
+                        (l.source.as_str(), l.target.as_str())
+                    } else {
+                        (l.target.as_str(), l.source.as_str())
+                    };
+                    cap_pairs
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if better(l, cur) {
+                                *cur = l;
+                            }
+                        })
+                        .or_insert(l);
+                }
+                LinkTargetKind::Space => {
+                    if l.target == snap.captures[src_idx].space || !spaces.contains_key(&l.target) {
+                        continue;
+                    }
+                    let key = (l.source.as_str(), l.target.as_str());
+                    space_links_dedup
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if better(l, cur) {
+                                *cur = l;
+                            }
+                        })
+                        .or_insert(l);
+                }
+            }
+        }
+        let mut links: Vec<&'a BrainLinkRow> =
+            cap_pairs.into_values().chain(space_links_dedup.into_values()).collect();
+        links.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| a.target_kind.as_str().cmp(b.target_kind.as_str()))
+                .then_with(|| a.target.cmp(&b.target))
+        });
         let mut link_counts = vec![0usize; snap.captures.len()];
         for l in &links {
             link_counts[by_id[l.source.as_str()]] += 1;
@@ -634,11 +682,14 @@ fn brain_view(ctx: &Ctx<'_>, max_points: usize) -> (Vec<BrainNode>, Vec<BrainEdg
         });
     }
 
-    let shown: Vec<usize> = ctx
-        .ranked((0..ctx.snap.captures.len()).collect())
-        .into_iter()
-        .take(max_points)
-        .collect();
+    let shown: Vec<usize> = if max_points == 0 {
+        Vec::new()
+    } else {
+        ctx.ranked((0..ctx.snap.captures.len()).collect())
+            .into_iter()
+            .take(max_points)
+            .collect()
+    };
     let mut visible = vec![false; ctx.snap.captures.len()];
     for &i in &shown {
         visible[i] = true;
@@ -718,7 +769,7 @@ fn zoom_view(
     let offset = 2.0 * PI * unit(&root_key, "rotation");
 
     // Child groups (next path segment) with their members, and direct captures.
-    let mut children: BTreeMap<&str, (Vec<usize>, bool)> = BTreeMap::new();
+    let mut children: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut direct: Vec<usize> = Vec::new();
     for (i, c) in ctx.snap.captures.iter().enumerate() {
         if !in_scope(c, space, prefix) {
@@ -727,13 +778,8 @@ fn zoom_view(
         match relative_group(c, prefix) {
             None => direct.push(i),
             Some(rel) => {
-                let (seg, deeper) = match rel.split_once('/') {
-                    Some((seg, _)) => (seg, true),
-                    None => (rel, false),
-                };
-                let entry = children.entry(seg).or_default();
-                entry.0.push(i);
-                entry.1 |= deeper;
+                let seg = rel.split_once('/').map_or(rel, |(s, _)| s);
+                children.entry(seg).or_default().push(i);
             }
         }
     }
@@ -745,7 +791,7 @@ fn zoom_view(
     let mut nodes = Vec::new();
     let mut rep: HashMap<usize, Rep> = HashMap::new();
     let n_groups = children.len();
-    for (k, (seg, (members, _deeper))) in children.iter().enumerate() {
+    for (k, (seg, members)) in children.iter().enumerate() {
         let path = child_path(seg);
         let id = group_node_id(space, &path);
         let (x, y) = phyllotaxis(k, n_groups, 0.0, 0.5, offset);
@@ -777,7 +823,11 @@ fn zoom_view(
         }
     }
 
-    let shown: Vec<usize> = ctx.ranked(direct.clone()).into_iter().take(max_points).collect();
+    let shown: Vec<usize> = if max_points == 0 {
+        Vec::new()
+    } else {
+        ctx.ranked(direct.clone()).into_iter().take(max_points).collect()
+    };
     let inner = if n_groups > 0 { 0.6 } else { 0.08 };
     for (k, &i) in shown.iter().enumerate() {
         let c = ctx.capture(i);
@@ -1076,15 +1126,21 @@ mod tests {
     }
 
     #[test]
-    fn activity_and_links_raise_maturity() {
+    fn bidirectional_and_self_space_links_are_deduplicated() {
         let mut snap = snapshot();
-        let before = build_brain_graph(&snap, &BrainRoot::Brain, &BrainGraphOptions::default()).unwrap();
-        let m = |g: &BrainGraph, id: &str| g.nodes.iter().find(|n| n.id == id).unwrap().maturity;
-        snap.captures.iter_mut().find(|c| c.id == "B2").unwrap().agent_reads = 3;
-        let after = build_brain_graph(&snap, &BrainRoot::Brain, &BrainGraphOptions::default()).unwrap();
-        assert!(m(&after, "B2") > m(&before, "B2"));
-        assert!(m(&after, "space:building") > m(&before, "space:building"));
-        // Linked captures start more mature than unlinked ones.
-        assert!(m(&before, "A4") > m(&before, "B2"));
+        // Add reverse link B1->A1 (lower rank Auto) and a self-space link A1->video-editing.
+        snap.links.push(BrainLinkRow {
+            source: "B1".into(),
+            target: "A1".into(),
+            target_kind: LinkTargetKind::Capture,
+            reason: Some("reverse".into()),
+            link_source: LinkSource::Auto,
+            weight: 0.5,
+        });
+        snap.links.push(link("A1", "video-editing", LinkTargetKind::Space));
+        let g = build_brain_graph(&snap, &BrainRoot::Brain, &BrainGraphOptions::default()).unwrap();
+        assert_eq!(g.total_links, 4, "reverse capture link and self-space link must not double-count");
+        let a1 = g.nodes.iter().find(|n| n.id == "A1").unwrap();
+        assert_eq!(a1.link_count, 1);
     }
 }

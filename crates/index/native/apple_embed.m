@@ -17,7 +17,10 @@ void *engram_nl_embedder_create(size_t *out_dim) {
                 if (emb == nil || !emb.hasAvailableAssets) return NULL;
                 NSError *err = nil;
                 if (![emb loadWithError:&err]) return NULL;
-                if (emb.dimension == 0) return NULL;
+                if (emb.dimension == 0) {
+                    [emb unload];
+                    return NULL;
+                }
                 if (out_dim) *out_dim = (size_t)emb.dimension;
                 return (__bridge_retained void *)emb;
             } @catch (NSException *ex) {

@@ -1,0 +1,72 @@
+# EngramMac SwiftLint rules: high-signal correctness checks and Engram-specific
+# macOS invariants. Intentionally avoids cosmetic formatting noise.
+
+only_rules:
+  - compiler_protocol_init
+  - contains_over_filter_count
+  - contains_over_first_not_nil
+  - discouraged_direct_init
+  - duplicate_enum_cases
+  - duplicate_imports
+  - flatmap_over_map_reduce
+  - identical_operands
+  - legacy_cggeometry_functions
+  - no_fallthrough_only
+  - nslocalizedstring_key
+  - reduce_boolean
+  - redundant_discardable_let
+  - unneeded_break_in_switch
+  - unowned_variable_capture
+  - unused_control_flow_label
+  - unused_enumerated
+  - unused_setter_value
+  - void_return
+  - weak_delegate
+  - custom_rules
+
+excluded:
+  - .build
+  - Engram.app
+
+custom_rules:
+  no_silently_dropped_applescript_error:
+    included: "Sources/EngramMac/.*\\.swift$"
+    name: "No Silently Dropped AppleScript Error"
+    regex: 'executeAndReturnError\s*\(\s*nil\s*\)'
+    message: "Capture AppleScript errors into a dictionary and log failures via Diagnostics.log (e.g. -1743 Automation denied)."
+    severity: error
+
+  no_main_thread_sleep_in_context_grabber:
+    included: "Sources/EngramMac/ContextGrabber\\.swift$"
+    name: "No Blocking Sleep in ContextGrabber"
+    regex: 'Thread\.sleep|usleep\(|sleep\('
+    message: "ContextGrabber.capture runs synchronously on the Capture hotkey path; never sleep on the main thread."
+    severity: error
+
+  no_raw_has_content_for_draft_keep:
+    included: "Sources/EngramMac/UI/Capture/.*\\.swift$"
+    name: "Use hasUserDraft, Not hasContent, for Draft Persistence"
+    regex: 'hadDraft\s*=\s*(?:self\.)?model\.hasContent'
+    message: "Use model.prepareForOpen(with:) / model.hasUserDraft so untouched auto-attached context does not get stuck as a draft."
+    severity: error
+
+  no_implicit_origin_apply_in_ui:
+    included: "Sources/EngramMac/UI/Capture/.*\\.swift$"
+    name: "Explicit AttachmentOrigin Required on model.apply"
+    regex: 'model\.apply\s*\([^,\n)]+\)'
+    message: "Use model.prepareForOpen(with:) for auto-attached context or model.apply(_:, origin: .user) for explicit drops."
+    severity: error
+
+  no_direct_pasteboard_in_ui:
+    included: "Sources/EngramMac/UI/.*\\.swift$"
+    name: "No Direct Clipboard Reads in UI Views"
+    regex: 'NSPasteboard\.general'
+    message: "Do not silently read NSPasteboard.general in UI code; only read the clipboard on explicit user paste (⌘V) with a justified swiftlint:disable."
+    severity: error
+
+  no_process_kill_wildcards_in_swift:
+    included: "(Sources|Tests)/.*\\.swift$"
+    name: "No pkill/killall in Swift Code"
+    regex: '"\s*(pkill|killall)\b'
+    message: "Never invoke pkill or killall; track exact PIDs so live user Engram processes are never touched."
+    severity: error

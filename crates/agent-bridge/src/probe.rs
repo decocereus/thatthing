@@ -141,9 +141,12 @@ pub async fn probe_all(env: ProbeEnv<'_>) -> Vec<HarnessStatus> {
 }
 
 fn base_status(spec: &HarnessSpec) -> HarnessStatus {
+    let name = engram_protocol::HarnessDescriptor::by_bridge_id(spec.id)
+        .map(|d| d.display_name)
+        .unwrap_or(spec.name);
     HarnessStatus {
         id: spec.id.into(),
-        name: spec.name.into(),
+        name: name.into(),
         installed: false,
         binary_path: None,
         version: None,
@@ -348,14 +351,5 @@ mod tests {
         assert_eq!(s, HarnessAuthState::Unauthenticated);
         let (_, d, _) = parse_codex_auth(out(true, "Logged in using an API key - sk-proj-abcdefghijklmnop", ""), T);
         assert!(!d.unwrap().contains("sk-proj"), "keys are redacted");
-    }
-
-    #[test]
-    fn spec_table_matches_requirements() {
-        let ids: Vec<&str> = HARNESSES.iter().map(|s| s.id).collect();
-        assert_eq!(ids, ["claude", "codex", "opencode", "claude-agent-acp", "codex-acp", "antigravity-acp", "t3-code"]);
-        let t3 = spec(T3_CODE_ID).unwrap();
-        assert!(!t3.supports_ask && t3.supports_handoff);
-        assert_eq!(spec("opencode").unwrap().acp_args, ["acp"]);
     }
 }

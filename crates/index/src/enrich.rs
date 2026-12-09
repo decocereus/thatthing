@@ -2,9 +2,10 @@
 //! X / Twitter (fxtwitter, including long-form X Articles), and generic web pages
 //! (meta tags + a small pure-Rust readability pass). Never fails a capture.
 
-use engram_core::{count_words, extract_domain, first_sentences};
+use engram_core::{collapse_whitespace, count_words, extract_domain, first_sentences};
 use engram_protocol::CaptureType;
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::debug;
 use url::Url;
@@ -17,6 +18,35 @@ const MAX_ARTICLE_CHARS: usize = 30_000;
 const MAX_DESCRIPTION_CHARS: usize = 1_500;
 const ARTICLE_MIN_WORDS: usize = 180;
 const TRANSCRIPT_PARAGRAPH_MS: u64 = 30_000;
+
+fn shared_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .user_agent(BROWSER_UA)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Reject non-HTTP(S) schemes and cloud metadata hosts. Loopback stays allowed so local mock
+/// servers and dev fixtures work.
+fn is_safe_enrich_url(parsed: &Url) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    !matches!(
+        h.as_str(),
+        "169.254.169.254" | "169.254.170.2" | "metadata.google.internal" | "fd00:ec2::254"
+    )
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct EnrichedContent {
@@ -73,12 +103,11 @@ pub async fn enrich_url_with(
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return EnrichedContent::default();
     };
+    if !is_safe_enrich_url(&parsed) {
+        return EnrichedContent::default();
+    }
     let domain = extract_domain(raw_url);
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(opts.timeout)
-        .user_agent(BROWSER_UA)
-        .build()
-    else {
+    let Some(client) = shared_client() else {
         return EnrichedContent {
             domain,
             ..Default::default()
@@ -89,13 +118,13 @@ pub async fn enrich_url_with(
     let mut result = None;
 
     if is_x_host(&host) {
-        result = enrich_x_status(&client, &parsed).await;
+        result = enrich_x_status(client, &parsed, opts.timeout).await;
     } else if is_youtube_host(&host) {
-        result = enrich_youtube(&client, &parsed, opts).await;
+        result = enrich_youtube(client, &parsed, opts).await;
     }
 
     if result.is_none() && !matches!(capture_type, CaptureType::Screenshot) {
-        result = enrich_generic_html(&client, parsed.as_str()).await;
+        result = enrich_generic_html(client, parsed.as_str(), opts.timeout).await;
     }
 
     let mut out = result.unwrap_or_default();
@@ -164,15 +193,30 @@ async fn enrich_youtube(
         .map(|id| format!("https://www.youtube.com/watch?v={id}"))
         .unwrap_or_else(|| parsed.to_string());
 
-    let (oembed, watch) = futures_util::future::join(
-        fetch_youtube_oembed(client, &canonical),
-        fetch_youtube_watch_page(client, video_id.as_deref()),
-    )
-    .await;
+    let (oembed, watch) = if opts.deep {
+        tokio::join!(
+            fetch_youtube_oembed(client, &canonical, opts.timeout),
+            fetch_youtube_watch_page(client, video_id.as_deref(), opts.timeout),
+        )
+    } else {
+        (fetch_youtube_oembed(client, &canonical, opts.timeout).await, None)
+    };
     let (player, api_key) = watch.unwrap_or_default();
 
     let transcript = match (&video_id, opts.deep) {
-        (Some(id), true) => fetch_youtube_transcript(client, player.as_ref(), id, api_key.as_deref()).await,
+        (Some(id), true) => match fetch_youtube_captions_inner(
+            client,
+            player.as_ref(),
+            id,
+            api_key.as_deref(),
+            None,
+            opts.timeout,
+        )
+        .await
+        {
+            CaptionFetch::Found(_, segs) => Some(format_transcript(&segs, MAX_TRANSCRIPT_CHARS)),
+            _ => None,
+        },
         _ => None,
     };
 
@@ -187,10 +231,10 @@ async fn enrich_youtube(
     ))
 }
 
-async fn fetch_youtube_oembed(client: &reqwest::Client, canonical: &str) -> Option<YouTubeOembed> {
+async fn fetch_youtube_oembed(client: &reqwest::Client, canonical: &str, timeout: Duration) -> Option<YouTubeOembed> {
     let encoded: String = url::form_urlencoded::byte_serialize(canonical.as_bytes()).collect();
     let api_url = format!("https://www.youtube.com/oembed?url={encoded}&format=json");
-    let resp = client.get(&api_url).send().await.ok()?;
+    let resp = client.get(&api_url).timeout(timeout).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -206,10 +250,12 @@ async fn fetch_youtube_oembed(client: &reqwest::Client, canonical: &str) -> Opti
 async fn fetch_youtube_watch_page(
     client: &reqwest::Client,
     video_id: Option<&str>,
+    timeout: Duration,
 ) -> Option<(Option<Value>, Option<String>)> {
     let id = video_id?;
     let resp = client
         .get(format!("https://www.youtube.com/watch?v={id}&hl=en"))
+        .timeout(timeout)
         .header("Accept-Language", ACCEPT_LANGUAGE)
         // Skip the EU consent interstitial.
         .header("Cookie", "CONSENT=YES+cb; SOCS=CAI")
@@ -232,7 +278,12 @@ const FALLBACK_INNERTUBE_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 
 /// Player response from the InnerTube API as the Android client. Its caption URLs don't
 /// require the proof-of-origin token that web watch-page URLs (`exp=xpe`) now do.
-async fn fetch_innertube_player(client: &reqwest::Client, video_id: &str, api_key: Option<&str>) -> Option<Value> {
+async fn fetch_innertube_player(
+    client: &reqwest::Client,
+    video_id: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Option<Value> {
     let key = api_key.unwrap_or(FALLBACK_INNERTUBE_KEY);
     let body = serde_json::json!({
         "context": { "client": { "clientName": "ANDROID", "clientVersion": "20.10.38", "hl": "en" } },
@@ -240,6 +291,7 @@ async fn fetch_innertube_player(client: &reqwest::Client, video_id: &str, api_ke
     });
     let resp = client
         .post(format!("https://www.youtube.com/youtubei/v1/player?key={key}"))
+        .timeout(timeout)
         .header("Accept-Language", ACCEPT_LANGUAGE)
         .json(&body)
         .send()
@@ -351,11 +403,6 @@ pub fn pick_caption_track_for_lang(player: &Value, preferred_lang: Option<&str>)
         .cloned()
 }
 
-/// Pick the best English caption track: manual `en`/`en-*` first, then English ASR, then the first track.
-pub fn pick_caption_track(player: &Value) -> Option<CaptionTrack> {
-    pick_caption_track_for_lang(player, None)
-}
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct YouTubeCaptions {
     pub video_id: String,
@@ -373,6 +420,49 @@ pub enum YouTubeCaptionOutcome {
     Unavailable,
 }
 
+enum CaptionFetch {
+    Found(CaptionTrack, Vec<CaptionSegment>),
+    NoCaptions,
+    Unavailable,
+}
+
+async fn fetch_youtube_captions_inner(
+    client: &reqwest::Client,
+    watch_player: Option<&Value>,
+    video_id: &str,
+    api_key: Option<&str>,
+    preferred_lang: Option<&str>,
+    timeout: Duration,
+) -> CaptionFetch {
+    let is_playable = |p: &Value| {
+        p.pointer("/playabilityStatus/status").and_then(|v| v.as_str()) == Some("OK")
+    };
+    if let Some(track) = watch_player.and_then(|p| pick_caption_track_for_lang(p, preferred_lang)) {
+        if !track.base_url.contains("exp=xpe") {
+            if let Some(segs) = fetch_caption_segments(client, &track, timeout).await {
+                return CaptionFetch::Found(track, segs);
+            }
+        }
+    } else if watch_player.is_some_and(is_playable) {
+        return CaptionFetch::NoCaptions;
+    }
+
+    let Some(player) = fetch_innertube_player(client, video_id, api_key, timeout).await else {
+        return CaptionFetch::Unavailable;
+    };
+    let Some(track) = pick_caption_track_for_lang(&player, preferred_lang) else {
+        return if is_playable(&player) {
+            CaptionFetch::NoCaptions
+        } else {
+            CaptionFetch::Unavailable
+        };
+    };
+    match fetch_caption_segments(client, &track, timeout).await {
+        Some(segs) => CaptionFetch::Found(track, segs),
+        None => CaptionFetch::Unavailable,
+    }
+}
+
 /// Pure-Rust on-demand YouTube caption fetch (zero external dependencies).
 /// Distinguishes captions found, video confirmed playable with no captions, and fetch failure.
 pub async fn fetch_youtube_captions_on_demand(
@@ -386,111 +476,78 @@ pub async fn fetch_youtube_captions_on_demand(
     let Some(video_id) = is_youtube_url(&parsed) else {
         return YouTubeCaptionOutcome::Unavailable;
     };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(BROWSER_UA)
-        .build()
-    else {
+    let Some(client) = shared_client() else {
         return YouTubeCaptionOutcome::Unavailable;
     };
-    let (watch_player, api_key) = fetch_youtube_watch_page(&client, Some(&video_id))
+    let timeout = Duration::from_secs(10);
+    let (watch_player, api_key) = fetch_youtube_watch_page(client, Some(&video_id), timeout)
         .await
         .unwrap_or_default();
 
-    let mut chosen: Option<(CaptionTrack, Vec<CaptionSegment>)> = None;
-    if let Some(track) = watch_player
-        .as_ref()
-        .and_then(|p| pick_caption_track_for_lang(p, preferred_lang))
+    match fetch_youtube_captions_inner(
+        client,
+        watch_player.as_ref(),
+        &video_id,
+        api_key.as_deref(),
+        preferred_lang,
+        timeout,
+    )
+    .await
     {
-        if !track.base_url.contains("exp=xpe") {
-            if let Some(segs) = fetch_caption_segments(&client, &track).await {
-                chosen = Some((track, segs));
-            }
+        CaptionFetch::Found(track, segments) => {
+            let (transcript, truncated) = format_transcript_checked(&segments, max_chars);
+            YouTubeCaptionOutcome::Captions(YouTubeCaptions {
+                video_id,
+                language: track.language_code,
+                is_auto_generated: track.is_asr,
+                transcript,
+                segments,
+                truncated,
+            })
         }
-    } else if watch_player
-        .as_ref()
-        .and_then(|p| p.pointer("/playabilityStatus/status"))
-        .and_then(|v| v.as_str())
-        == Some("OK")
-    {
-        return YouTubeCaptionOutcome::NoCaptions { video_id };
+        CaptionFetch::NoCaptions => YouTubeCaptionOutcome::NoCaptions { video_id },
+        CaptionFetch::Unavailable => YouTubeCaptionOutcome::Unavailable,
     }
-
-    if chosen.is_none() {
-        let Some(player) = fetch_innertube_player(&client, &video_id, api_key.as_deref()).await else {
-            return YouTubeCaptionOutcome::Unavailable;
-        };
-        let Some(track) = pick_caption_track_for_lang(&player, preferred_lang) else {
-            if player
-                .pointer("/playabilityStatus/status")
-                .and_then(|v| v.as_str())
-                == Some("OK")
-            {
-                return YouTubeCaptionOutcome::NoCaptions { video_id };
-            }
-            return YouTubeCaptionOutcome::Unavailable;
-        };
-        let Some(segs) = fetch_caption_segments(&client, &track).await else {
-            return YouTubeCaptionOutcome::Unavailable;
-        };
-        chosen = Some((track, segs));
-    }
-
-    let Some((track, segments)) = chosen else {
-        return YouTubeCaptionOutcome::Unavailable;
-    };
-    let transcript = format_transcript(&segments, max_chars);
-    let truncated = transcript.ends_with("… (transcript truncated)");
-    YouTubeCaptionOutcome::Captions(YouTubeCaptions {
-        video_id,
-        language: track.language_code,
-        is_auto_generated: track.is_asr,
-        transcript,
-        segments,
-        truncated,
-    })
-}
-
-async fn fetch_youtube_transcript(
-    client: &reqwest::Client,
-    watch_player: Option<&Value>,
-    video_id: &str,
-    api_key: Option<&str>,
-) -> Option<String> {
-    // Watch-page tracks work only when they don't demand a PO token.
-    if let Some(track) = watch_player.and_then(pick_caption_track) {
-        if !track.base_url.contains("exp=xpe") {
-            if let Some(t) = fetch_caption_track(client, &track).await {
-                return Some(t);
-            }
-        }
-    } else if watch_player
-        .and_then(|p| p.pointer("/playabilityStatus/status"))
-        .and_then(|v| v.as_str())
-        == Some("OK")
-    {
-        // The video is playable and simply has no captions.
-        return None;
-    }
-    let player = fetch_innertube_player(client, video_id, api_key).await?;
-    let track = pick_caption_track(&player)?;
-    fetch_caption_track(client, &track).await
 }
 
 /// Caption URLs to try for a track: json3 first, then the default XML format.
 pub fn caption_urls(base_url: &str) -> Vec<String> {
+    if let Ok(mut parsed) = Url::parse(base_url) {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "fmt")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        parsed.set_query(None);
+        if !kept.is_empty() {
+            let mut ser = parsed.query_pairs_mut();
+            for (k, v) in &kept {
+                ser.append_pair(k, v);
+            }
+        }
+        let xml_url = parsed.to_string();
+        parsed.query_pairs_mut().append_pair("fmt", "json3");
+        let json_url = parsed.to_string();
+        return vec![json_url, xml_url];
+    }
     let base: String = base_url
         .split('&')
         .filter(|part| !part.starts_with("fmt="))
         .collect::<Vec<_>>()
         .join("&");
-    vec![format!("{base}&fmt=json3"), base]
+    let sep = if base.contains('?') { '&' } else { '?' };
+    vec![format!("{base}{sep}fmt=json3"), base]
 }
 
-async fn fetch_caption_segments(client: &reqwest::Client, track: &CaptionTrack) -> Option<Vec<CaptionSegment>> {
+async fn fetch_caption_segments(
+    client: &reqwest::Client,
+    track: &CaptionTrack,
+    timeout: Duration,
+) -> Option<Vec<CaptionSegment>> {
     for url in caption_urls(&track.base_url) {
         let Ok(resp) = client
             .get(&url)
+            .timeout(timeout)
             .header("Accept-Language", ACCEPT_LANGUAGE)
             .send()
             .await
@@ -509,11 +566,6 @@ async fn fetch_caption_segments(client: &reqwest::Client, track: &CaptionTrack) 
         }
     }
     None
-}
-
-async fn fetch_caption_track(client: &reqwest::Client, track: &CaptionTrack) -> Option<String> {
-    let segments = fetch_caption_segments(client, track).await?;
-    Some(format_transcript(&segments, MAX_TRANSCRIPT_CHARS))
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -589,7 +641,8 @@ fn format_timestamp(ms: u64) -> String {
 }
 
 /// Group caption segments into ~30s `[mm:ss] ...` paragraphs, capped at `max_chars`.
-pub fn format_transcript(segments: &[CaptionSegment], max_chars: usize) -> String {
+/// Returns `(formatted, truncated)`.
+pub fn format_transcript_checked(segments: &[CaptionSegment], max_chars: usize) -> (String, bool) {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current: Option<(u64, String)> = None;
     for seg in segments {
@@ -614,21 +667,33 @@ pub fn format_transcript(segments: &[CaptionSegment], max_chars: usize) -> Strin
     }
 
     let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut truncated = false;
     for p in paragraphs {
-        if !out.is_empty() && out.len() + p.len() + 2 > max_chars {
+        let p_chars = p.chars().count();
+        if !out.is_empty() && out_chars + p_chars + 2 > max_chars {
             out.push_str("\n\n… (transcript truncated)");
+            truncated = true;
             break;
         }
         if !out.is_empty() {
             out.push_str("\n\n");
+            out_chars += 2;
         }
-        if p.len() > max_chars {
+        if p_chars > max_chars {
             out.push_str(&truncate_on_word(&p, max_chars));
+            truncated = true;
             break;
         }
         out.push_str(&p);
+        out_chars += p_chars;
     }
-    out
+    (out, truncated)
+}
+
+/// Group caption segments into ~30s `[mm:ss] ...` paragraphs, capped at `max_chars`.
+pub fn format_transcript(segments: &[CaptionSegment], max_chars: usize) -> String {
+    format_transcript_checked(segments, max_chars).0
 }
 
 fn clean_youtube_description(desc: &str) -> String {
@@ -743,7 +808,7 @@ fn build_youtube_content(
 // X / Twitter (via api.fxtwitter.com)
 // ============================================================================
 
-async fn enrich_x_status(client: &reqwest::Client, parsed: &Url) -> Option<EnrichedContent> {
+async fn enrich_x_status(client: &reqwest::Client, parsed: &Url, timeout: Duration) -> Option<EnrichedContent> {
     // Expect paths like /<user>/status/<id> or /i/web/status/<id>
     let segs: Vec<&str> = parsed
         .path_segments()
@@ -755,7 +820,7 @@ async fn enrich_x_status(client: &reqwest::Client, parsed: &Url) -> Option<Enric
 
     let api_url = format!("https://api.fxtwitter.com/{user}/status/{status_id}");
     debug!("enriching X status via {api_url}");
-    let resp = client.get(&api_url).send().await.ok()?;
+    let resp = client.get(&api_url).timeout(timeout).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -972,9 +1037,18 @@ pub fn render_draftjs_blocks(blocks: &[Value]) -> String {
 // Generic web pages (meta tags + readability)
 // ============================================================================
 
-async fn enrich_generic_html(client: &reqwest::Client, raw_url: &str) -> Option<EnrichedContent> {
+async fn fetch_html_page(
+    client: &reqwest::Client,
+    raw_url: &str,
+    timeout: Duration,
+) -> Option<(String, String)> {
+    let parsed = Url::parse(raw_url).ok()?;
+    if !is_safe_enrich_url(&parsed) {
+        return None;
+    }
     let resp = client
-        .get(raw_url)
+        .get(parsed)
+        .timeout(timeout)
         .header("Accept-Language", ACCEPT_LANGUAGE)
         .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
         .send()
@@ -994,29 +1068,25 @@ async fn enrich_generic_html(client: &reqwest::Client, raw_url: &str) -> Option<
     }
     let final_url = resp.url().to_string();
     let html = read_capped_text(resp, MAX_HTML_BYTES).await?;
+    Some((html, final_url))
+}
+
+async fn enrich_generic_html(
+    client: &reqwest::Client,
+    raw_url: &str,
+    timeout: Duration,
+) -> Option<EnrichedContent> {
+    let (html, final_url) = fetch_html_page(client, raw_url, timeout).await?;
     // Follow one `<meta http-equiv="refresh">` hop (static-site redirects).
     if let Some(target) = meta_refresh_target(&html, &final_url) {
         if target != final_url {
-            if let Some(res) = enrich_generic_html_no_refresh(client, &target).await {
-                return Some(res);
+            if let Some((hop_html, hop_url)) = fetch_html_page(client, &target, timeout).await {
+                if let Some(res) = enrich_from_html(&hop_html, &hop_url) {
+                    return Some(res);
+                }
             }
         }
     }
-    enrich_from_html(&html, &final_url)
-}
-
-async fn enrich_generic_html_no_refresh(client: &reqwest::Client, url: &str) -> Option<EnrichedContent> {
-    let resp = client
-        .get(url)
-        .header("Accept-Language", ACCEPT_LANGUAGE)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let final_url = resp.url().to_string();
-    let html = read_capped_text(resp, MAX_HTML_BYTES).await?;
     enrich_from_html(&html, &final_url)
 }
 
@@ -1138,11 +1208,6 @@ pub fn enrich_from_html(html: &str, page_url: &str) -> Option<EnrichedContent> {
     })
 }
 
-/// Convert an HTML document into clean readable Markdown (headings, paragraphs, lists, quotes, code).
-pub fn extract_readable_markdown(html: &str, max_chars: usize) -> String {
-    extract_readable_markdown_from_tokens(&tokenize_html(html), max_chars)
-}
-
 const VOID_TAGS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
@@ -1175,21 +1240,26 @@ enum BlockKind {
 }
 
 fn is_noise_element(name: &str, attrs: &[(String, String)]) -> bool {
-    if attr(attrs, "hidden").is_some() || attr(attrs, "aria-hidden").as_deref() == Some("true") {
+    if attr(attrs, "hidden").is_some() || attr(attrs, "aria-hidden") == Some("true") {
         return true;
     }
     if !matches!(name, "div" | "section" | "ul" | "ol" | "figure" | "span" | "p") {
         return false;
     }
-    let classes = format!(
-        "{} {}",
-        attr(attrs, "class").unwrap_or_default(),
-        attr(attrs, "id").unwrap_or_default()
-    )
-    .to_ascii_lowercase();
-    classes
-        .split_whitespace()
-        .any(|tok| NOISE_WORDS.iter().any(|w| tok == *w || tok.starts_with(&format!("{w}-")) || tok.starts_with(w) && w.ends_with('-')))
+    ["class", "id"]
+        .into_iter()
+        .filter_map(|k| attr(attrs, k))
+        .flat_map(str::split_whitespace)
+        .any(|tok| {
+            NOISE_WORDS.iter().any(|w| {
+                if tok.len() < w.len() {
+                    return false;
+                }
+                let (head, tail) = tok.split_at(w.len());
+                head.eq_ignore_ascii_case(w)
+                    && (tail.is_empty() || w.ends_with('-') || tail.starts_with('-'))
+            })
+        })
 }
 
 /// Pick the token range for the main content: the largest `<article>`, else `<main>`, else `<body>`.
@@ -1476,13 +1546,14 @@ pub(crate) fn tokenize_html(html: &str) -> Vec<HtmlToken> {
         match tag {
             ParsedTag { name, closing: true, .. } => out.push(HtmlToken::Close(name)),
             ParsedTag { name, attrs, self_closing, .. } => {
-                let close = format!("</{name}");
                 if !self_closing && DROP_CONTENT.contains(&name.as_str()) {
+                    let close = format!("</{name}");
                     i = lower[i..]
                         .find(&close)
                         .and_then(|p| lower[i + p..].find('>').map(|q| i + p + q + 1))
                         .unwrap_or(bytes.len());
                 } else if !self_closing && RAW_CONTENT.contains(&name.as_str()) {
+                    let close = format!("</{name}");
                     let end = lower[i..].find(&close).map(|p| i + p).unwrap_or(bytes.len());
                     out.push(HtmlToken::Element { name, attrs, inner: html[i..end].to_string() });
                     i = lower[end..].find('>').map(|q| end + q + 1).unwrap_or(bytes.len());
@@ -1584,8 +1655,8 @@ fn parse_tag(html: &str, start: usize) -> Option<(ParsedTag, usize)> {
     Some((ParsedTag { name, closing, self_closing, attrs }, i))
 }
 
-fn attr(attrs: &[(String, String)], key: &str) -> Option<String> {
-    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
 fn strip_tags(s: &str) -> String {
@@ -1666,10 +1737,6 @@ pub fn decode_html_entities(s: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate_on_word(s: &str, max_chars: usize) -> String {
@@ -1761,16 +1828,22 @@ mod tests {
         let segs: Vec<CaptionSegment> = (0..2000)
             .map(|i| CaptionSegment { start_ms: i * 31_000, text: format!("segment number {i} with some words") })
             .collect();
-        let t = format_transcript(&segs, 1_000);
-        assert!(t.len() <= 1_100);
+        let (t, truncated) = format_transcript_checked(&segs, 1_000);
+        assert!(truncated);
+        assert!(t.chars().count() <= 1_100);
         assert!(t.ends_with("(transcript truncated)"));
+
+        // Single overlong paragraph also sets truncated = true.
+        let single = vec![CaptionSegment { start_ms: 0, text: "word ".repeat(300) }];
+        let (_, truncated_single) = format_transcript_checked(&single, 100);
+        assert!(truncated_single);
     }
 
     #[test]
     fn extracts_player_response_and_builds_youtube_body() {
         let html = r#"<html><script>var ytInitialPlayerResponse = {"videoDetails":{"title":"Hook Masterclass","author":"Editor","lengthSeconds":"754","shortDescription":"In this video I break down the three hooks that keep viewers watching past the first five seconds. Every hook is explained with examples.\nhttps://example.com/course\n#editing #hooks"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://yt/api/timedtext?v=1&lang=en&kind=asr","languageCode":"en","kind":"asr"},{"baseUrl":"https://yt/api/timedtext?v=1&lang=de","languageCode":"de"},{"baseUrl":"https://yt/api/timedtext?v=1&lang=en-US","languageCode":"en-US"}]}},"note":"brace } in \"string\""};var meta = {};</script></html>"#;
         let player = extract_player_response(html).unwrap();
-        let track = pick_caption_track(&player).unwrap();
+        let track = pick_caption_track_for_lang(&player, None).unwrap();
         assert_eq!(track.language_code, "en-US");
         assert!(!track.is_asr);
 
@@ -1897,6 +1970,13 @@ zoom 1.1x</code></pre>
             vec![
                 "https://www.youtube.com/api/timedtext?v=1&lang=en&fmt=json3".to_string(),
                 "https://www.youtube.com/api/timedtext?v=1&lang=en".to_string()
+            ]
+        );
+        assert_eq!(
+            caption_urls("https://www.youtube.com/api/timedtext?fmt=srv3&v=1"),
+            vec![
+                "https://www.youtube.com/api/timedtext?v=1&fmt=json3".to_string(),
+                "https://www.youtube.com/api/timedtext?v=1".to_string()
             ]
         );
     }

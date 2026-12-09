@@ -8,8 +8,8 @@ description: "Drive and prove real user-facing behavior of Engram — its local 
 Engram is a local-first Second Brain with a single Rust binary (`engram`: CLI, local HTTP daemon, and stdio/HTTP MCP server), an optional E2EE sync server (`engram-server`), and a native macOS SwiftUI + AppKit app (`EngramMac`: Graphite Quiet UI with Ask, Brain 3D point cloud, Library + ItemCard, Quick Capture floating HUD with live `/api/classify/preview`, Settings, and 5-step Onboarding).
 
 **Baseline automated checks (run before live verification):**
-- `ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets`
-- `cd apps/macos && xcrun swift test` (unit tests for `AnswerParser`, `AnswerInline`, `CaptureModel`, `ModelsBrain`, and `Diagnostics`)
+- `./scripts/check.sh --all` (runs macOS `swiftlint --strict`, `scripts/lint-macos.py` invariants, `cd apps/macos && xcrun swift test`, and `ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets`)
+- Or scoped: `./scripts/check.sh --macos` / `./scripts/check.sh --rust`
 
 **Primary verification surface:** the live `engram daemon` HTTP API + `engram` CLI + MCP server (stdio & Streamable HTTP `/mcp`) backed by real Markdown files and SQLite FTS5 on disk.
 **Secondary surfaces:** `engram-server` E2EE two-device sync and the native `EngramMac` SwiftUI window/HUDs pointed at the isolated daemon via `ENGRAM_DAEMON_URL`, isolated on Desktop 3 via `ENGRAM_DEV_SPACE` and writing logs to `ENGRAM_LOG_DIR`.
@@ -125,7 +125,7 @@ Always pass `--vault "$VAULT_DIR"` (never rely on default `~/Engram`):
 
 ### 3. MCP Server (Streamable HTTP & stdio)
 
-Streamable HTTP runs inside the daemon at `POST $DAEMON_URL/mcp` (returns `Mcp-Session-Id` header; enforces `Authorization: Bearer <token>` or `?token=<token>` once `engram --vault "$VAULT_DIR" mcp-token` sets a token):
+Streamable HTTP runs inside the daemon at `POST $DAEMON_URL/mcp` (returns `Mcp-Session-Id` header; enforces `Authorization: Bearer <token>` once `engram --vault "$VAULT_DIR" mcp-token` sets a token — query-string `?token=` is intentionally rejected):
 
 ```bash
 curl -fsS -D "$EVIDENCE_DIR/mcp-init.headers" -X POST "$DAEMON_URL/mcp" \
@@ -169,9 +169,9 @@ All proof artifacts MUST be written to `$EVIDENCE_DIR` (`/tmp/engram-verify-evid
 - **Action + resulting state:** save both the request/action (or command + exit code) and the resulting response/state — e.g., for async capture, record the initial `"enrichment_status":"pending"` response, the concurrent `PATCH` response, and the post-enrichment `"enrichment_status":"done"` response.
 - **Verify side effects on disk:** pair HTTP/CLI/MCP responses with read-only checks of the `.md` file under `$VAULT_DIR/captures/`, the row in `$VAULT_DIR/.engram/index.sqlite`, attachment bytes under `$VAULT_DIR/attachments/`, or encrypted `ENG1` blobs on `engram-server`.
 - **MCP transcripts:** save raw JSON-RPC request/response pairs (and response headers for Streamable HTTP `Mcp-Session-Id` / `401` auth checks) into `$EVIDENCE_DIR/<feature>/`.
-- **macOS UI screenshots:** capture live window PNGs with `scripts/window-screenshot.sh` (`screencapture -l <wid> -o -x`) and inspect the PNG to confirm window identity, daemon connection badge (`Daemon running`), and rendered capture content.
+- **macOS UI screenshots:** render deterministic 2x Retina offscreen PNG snapshots with `scripts/render-ui-snapshots.sh "$EVIDENCE_DIR/macos-ui/snapshots"` and inspect the PNGs directly (works even when Desktop 3 is offscreen, so never skip visual inspection of UI edits). When Desktop 3 is on-screen, also capture live window PNGs with `scripts/window-screenshot.sh` (`screencapture -l <wid> -o -x`) to confirm window identity and live daemon connection state.
 - **Mocks only at external boundaries:** for deterministic URL enrichment without flaky public internet calls, serve an HTML fixture from a local ephemeral `127.0.0.1` HTTP server and record its PID in `extra_pids` (or stop it before cleanup). Never mock Engram's own daemon, index, or vault I/O.
-- **Verify dry-runs by observation:** for commands with dry-run modes (such as `engram sync-harnesses` without `--apply`), inspect filesystem targets before and after rather than assuming nothing changed. Never run `engram connect all` against real `$HOME` configs; if verifying harness registration, override `HOME` to a disposable directory inside `$RUN_DIR`.
+- **Verify harness registration safely:** Never run `engram connect all` against real `$HOME` configs; if verifying harness registration, override `HOME` to a disposable directory inside `$RUN_DIR` and inspect the target config files before and after.
 
 ## Cleanup
 
@@ -201,6 +201,7 @@ All scripts in `.agents/skills/verify-engram/scripts/` are executable (`chmod +x
 | [`scripts/doctor.sh`](./scripts/doctor.sh) | `.agents/skills/verify-engram/scripts/doctor.sh <state.json>` | Read-only check: isolation guard, PID alive, port ownership, binary vs workspace version, `/api/health`, `/api/status`, writable vault & SQLite index. |
 | [`scripts/cleanup.sh`](./scripts/cleanup.sh) | `.agents/skills/verify-engram/scripts/cleanup.sh <state.json>` | Kills only recorded PIDs, deletes temp run/vault dir, preserves `/tmp/engram-verify-evidence/<run-id>/`. |
 | [`scripts/window-screenshot.sh`](./scripts/window-screenshot.sh) | `.agents/skills/verify-engram/scripts/window-screenshot.sh <pid> <out.png> [--main \| --floating]` | Resolves on-screen `CGWindowID` for `<pid>` via CoreGraphics and captures it with `screencapture -l <wid> -o -x`. |
+| [`scripts/render-ui-snapshots.sh`](./scripts/render-ui-snapshots.sh) | `.agents/skills/verify-engram/scripts/render-ui-snapshots.sh <out-dir> [--rebuild]` | Renders 2x Retina offscreen PNG snapshots of `EngramMac` SwiftUI surfaces (Quick Capture states, Settings) with zero visible windows or Desktop Space dependency. |
 
 ## Feature Map & Maintenance
 

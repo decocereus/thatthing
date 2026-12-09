@@ -2,44 +2,197 @@ import Foundation
 
 // MARK: - Defensive decoding
 
-/// Every daemon model decodes through string keys with a fallback, so a missing,
-/// null, or mistyped field never fails the whole response.
-struct AnyKey: CodingKey {
-    var stringValue: String
-    var intValue: Int? { nil }
-
-    init(_ string: String) { stringValue = string }
-    init?(stringValue: String) { self.stringValue = stringValue }
-    init?(intValue: Int) { nil }
+/// Value provider for `@Default` so missing, `null`, or mistyped fields never fail a daemon decode.
+protocol DefaultValue {
+    associatedtype Value: Decodable
+    static var defaultValue: Value { get }
 }
 
-extension KeyedDecodingContainer where K == AnyKey {
-    func value<T: Decodable>(_ key: String, or fallback: T) -> T {
-        (try? decodeIfPresent(T.self, forKey: AnyKey(key))) ?? fallback
+/// Decodes a value defensively, falling back to `Provider.defaultValue` when the key is missing,
+/// `null`, or has an unexpected JSON type.
+@propertyWrapper
+struct Default<Provider: DefaultValue>: Decodable {
+    var wrappedValue: Provider.Value
+
+    init(wrappedValue: Provider.Value = Provider.defaultValue) {
+        self.wrappedValue = wrappedValue
     }
 
-    func optional<T: Decodable>(_ key: String) -> T? {
-        try? decodeIfPresent(T.self, forKey: AnyKey(key))
-    }
-
-    /// A string that is present and not blank.
-    func text(_ key: String) -> String? {
-        guard let raw: String = optional(key) else { return nil }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
-    }
-
-    /// An integer that the daemon may send as an int or a float.
-    func int(_ key: String) -> Int? {
-        if let int: Int = optional(key) { return int }
-        if let double: Double = optional(key) { return Int(double) }
-        return nil
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        wrappedValue = (try? c.decode(Provider.Value.self)) ?? Provider.defaultValue
     }
 }
 
-extension Decoder {
-    func fields() throws -> KeyedDecodingContainer<AnyKey> {
-        try container(keyedBy: AnyKey.self)
+extension Default: Equatable where Provider.Value: Equatable {}
+extension Default: Hashable where Provider.Value: Hashable {}
+
+/// Decodes a non-blank string, treating missing, `null`, whitespace-only, or mistyped values as `Provider.defaultValue`.
+@propertyWrapper
+struct NonBlankDefault<Provider: DefaultValue>: Decodable where Provider.Value == String {
+    var wrappedValue: String
+
+    init(wrappedValue: String = Provider.defaultValue) {
+        self.wrappedValue = wrappedValue
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let raw = try? c.decode(String.self),
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            wrappedValue = raw
+        } else {
+            wrappedValue = Provider.defaultValue
+        }
+    }
+}
+
+extension NonBlankDefault: Equatable, Hashable {}
+
+/// Decodes an optional string where missing, `null`, blank/whitespace-only, or mistyped values become `nil`.
+@propertyWrapper
+struct NonBlank: Decodable, Equatable, Hashable {
+    var wrappedValue: String?
+
+    init(wrappedValue: String? = nil) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let raw = try? c.decode(String.self),
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            wrappedValue = raw
+        } else {
+            wrappedValue = nil
+        }
+    }
+}
+
+/// Decodes an integer that may arrive as a JSON integer or float, defaulting to `0`.
+@propertyWrapper
+struct LossyInt: Decodable, Equatable, Hashable {
+    var wrappedValue: Int
+
+    init(wrappedValue: Int = 0) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let i = try? c.decode(Int.self) {
+            wrappedValue = i
+        } else if let d = try? c.decode(Double.self) {
+            wrappedValue = Int(d)
+        } else {
+            wrappedValue = 0
+        }
+    }
+}
+
+/// Decodes an optional integer that may arrive as a JSON integer or float, defaulting to `nil`.
+@propertyWrapper
+struct OptionalLossyInt: Decodable, Equatable, Hashable {
+    var wrappedValue: Int?
+
+    init(wrappedValue: Int? = nil) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let i = try? c.decode(Int.self) {
+            wrappedValue = i
+        } else if let d = try? c.decode(Double.self) {
+            wrappedValue = Int(d)
+        } else {
+            wrappedValue = nil
+        }
+    }
+}
+
+/// Decodes an optional value defensively, treating missing, `null`, or mistyped values as `nil`.
+@propertyWrapper
+struct LossyOptional<T: Decodable>: Decodable {
+    var wrappedValue: T?
+
+    init(wrappedValue: T? = nil) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        wrappedValue = try? c.decode(T.self)
+    }
+}
+
+extension LossyOptional: Equatable where T: Equatable {}
+extension LossyOptional: Hashable where T: Hashable {}
+
+extension KeyedDecodingContainer {
+    func decode<P: DefaultValue>(_ type: Default<P>.Type, forKey key: Key) throws -> Default<P> {
+        (try? decodeIfPresent(type, forKey: key)) ?? Default(wrappedValue: P.defaultValue)
+    }
+
+    func decode<P: DefaultValue>(_ type: NonBlankDefault<P>.Type, forKey key: Key) throws -> NonBlankDefault<P>
+    where P.Value == String {
+        (try? decodeIfPresent(type, forKey: key)) ?? NonBlankDefault(wrappedValue: P.defaultValue)
+    }
+
+    func decode(_ type: NonBlank.Type, forKey key: Key) throws -> NonBlank {
+        (try? decodeIfPresent(type, forKey: key)) ?? NonBlank(wrappedValue: nil)
+    }
+
+    func decode(_ type: LossyInt.Type, forKey key: Key) throws -> LossyInt {
+        (try? decodeIfPresent(type, forKey: key)) ?? LossyInt(wrappedValue: 0)
+    }
+
+    func decode(_ type: OptionalLossyInt.Type, forKey key: Key) throws -> OptionalLossyInt {
+        (try? decodeIfPresent(type, forKey: key)) ?? OptionalLossyInt(wrappedValue: nil)
+    }
+
+    func decode<T: Decodable>(_ type: LossyOptional<T>.Type, forKey key: Key) throws -> LossyOptional<T> {
+        (try? decodeIfPresent(type, forKey: key)) ?? LossyOptional(wrappedValue: nil)
+    }
+}
+
+enum Defaults {
+    enum EmptyString: DefaultValue { static var defaultValue: String { "" } }
+    enum False: DefaultValue { static var defaultValue: Bool { false } }
+    enum ZeroDouble: DefaultValue { static var defaultValue: Double { 0 } }
+    enum OneDouble: DefaultValue { static var defaultValue: Double { 1 } }
+    enum EmptyArray<T: Decodable>: DefaultValue { static var defaultValue: [T] { [] } }
+    enum EmptyDict<K: Hashable & Decodable, V: Decodable>: DefaultValue { static var defaultValue: [K: V] { [:] } }
+
+    enum LocalOnlySync: DefaultValue { static var defaultValue: SyncStatusSummary { .localOnly } }
+    enum UUIDFallback: DefaultValue { static var defaultValue: String { UUID().uuidString } }
+    enum LinkType: DefaultValue { static var defaultValue: String { "link" } }
+    enum InboxSpace: DefaultValue { static var defaultValue: String { "inbox" } }
+    enum ActiveStatus: DefaultValue { static var defaultValue: String { "active" } }
+    enum UserSource: DefaultValue { static var defaultValue: String { "user" } }
+    enum BrainRoot: DefaultValue { static var defaultValue: String { "brain" } }
+    enum CaptureKindNode: DefaultValue { static var defaultValue: String { "capture" } }
+    enum UnknownAuth: DefaultValue { static var defaultValue: String { "unknown" } }
+    enum LocalProvider: DefaultValue { static var defaultValue: String { "local" } }
+    enum AutoProvider: DefaultValue { static var defaultValue: String { "auto" } }
+    enum PromptV1: DefaultValue { static var defaultValue: String { "v1" } }
+    enum LinkThreshold: DefaultValue { static var defaultValue: Double { 0.72 } }
+    enum IdleStatus: DefaultValue { static var defaultValue: String { "idle" } }
+    enum CohereModelID: DefaultValue { static var defaultValue: String { "mlx-community/cohere-transcribe-2.0-8bit" } }
+    enum CohereDownloadGB: DefaultValue { static var defaultValue: Double { 2.4 } }
+    enum DefaultVideoTranscription: DefaultValue { static var defaultValue: VideoTranscriptionSettings { VideoTranscriptionSettings() } }
+    enum DefaultVideoTranscriptionStatus: DefaultValue { static var defaultValue: VideoTranscriptionStatus { VideoTranscriptionStatus() } }
+    enum DefaultVideoModelDownload: DefaultValue { static var defaultValue: VideoModelDownloadState { VideoModelDownloadState() } }
+}
+
+// MARK: - API error envelope
+
+struct ApiErrorBody: Decodable, Equatable {
+    @NonBlank var code: String?
+    @NonBlank var error: String?
+    @NonBlank var details: String?
 }
 
 // MARK: - Status
@@ -53,99 +206,87 @@ struct DaemonEvent: Decodable, Equatable {
     let revision: UInt64
 }
 
-
 struct DaemonStatus: Decodable, Equatable {
-    let version: String
-    let vaultDir: String
-    let deviceID: String
-    let deviceName: String
-    let captureCount: Int
-    let pinnedCount: Int
-    let typeCounts: [String: Int]
-    let spaceCounts: [SpaceCount]
-    let sync: SyncStatusSummary
-    let embeddingModel: String?
-    let embeddedCount: Int
-    let decisionsProvider: String?
+    @Default<Defaults.EmptyString> var version: String
+    @Default<Defaults.EmptyString> var vaultDir: String
+    @Default<Defaults.EmptyString> var deviceName: String
+    @LossyInt var captureCount: Int
+    @LossyInt var pinnedCount: Int
+    @Default<Defaults.EmptyDict<String, Int>> var typeCounts: [String: Int]
+    @Default<Defaults.EmptyArray<SpaceCount>> var spaceCounts: [SpaceCount]
+    @Default<Defaults.LocalOnlySync> var sync: SyncStatusSummary
+    @NonBlank var embeddingModel: String?
+    @LossyInt var embeddedCount: Int
+    @NonBlank var decisionsProvider: String?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        embeddingModel = c.text("embedding_model")
-        embeddedCount = c.int("embedded_count") ?? 0
-        decisionsProvider = c.text("decisions_provider")
-        version = c.value("version", or: "")
-        vaultDir = c.value("vault_dir", or: "")
-        deviceID = c.value("device_id", or: "")
-        deviceName = c.value("device_name", or: "")
-        captureCount = c.int("capture_count") ?? 0
-        pinnedCount = c.int("pinned_count") ?? 0
-        typeCounts = c.value("type_counts", or: [:])
-        spaceCounts = c.value("space_counts", or: [])
-        sync = c.value("sync", or: .localOnly)
+    enum CodingKeys: String, CodingKey {
+        case version
+        case vaultDir = "vault_dir"
+        case deviceName = "device_name"
+        case captureCount = "capture_count"
+        case pinnedCount = "pinned_count"
+        case typeCounts = "type_counts"
+        case spaceCounts = "space_counts"
+        case sync
+        case embeddingModel = "embedding_model"
+        case embeddedCount = "embedded_count"
+        case decisionsProvider = "decisions_provider"
     }
 
     func spaceName(for slug: String) -> String {
         spaceCounts.first { $0.slug == slug }?.name ?? Format.titleCase(slug: slug)
     }
-
-    func count(of kind: CaptureKind) -> Int {
-        typeCounts.reduce(0) { $0 + (CaptureKind(raw: $1.key) == kind ? $1.value : 0) }
-    }
 }
 
 struct SyncStatusSummary: Decodable, Equatable {
-    let enabled: Bool
-    let serverURL: String?
-    let vaultID: String?
-    let lastSyncedRev: Int
-    let lastSyncAt: String?
-    let pendingChanges: Int
-    let conflicts: [String]
+    @Default<Defaults.False> var enabled: Bool
+    @NonBlank var serverURL: String?
+    @NonBlank var vaultID: String?
+    @NonBlank var lastSyncAt: String?
+    @LossyInt var pendingChanges: Int
+    @Default<Defaults.EmptyArray<String>> var conflicts: [String]
 
     static let localOnly = SyncStatusSummary(
-        enabled: false, serverURL: nil, vaultID: nil, lastSyncedRev: 0,
+        enabled: false, serverURL: nil, vaultID: nil,
         lastSyncAt: nil, pendingChanges: 0, conflicts: []
     )
 
     init(
-        enabled: Bool, serverURL: String?, vaultID: String?, lastSyncedRev: Int,
+        enabled: Bool, serverURL: String?, vaultID: String?,
         lastSyncAt: String?, pendingChanges: Int, conflicts: [String]
     ) {
         self.enabled = enabled
         self.serverURL = serverURL
         self.vaultID = vaultID
-        self.lastSyncedRev = lastSyncedRev
         self.lastSyncAt = lastSyncAt
         self.pendingChanges = pendingChanges
         self.conflicts = conflicts
     }
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        enabled = c.value("enabled", or: false)
-        serverURL = c.text("server_url")
-        vaultID = c.text("vault_id")
-        lastSyncedRev = c.int("last_synced_rev") ?? 0
-        lastSyncAt = c.text("last_sync_at")
-        pendingChanges = c.int("pending_changes") ?? 0
-        conflicts = c.value("conflicts", or: [])
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case serverURL = "server_url"
+        case vaultID = "vault_id"
+        case lastSyncAt = "last_sync_at"
+        case pendingChanges = "pending_changes"
+        case conflicts
     }
 }
 
 struct SpaceCount: Decodable, Identifiable, Equatable {
     var id: String { slug }
-    let slug: String
-    let name: String
-    let description: String
-    let count: Int
+    @Default<Defaults.EmptyString> var slug: String
+    @NonBlank private var rawName: String?
+    @Default<Defaults.EmptyString> var description: String
+    @LossyInt var count: Int
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        let slug = c.value("slug", or: "")
-        self.slug = slug
-        name = c.text("name") ?? Format.titleCase(slug: slug)
-        description = c.value("description", or: "")
-        count = c.int("count") ?? 0
+    var name: String { rawName ?? Format.titleCase(slug: slug) }
+
+    enum CodingKeys: String, CodingKey {
+        case slug
+        case rawName = "name"
+        case description
+        case count
     }
 }
 
@@ -179,7 +320,6 @@ protocol CaptureDescribing {
 
 extension CaptureDescribing {
     var kind: CaptureKind { CaptureKind(raw: type) }
-    var isArchived: Bool { status.lowercased() == "archived" }
     var hasIntent: Bool { !intent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var webURL: URL? { sourceURL.flatMap { URL(string: $0) } }
 
@@ -194,136 +334,116 @@ extension CaptureDescribing {
 }
 
 struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
-    let id: String
-    let type: String
-    let title: String
-    let author: String?
-    let domain: String?
-    let thumbnailURL: String?
-    let durationSecs: Int?
-    let wordCount: Int?
-    let summary: String?
-    let attachmentPath: String?
-    let space: String
-    let intent: String
-    let tags: [String]
-    let sourceURL: String?
-    let capturedAt: String
-    let confidence: Double?
-    let status: String
-    let pinned: Bool
+    @NonBlankDefault<Defaults.UUIDFallback> var id: String
+    @Default<Defaults.LinkType> var type: String
+    @Default<Defaults.EmptyString> var title: String
+    @NonBlank var author: String?
+    @NonBlank var domain: String?
+    @NonBlank var thumbnailURL: String?
+    @OptionalLossyInt var durationSecs: Int?
+    @OptionalLossyInt var wordCount: Int?
+    @NonBlank var summary: String?
+    @NonBlank var attachmentPath: String?
+    @Default<Defaults.InboxSpace> var space: String
+    @Default<Defaults.EmptyString> var intent: String
+    @Default<Defaults.EmptyArray<String>> var tags: [String]
+    @NonBlank var sourceURL: String?
+    @Default<Defaults.EmptyString> var capturedAt: String
+    @LossyOptional var confidence: Double?
+    @NonBlankDefault<Defaults.ActiveStatus> var status: String
+    @Default<Defaults.False> var pinned: Bool
     /// Background enrichment state: "pending", "done", "failed", or nil.
-    let enrichmentStatus: String?
-    let score: Double
-    let snippet: String
-    let group: String?
-    let mediaCategory: String?
+    @NonBlank var enrichmentStatus: String?
+    @Default<Defaults.ZeroDouble> var score: Double
+    @Default<Defaults.EmptyString> var snippet: String
+    @NonBlank var group: String?
+    @NonBlank var mediaCategory: String?
     /// Links in and out. Zero when the daemon omits it.
-    let linkCount: Int
+    @LossyInt var linkCount: Int
     /// Opens from the app and agents combined.
-    let accessCount: Int
+    @LossyInt var accessCount: Int
     /// Reads by agents over MCP. Zero when the daemon omits it.
-    let agentReads: Int
+    @LossyInt var agentReads: Int
     /// The agent that read it last, as it named itself ("claude-code").
-    let lastAgent: String?
+    @NonBlank var lastAgent: String?
+    /// Most recent handoff recorded on this capture, avoiding N+1 detail fetches in Ask.
+    @LossyOptional var lastHandoff: CaptureHandoff?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        group = c.text("group")
-        mediaCategory = c.text("media_category")
-        linkCount = c.int("link_count") ?? 0
-        accessCount = c.int("access_count") ?? 0
-        agentReads = c.int("agent_reads") ?? 0
-        lastAgent = c.text("last_agent")
-        id = c.text("id") ?? UUID().uuidString
-        type = c.value("type", or: "link")
-        title = c.value("title", or: "")
-        author = c.text("author")
-        domain = c.text("domain")
-        thumbnailURL = c.text("thumbnail_url")
-        durationSecs = c.int("duration_secs")
-        wordCount = c.int("word_count")
-        summary = c.text("summary")
-        attachmentPath = c.text("attachment_path")
-        space = c.value("space", or: "inbox")
-        intent = c.value("intent", or: "")
-        tags = c.value("tags", or: [])
-        sourceURL = c.text("source_url")
-        capturedAt = c.value("captured_at", or: "")
-        confidence = c.optional("confidence")
-        status = c.text("status") ?? "active"
-        pinned = c.value("pinned", or: false)
-        enrichmentStatus = c.text("enrichment_status")
-        score = c.value("score", or: 0)
-        snippet = c.value("snippet", or: "")
+    enum CodingKeys: String, CodingKey {
+        case id, type, title, author, domain
+        case thumbnailURL = "thumbnail_url"
+        case durationSecs = "duration_secs"
+        case wordCount = "word_count"
+        case summary
+        case attachmentPath = "attachment_path"
+        case space, intent, tags
+        case sourceURL = "source_url"
+        case capturedAt = "captured_at"
+        case confidence, status, pinned
+        case enrichmentStatus = "enrichment_status"
+        case score, snippet, group
+        case mediaCategory = "media_category"
+        case linkCount = "link_count"
+        case accessCount = "access_count"
+        case agentReads = "agent_reads"
+        case lastAgent = "last_agent"
+        case lastHandoff = "last_handoff"
     }
 }
 
 struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
-    let id: String
-    let type: String
-    let title: String
-    let author: String?
-    let sourceURL: String?
-    let domain: String?
-    let thumbnailURL: String?
-    let durationSecs: Int?
-    let wordCount: Int?
-    let summary: String?
-    let attachmentPath: String?
-    let capturedAt: String
-    let space: String
-    let intent: String
-    let tags: [String]
-    let confidence: Double?
-    let status: String
-    let pinned: Bool
+    @Default<Defaults.EmptyString> var id: String
+    @Default<Defaults.LinkType> var type: String
+    @Default<Defaults.EmptyString> var title: String
+    @NonBlank var author: String?
+    @NonBlank var sourceURL: String?
+    @NonBlank var domain: String?
+    @NonBlank var thumbnailURL: String?
+    @OptionalLossyInt var durationSecs: Int?
+    @OptionalLossyInt var wordCount: Int?
+    @NonBlank var summary: String?
+    @NonBlank var attachmentPath: String?
+    @Default<Defaults.EmptyString> var capturedAt: String
+    @Default<Defaults.InboxSpace> var space: String
+    @Default<Defaults.EmptyString> var intent: String
+    @Default<Defaults.EmptyArray<String>> var tags: [String]
+    @LossyOptional var confidence: Double?
+    @NonBlankDefault<Defaults.ActiveStatus> var status: String
+    @Default<Defaults.False> var pinned: Bool
     /// Background enrichment state: "pending", "done", "failed", or nil.
-    let enrichmentStatus: String?
-    let group: String?
-    let mediaCategory: String?
-    let links: [CaptureLink]
-    let handoffs: [CaptureHandoff]
+    @NonBlank var enrichmentStatus: String?
+    @NonBlank var group: String?
+    @NonBlank var mediaCategory: String?
+    @Default<Defaults.EmptyArray<CaptureLink>> var links: [CaptureLink]
+    @Default<Defaults.EmptyArray<CaptureHandoff>> var handoffs: [CaptureHandoff]
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        group = c.text("group")
-        mediaCategory = c.text("media_category")
-        links = c.value("links", or: [])
-        handoffs = c.value("handoffs", or: [])
-        id = c.value("id", or: "")
-        type = c.value("type", or: "link")
-        title = c.value("title", or: "")
-        author = c.text("author")
-        sourceURL = c.text("source_url")
-        domain = c.text("domain")
-        thumbnailURL = c.text("thumbnail_url")
-        durationSecs = c.int("duration_secs")
-        wordCount = c.int("word_count")
-        summary = c.text("summary")
-        attachmentPath = c.text("attachment_path")
-        capturedAt = c.value("captured_at", or: "")
-        space = c.value("space", or: "inbox")
-        intent = c.value("intent", or: "")
-        tags = c.value("tags", or: [])
-        confidence = c.optional("confidence")
-        status = c.text("status") ?? "active"
-        pinned = c.value("pinned", or: false)
-        enrichmentStatus = c.text("enrichment_status")
+    enum CodingKeys: String, CodingKey {
+        case id, type, title, author
+        case sourceURL = "source_url"
+        case domain
+        case thumbnailURL = "thumbnail_url"
+        case durationSecs = "duration_secs"
+        case wordCount = "word_count"
+        case summary
+        case attachmentPath = "attachment_path"
+        case capturedAt = "captured_at"
+        case space, intent, tags, confidence, status, pinned
+        case enrichmentStatus = "enrichment_status"
+        case group
+        case mediaCategory = "media_category"
+        case links, handoffs
     }
 }
 
 struct CaptureItemResponse: Decodable, Equatable {
     let frontmatter: CaptureFrontmatter
-    let body: String
-    let relPath: String
+    @Default<Defaults.EmptyString> var body: String
+}
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        frontmatter = try c.decode(CaptureFrontmatter.self, forKey: AnyKey("frontmatter"))
-        body = c.value("body", or: "")
-        relPath = c.value("rel_path", or: "")
-    }
+/// One cursor-paginated slice of captures returned from `GET /api/v1/captures`.
+struct CapturePage: Equatable {
+    let items: [SearchHit]
+    let nextCursor: String?
 }
 
 /// Encoded with `.convertToSnakeCase`; nil fields are omitted.
@@ -362,93 +482,56 @@ struct CapturePatch: Encodable {
 }
 
 struct PreviewResponse: Decodable, Equatable {
-    let url: String
-    let captureType: String?
-    let title: String?
-    let author: String?
-    let domain: String?
-    let thumbnailURL: String?
-    let durationSecs: Int?
-    let summary: String?
-    let alreadySavedID: String?
-    let suggestedSpace: String?
+    @Default<Defaults.EmptyString> var url: String
+    @NonBlank var captureType: String?
+    @NonBlank var title: String?
+    @NonBlank var author: String?
+    @NonBlank var domain: String?
+    @NonBlank var thumbnailURL: String?
+    @OptionalLossyInt var durationSecs: Int?
+    @NonBlank var summary: String?
+    @NonBlank var alreadySavedID: String?
+    @NonBlank var suggestedSpace: String?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        url = c.value("url", or: "")
-        captureType = c.text("capture_type") ?? c.text("type")
-        title = c.text("title")
-        author = c.text("author")
-        domain = c.text("domain")
-        thumbnailURL = c.text("thumbnail_url")
-        durationSecs = c.int("duration_secs")
-        summary = c.text("summary")
-        alreadySavedID = c.text("already_saved_id")
-        suggestedSpace = c.text("suggested_space")
+    enum CodingKeys: String, CodingKey {
+        case url
+        case captureType = "capture_type"
+        case title, author, domain
+        case thumbnailURL = "thumbnail_url"
+        case durationSecs = "duration_secs"
+        case summary
+        case alreadySavedID = "already_saved_id"
+        case suggestedSpace = "suggested_space"
     }
 }
 
 // MARK: - Agents
 
 struct ScanReport: Decodable, Equatable {
-    let harnesses: [HarnessReport]
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        harnesses = c.value("harnesses", or: [])
-    }
+    @Default<Defaults.EmptyArray<HarnessReport>> var harnesses: [HarnessReport]
 }
 
 struct HarnessReport: Decodable, Identifiable, Equatable {
     var id: String { slug }
-    let slug: String
-    let displayName: String
-    let detected: Bool
-    let engramConnected: Bool?
-    let rootDir: String
-    let mcps: [McpServerDef]
+    @NonBlank private var rawID: String?
+    @Default<Defaults.EmptyString> var displayName: String
+    @Default<Defaults.False> var detected: Bool
+    @Default<Defaults.False> var isEngramConnected: Bool
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        let name = c.value("display_name", or: "")
-        displayName = name
-        slug = c.text("id") ?? AgentCatalog.slug(fromName: name)
-        detected = c.value("detected", or: false)
-        engramConnected = c.optional("engram_connected")
-        rootDir = c.value("root_dir", or: "")
-        mcps = c.value("mcps", or: [])
-    }
+    var slug: String { rawID ?? AgentCatalog.slug(fromName: displayName) }
 
-    /// Connected when the daemon says so, or when an `engram` server is already listed.
-    var isEngramConnected: Bool {
-        engramConnected == true || mcps.contains { $0.name.lowercased() == "engram" }
-    }
-}
-
-struct McpServerDef: Decodable, Equatable {
-    let name: String
-    let enabled: Bool
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        name = c.value("name", or: "")
-        enabled = c.value("enabled", or: true)
+    enum CodingKeys: String, CodingKey {
+        case rawID = "id"
+        case displayName = "display_name"
+        case detected
+        case isEngramConnected = "engram_connected"
     }
 }
 
 // MARK: - Sync
 
-struct SyncCycleReport: Decodable {
-    let pulled: Int
-    let pushed: Int
-    let conflicts: [String]
-    let latestRev: Int
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        pulled = c.int("pulled") ?? 0
-        pushed = c.int("pushed") ?? 0
-        conflicts = c.value("conflicts", or: [])
-        latestRev = c.int("latest_rev") ?? 0
-    }
+struct SyncCycleReport: Decodable, Equatable {
+    @LossyInt var pulled: Int
+    @LossyInt var pushed: Int
+    @Default<Defaults.EmptyArray<String>> var conflicts: [String]
 }

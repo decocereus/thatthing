@@ -5,7 +5,7 @@
 //! OpenAI-compatible `/v1/embeddings` endpoint (Ollama, LM Studio, OpenAI). [`SemanticEngine`]
 //! wraps one embedder with a small query cache and the jobs that keep `capture_embeddings` fresh.
 
-use crate::sqlite::{BrainIndex, PendingEmbedding, SemanticQuery};
+use crate::sqlite::{PendingEmbedding, SemanticQuery};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use engram_protocol::{CaptureItem, EmbeddingConfig};
@@ -93,7 +93,7 @@ fn truncate_chars(s: &str, max: usize) -> &str {
 }
 
 fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    engram_core::collapse_whitespace(s)
 }
 
 /// Scale `v` to unit length in place. Returns `false` for zero or non-finite vectors.
@@ -238,11 +238,6 @@ mod apple {
                 dim,
             })
         }
-
-        /// Embed on the calling thread.
-        pub fn embed_blocking(&self, text: &str) -> Result<Vec<f32>> {
-            embed_with(&self.handle, self.dim, text)
-        }
     }
 
     fn embed_with(handle: &Mutex<Handle>, dim: usize, text: &str) -> Result<Vec<f32>> {
@@ -312,23 +307,19 @@ pub struct OpenAiCompatEmbedder {
 
 impl OpenAiCompatEmbedder {
     pub fn new(cfg: &EmbeddingConfig) -> Result<Self> {
-        let endpoint = cfg.endpoint.trim();
-        let parsed =
-            url::Url::parse(endpoint).with_context(|| format!("invalid embeddings.endpoint {endpoint:?}"))?;
-        anyhow::ensure!(
-            matches!(parsed.scheme(), "http" | "https"),
-            "embeddings.endpoint must use http or https scheme"
-        );
+        let endpoint = engram_core::validate_http_url(&cfg.endpoint)
+            .with_context(|| format!("invalid embeddings.endpoint {:?}", cfg.endpoint))?;
         if cfg.model.trim().is_empty() {
             bail!("embeddings.model is empty");
         }
         let client = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .connect_timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             client,
-            endpoint: endpoint.to_string(),
+            endpoint,
             model: cfg.model.trim().to_string(),
             api_key_env: cfg.api_key_env.trim().to_string(),
             dim: AtomicUsize::new(0),
@@ -513,25 +504,39 @@ impl SemanticEngine {
     /// Embed one indexed capture if its stored vector is missing or stale.
     /// Returns `true` when a new vector was written.
     pub async fn embed_capture(&self, index_db: &Path, id: &str) -> Result<bool> {
+        let pool = crate::pool::BrainPool::open(index_db)?;
+        self.embed_capture_pool(&pool, id).await
+    }
+
+    /// Pooled variant of [`Self::embed_capture`] that avoids reopening SQLite.
+    pub async fn embed_capture_pool(&self, pool: &crate::pool::BrainPool, id: &str) -> Result<bool> {
         let _slot = self.index_slots.acquire().await?;
-        let job = BrainIndex::open(index_db)?.embedding_job(id, self.model_id())?;
+        let job = pool.with_read(|idx| idx.embedding_job_for_dim(id, self.model_id(), self.embedder.dim()))?;
         let Some(job) = job else {
             return Ok(false);
         };
         let vector = self.embedder.embed(&job.text).await?;
-        BrainIndex::open(index_db)?.upsert_embedding(&job.capture_id, self.model_id(), &job.content_hash, &vector)
+        pool.with_write(|idx| idx.upsert_embedding(&job.capture_id, self.model_id(), &job.content_hash, &vector))
     }
 
     /// Embed every capture whose vector is missing or stale, in small batches that yield
     /// between them. Returns how many vectors were written.
     pub async fn backfill(&self, index_db: &Path) -> Result<usize> {
+        let pool = crate::pool::BrainPool::open(index_db)?;
+        self.backfill_pool(&pool).await
+    }
+
+    /// Pooled variant of [`Self::backfill`] that avoids reopening SQLite on every batch.
+    pub async fn backfill_pool(&self, pool: &crate::pool::BrainPool) -> Result<usize> {
         let mut written = 0usize;
         // Only skipped/failed/stale capture IDs live here so the common path stays O(N).
         let mut skip: HashSet<String> = HashSet::new();
         let mut failures = 0usize;
         loop {
-            let jobs: Vec<PendingEmbedding> = BrainIndex::open(index_db)?
-                .embedding_jobs(self.model_id(), BACKFILL_BATCH + skip.len())?
+            let jobs: Vec<PendingEmbedding> = pool
+                .with_read(|idx| {
+                    idx.embedding_jobs_for_dim(self.model_id(), self.embedder.dim(), BACKFILL_BATCH + skip.len())
+                })?
                 .into_iter()
                 .filter(|j| !skip.contains(&j.capture_id))
                 .take(BACKFILL_BATCH)
@@ -569,14 +574,24 @@ impl SemanticEngine {
                 }
             }
             if !done.is_empty() {
-                let idx = BrainIndex::open(index_db)?;
-                for (job, vector) in &done {
-                    if idx.upsert_embedding(&job.capture_id, self.model_id(), &job.content_hash, vector)? {
-                        written += 1;
-                    } else {
-                        skip.insert(job.capture_id.clone());
+                let model = self.model_id();
+                let dim = self.embedder.dim();
+                pool.with_write(|idx| {
+                    let rows: Vec<(&str, &str, &str, &[f32])> = done
+                        .iter()
+                        .map(|(j, v)| (j.capture_id.as_str(), model, j.content_hash.as_str(), v.as_slice()))
+                        .collect();
+                    let batch_written = idx.upsert_embeddings_batch(&rows)?;
+                    written += batch_written;
+                    if batch_written < done.len() {
+                        for (j, _) in &done {
+                            if idx.embedding_job_for_dim(&j.capture_id, model, dim)?.is_some() {
+                                skip.insert(j.capture_id.clone());
+                            }
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
             tokio::task::yield_now().await;
         }

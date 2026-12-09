@@ -591,12 +591,10 @@ dependencies = [
  "engram-protocol",
  "futures-util",
  "reqwest",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
  "url",
 ]
 
@@ -605,32 +603,22 @@ name = "engram-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
- "base64 0.22.1",
- "chrono",
  "clap",
  "dirs",
- "engram-agent-bridge",
  "engram-core",
  "engram-crypto",
+ "engram-daemon",
  "engram-index",
  "engram-mcp",
  "engram-protocol",
  "engram-server",
  "engram-sync",
- "futures-util",
- "notify-debouncer-mini",
  "reqwest",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tower",
- "tower-http",
- "tracing",
  "tracing-subscriber",
- "url",
  "uuid",
 ]
 
@@ -648,7 +636,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
- "thiserror",
  "toml",
  "toml_edit",
  "ulid",
@@ -666,9 +653,39 @@ dependencies = [
  "blake3",
  "chacha20poly1305",
  "rand 0.8.8",
- "serde",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "engram-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "dirs",
+ "engram-agent-bridge",
+ "engram-core",
+ "engram-crypto",
+ "engram-index",
+ "engram-mcp",
+ "engram-protocol",
+ "engram-server",
+ "engram-sync",
+ "futures-util",
+ "notify-debouncer-mini",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -684,7 +701,6 @@ dependencies = [
  "chrono",
  "engram-core",
  "engram-protocol",
- "futures-util",
  "reqwest",
  "rusqlite",
  "serde",
@@ -700,6 +716,7 @@ name = "engram-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "dirs",
  "engram-core",
  "engram-index",
@@ -731,9 +748,9 @@ dependencies = [
  "axum",
  "chrono",
  "engram-protocol",
- "futures-util",
  "hex",
  "hmac",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -741,8 +758,6 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
- "tokio-stream",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -758,17 +773,15 @@ dependencies = [
  "chrono",
  "engram-core",
  "engram-crypto",
- "engram-index",
  "engram-protocol",
  "engram-server",
- "notify",
- "notify-debouncer-mini",
  "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "walkdir",
 ]
 
@@ -2735,7 +2748,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -2823,7 +2835,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 

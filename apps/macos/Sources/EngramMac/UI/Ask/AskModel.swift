@@ -64,18 +64,7 @@ final class AskModel: ObservableObject {
 
     func loadRecent() async {
         guard let hits = try? await client.fetchCaptures(CaptureQuery(limit: 3)) else { return }
-        var saves = hits.map { RecentSave(hit: $0) }
-        await withTaskGroup(of: (String, CaptureHandoff?).self) { group in
-            for hit in hits {
-                group.addTask { [client] in
-                    let item = try? await client.fetchCaptureDetail(id: hit.id)
-                    return (hit.id, item?.frontmatter.handoffs.max { $0.startedAt < $1.startedAt })
-                }
-            }
-            for await (id, handoff) in group {
-                if let i = saves.firstIndex(where: { $0.id == id }) { saves[i].handoff = handoff }
-            }
-        }
+        let saves = hits.map { RecentSave(hit: $0, handoff: $0.lastHandoff) }
         if saves != recent { recent = saves }
     }
 
@@ -144,24 +133,39 @@ final class AskModel: ObservableObject {
             await pendingDefaultPatch?.value
             guard !Task.isCancelled, askGeneration == generation else { return }
             do {
+                var pending = ""
+                var lastFlush = ContinuousClock.now
+                let flush = {
+                    guard !pending.isEmpty else { return }
+                    self.answer += pending
+                    pending = ""
+                    lastFlush = .now
+                }
                 for try await event in client.ask(q, harness: nil) {
                     guard askGeneration == generation else { return }
                     switch event {
                     case .sources(let hits, let harness):
                         sources = hits
                         activeHarness = harness.isEmpty ? nil : harness
-                    case .delta(let chunk): answer += chunk
+                    case .delta(let chunk):
+                        pending += chunk
+                        if self.answer.isEmpty || ContinuousClock.now - lastFlush >= .milliseconds(33) {
+                            flush()
+                        }
                     case .done(let full):
+                        flush()
                         if !full.isEmpty { answer = full }
                         answering = false
                         return
                     case .failed(let message, _, let login):
+                        flush()
                         answerError = message
                         loginCommand = login
                         answering = false
                         return
                     }
                 }
+                flush()
             } catch is CancellationError {
                 return
             } catch {

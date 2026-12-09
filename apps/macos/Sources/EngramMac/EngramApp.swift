@@ -1,11 +1,23 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 @main
 enum EngramMain {
     @MainActor
     static func main() {
+        signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
+        if let snapshotDir = ProcessInfo.processInfo.environment["ENGRAM_DEV_SNAPSHOT_DIR"], !snapshotDir.isEmpty {
+            app.setActivationPolicy(.prohibited)
+            do {
+                try UISnapshotRenderer.renderAll(to: snapshotDir)
+                exit(0)
+            } catch {
+                fputs("UISnapshotRenderer failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(DevSpace.isOn ? .accessory : .regular)
@@ -27,9 +39,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var mainWindow: MainWindow?
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
-    private var workspaceObserver: NSObjectProtocol?
-    /// The last app in front before Engram. Capture reads its tab and selection.
-    private var lastExternalApp: NSRunningApplication?
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     /// The capture shortcut that is actually registered. ⌥⌘E when ⌥Space is taken.
@@ -46,7 +55,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         app.applyTheme()
         buildMainMenu()
         if !DevSpace.isOn { setupMenuBar() }
-        trackExternalApps()
 
         app.openSettings = { [weak self] pane in self?.showSettings(pane) }
         app.openCapture = { [weak self] in self?.showCapture() }
@@ -118,7 +126,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
         client.stopManagedDaemon()
     }
 
@@ -155,7 +162,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func showCapture() {
-        capture.show(context: CaptureSettings.attachContext ? ContextGrabber.capture(targetApp: captureTarget()) : nil)
+        let context: GrabbedContext? = CaptureSettings.attachContext
+            ? captureTarget().map { ContextGrabber.capture(targetApp: $0) }
+            : nil
+        capture.show(context: context)
     }
 
     private func confirmSave(prefix: String, name: String?, count: Int?, tint: Color) {
@@ -184,27 +194,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: - Capture target
 
-    private func trackExternalApps() {
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
-            lastExternalApp = front
-        }
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            Task { @MainActor in
-                guard let self, app.processIdentifier != self.ownPID else { return }
-                self.lastExternalApp = app
-            }
-        }
-    }
-
     private func captureTarget() -> NSRunningApplication? {
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
-            lastExternalApp = front
             return front
         }
-        if lastExternalApp?.isTerminated == true { lastExternalApp = nil }
         // From inside Engram the thought is about nothing on screen, so grab no context.
         return nil
     }
@@ -265,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.tabbingMode = .disallowed
         window.delegate = self
         window.backgroundColor = NSColor(Palette.ground)
-        window.contentView = pinnedHost(SettingsView(app: app, client: client, delegate: self), size: size)
+        window.contentView = pinnedHost(SettingsView(app: app, client: client), size: size)
         window.setContentSize(size)
         window.center()
         return window
@@ -294,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.isMovableByWindowBackground = true
         window.delegate = self
         window.backgroundColor = NSColor(Palette.ground)
-        window.contentView = pinnedHost(OnboardingView(app: app, client: client, delegate: self) { [weak self] in
+        window.contentView = pinnedHost(OnboardingView(app: app, client: client) { [weak self] in
             UserDefaults.standard.set(true, forKey: "onboarded")
             self?.onboardingWindow?.close()
             self?.showMain()

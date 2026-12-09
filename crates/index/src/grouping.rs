@@ -6,7 +6,7 @@
 //! the user's own harness ([`build_group_naming_prompt`] + [`sanitize_generated_group_name`]) or,
 //! offline, from the words its captures share ([`suggest_local_group_name`]).
 
-use engram_core::normalize_group_path;
+use engram_core::{collapse_whitespace, normalize_group_path};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An active, ungrouped capture with a current embedding.
@@ -59,30 +59,33 @@ pub fn clamp_min_cluster_size(requested: Option<usize>) -> usize {
     requested.unwrap_or(DEFAULT_MIN_CLUSTER_SIZE).clamp(2, 20)
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
+fn normalize_unit(v: &[f32]) -> Option<Vec<f32>> {
+    if v.is_empty() {
+        return None;
     }
-    let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
-    for (x, y) in a.iter().zip(b) {
-        let (x, y) = (f64::from(*x), f64::from(*y));
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+    let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    if norm_sq <= 0.0 || !norm_sq.is_finite() {
+        return None;
     }
-    if na <= 0.0 || nb <= 0.0 {
-        return 0.0;
-    }
-    let sim = dot / (na.sqrt() * nb.sqrt());
-    if sim.is_finite() { sim } else { 0.0 }
+    let inv = (1.0 / norm_sq.sqrt()) as f32;
+    Some(v.iter().map(|&x| x * inv).collect())
 }
 
-/// Group `items` by average-linkage agglomerative clustering.
+fn dot_norm(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let dot: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
+    if dot.is_finite() { dot } else { 0.0 }
+}
+
+/// Group `items` by average-linkage agglomerative clustering (UPGMA via Nearest-Neighbor Chain).
 ///
 /// Two clusters merge only while the mean cosine similarity over all their cross pairs is at
-/// least `similarity_floor`. The result is deterministic: items are ordered by id, ties merge the
-/// pair with the smallest ids first. Returns clusters of at least `min_cluster_size` (clamped to
-/// `2..=20`), each sorted by id, largest first, then by first id.
+/// least `similarity_floor`. Because average linkage is reducible, the O(n²) Nearest-Neighbor
+/// Chain produces the exact same dendrogram as the O(n³) global-max scan. Returns clusters of at
+/// least `min_cluster_size` (clamped to `2..=20`), each sorted by id, largest first, then by
+/// first id.
 pub fn cluster_ungrouped(
     mut items: Vec<UngroupedVector>,
     similarity_floor: f32,
@@ -100,39 +103,73 @@ pub fn cluster_ungrouped(
     }
     let floor = f64::from(similarity_floor);
 
+    let normed: Vec<Option<Vec<f32>>> = items.iter().map(|it| normalize_unit(&it.vector)).collect();
     // `link[a * n + b]`: sum of pairwise similarities between clusters `a` and `b`.
     let mut link = vec![0f64; n * n];
     for a in 0..n {
+        let Some(va) = normed[a].as_deref() else { continue };
         for b in a + 1..n {
-            let sim = cosine(&items[a].vector, &items[b].vector);
+            let Some(vb) = normed[b].as_deref() else { continue };
+            let sim = dot_norm(va, vb);
             link[a * n + b] = sim;
             link[b * n + a] = sim;
         }
     }
-    // A cluster is named by its smallest member index, which merges never change.
+
     let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    let mut alive = vec![true; n];
-    loop {
-        let mut best: Option<(usize, usize, f64)> = None;
-        for a in (0..n).filter(|&a| alive[a]) {
-            for b in (a + 1..n).filter(|&b| alive[b]) {
-                let avg = link[a * n + b] / (members[a].len() * members[b].len()) as f64;
-                if avg >= floor && best.is_none_or(|(_, _, s)| avg > s) {
-                    best = Some((a, b, avg));
-                }
+    let mut active: Vec<usize> = (0..n).collect();
+    let mut chain: Vec<usize> = Vec::with_capacity(n);
+
+    while active.len() > 1 {
+        if chain.is_empty() {
+            chain.push(active[0]);
+        }
+        let u = *chain.last().unwrap();
+        let u_len = members[u].len() as f64;
+        // Find u's nearest active neighbor with deterministic smallest-index tie-breaking.
+        let mut best: Option<(usize, f64)> = None;
+        for &v in &active {
+            if v == u {
+                continue;
+            }
+            let avg = link[u * n + v] / (u_len * members[v].len() as f64);
+            let better = match best {
+                None => true,
+                Some((bv, bs)) => avg > bs || (avg == bs && v < bv),
+            };
+            if better {
+                best = Some((v, avg));
             }
         }
-        let Some((a, b, _)) = best else { break };
-        let moved = std::mem::take(&mut members[b]);
-        members[a].extend(moved);
-        alive[b] = false;
-        for c in (0..n).filter(|&c| alive[c] && c != a) {
-            let sum = link[a * n + c] + link[b * n + c];
-            link[a * n + c] = sum;
-            link[c * n + a] = sum;
+        let Some((v, sim)) = best else { break };
+
+        if chain.len() >= 2 && chain[chain.len() - 2] == v {
+            // Reciprocal nearest neighbors (u, v).
+            chain.pop();
+            chain.pop();
+            if sim < floor {
+                // Under UPGMA reducibility, if the best pair in a component is below `floor`,
+                // neither u nor v can ever participate in any valid merge — remove both from active.
+                active.retain(|&x| x != u && x != v);
+                continue;
+            }
+            let (keep, drop_id) = if u < v { (u, v) } else { (v, u) };
+            let moved = std::mem::take(&mut members[drop_id]);
+            members[keep].extend(moved);
+            active.retain(|&x| x != drop_id);
+            for &c in &active {
+                if c != keep {
+                    let sum = link[keep * n + c] + link[drop_id * n + c];
+                    link[keep * n + c] = sum;
+                    link[c * n + keep] = sum;
+                }
+            }
+        } else {
+            chain.push(v);
         }
     }
 
+    let mut slots: Vec<Option<UngroupedVector>> = items.into_iter().map(Some).collect();
     let mut clusters: Vec<Vec<usize>> = members
         .into_iter()
         .filter(|m| m.len() >= min_size)
@@ -142,7 +179,10 @@ pub fn cluster_ungrouped(
         })
         .collect();
     clusters.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
-    clusters.into_iter().map(|m| m.into_iter().map(|i| items[i].clone()).collect()).collect()
+    clusters
+        .into_iter()
+        .map(|m| m.into_iter().filter_map(|i| slots[i].take()).collect())
+        .collect()
 }
 
 /// Lowercase ASCII words of at least 3 letters that can name a group.
@@ -177,9 +217,10 @@ pub fn match_existing_group(groups: &[String], text: &str) -> Option<String> {
     groups
         .iter()
         .filter(|group| {
-            // Names under 3 letters (`ai`, `ux`) match too much ordinary text.
+            // Names under 3 chars (`ai`, `ux`) match too much ordinary text.
             let matches = |phrase: Vec<String>| {
-                phrase.iter().map(String::len).sum::<usize>() >= 3 && contains_phrase(&tokens, &phrase)
+                let chars: usize = phrase.iter().map(|w| w.chars().count()).sum();
+                chars >= 3 && contains_phrase(&tokens, &phrase)
             };
             matches(match_words(group)) || group.rsplit('/').next().is_some_and(|leaf| matches(match_words(leaf)))
         })
@@ -200,10 +241,6 @@ pub fn group_name_collides(name: &str, taken: &[String]) -> bool {
             || g.strip_prefix(name).is_some_and(|rest| rest.starts_with('/'))
             || name.strip_prefix(g.as_str()).is_some_and(|rest| rest.starts_with('/'))
     })
-}
-
-fn collides(name: &str, taken: &[String]) -> bool {
-    group_name_collides(name, taken)
 }
 
 fn is_filler(name: &str) -> bool {
@@ -243,27 +280,31 @@ pub fn suggest_local_group_name(cluster: &[UngroupedVector], space: &str, existi
     let first = *top.first()?;
 
     let mut candidates = Vec::new();
-    // Two words when the runner-up is nearly as common as the leader.
+    let mut push_unique = |cand: String| {
+        if !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    };
     if let Some((second, docs, _)) = ranked.get(1)
         && docs * 3 >= ranked[0].1 * 2
     {
-        candidates.push(format!("{first}-{second}"));
+        push_unique(format!("{first}-{second}"));
     }
-    candidates.push(first.to_string());
+    push_unique(first.to_string());
     for (i, a) in top.iter().enumerate() {
         for b in top.iter().skip(i + 1) {
-            candidates.push(format!("{a}-{b}"));
+            push_unique(format!("{a}-{b}"));
         }
-        candidates.push((*a).to_string());
+        push_unique((*a).to_string());
     }
     candidates
         .into_iter()
         .filter_map(|c| normalize_group_path(&c))
-        .find(|c| c.len() <= MAX_GROUP_NAME_CHARS && !is_filler(c) && !collides(c, existing_groups))
+        .find(|c| c.len() <= MAX_GROUP_NAME_CHARS && !is_filler(c) && !group_name_collides(c, existing_groups))
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_whitespace(s);
     if collapsed.chars().count() <= max {
         return collapsed;
     }
@@ -359,7 +400,7 @@ pub fn sanitize_generated_group_name(raw: &str, existing_groups: &[String]) -> O
         }
         let path = normalize_group_path(&line.to_lowercase())?;
         let path = path.split('/').take(2).collect::<Vec<_>>().join("/");
-        if path.len() > MAX_GROUP_NAME_CHARS || is_filler(&path) || collides(&path, existing_groups) {
+        if path.len() > MAX_GROUP_NAME_CHARS || is_filler(&path) || group_name_collides(&path, existing_groups) {
             return None;
         }
         return Some(path);

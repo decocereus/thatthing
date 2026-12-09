@@ -160,6 +160,7 @@ private struct TurnView: View {
             EmptyView()
         } else {
             AnswerMarkdown(text: turn.answer)
+                .equatable()
                 .textSelection(.enabled)
         }
     }

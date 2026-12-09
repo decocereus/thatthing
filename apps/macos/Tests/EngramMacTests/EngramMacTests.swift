@@ -129,4 +129,193 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(profile.interviewPromptVersion, "v1")
         XCTAssertTrue(profile.harnessSnippet.contains("brain_profile_get"))
     }
+
+    func testSearchHitLastHandoffSamePageURLZeroRectSVGAndFractionalDates() throws {
+        let hitJSON = """
+        {
+          "id": "01HIT",
+          "type": "article",
+          "title": "Latency Guide",
+          "space": "building",
+          "intent": "perf",
+          "tags": [],
+          "captured_at": "2026-12-08T12:00:00.123456Z",
+          "status": "active",
+          "pinned": false,
+          "score": 1.0,
+          "snippet": "",
+          "last_handoff": {
+            "harness": "t3-code",
+            "thread_id": "thr_9",
+            "thread_url": "t3code://thread/thr_9",
+            "started_at": "2026-12-08T12:05:00.987Z"
+          }
+        }
+        """.data(using: .utf8)!
+        let hit = try JSONDecoder().decode(SearchHit.self, from: hitJSON)
+        XCTAssertEqual(hit.lastHandoff?.harness, "t3-code")
+        XCTAssertEqual(hit.lastHandoff?.threadID, "thr_9")
+        XCTAssertNotNil(Format.date("2026-12-08T12:00:00.123456Z"))
+        XCTAssertNotNil(Format.date("2026-12-08T12:00:00Z"))
+
+        XCTAssertTrue(PageExtractor.samePageURL("https://www.x.com/alice/status/1/", "http://x.com/alice/status/1#top"))
+        XCTAssertFalse(PageExtractor.samePageURL("https://x.com/alice/status/1", "https://x.com/bob/status/2"))
+        XCTAssertFalse(PageExtractor.samePageURL("https://youtube.com/watch?v=aaa", "https://youtube.com/watch?v=bbb"))
+
+        let emptyPath = SVGPathShape(d: Icon.note.path).path(in: .zero)
+        XCTAssertTrue(emptyPath.isEmpty)
+
+        let decisions = try JSONDecoder().decode(DecisionsSettings.self, from: "{}".data(using: .utf8)!)
+        XCTAssertEqual(decisions.linkThreshold, 0.72, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testCaptureModelReplacesStaleAutoContextAndPreservesUserDrafts() {
+        let client = DaemonClient(baseURLString: "http://127.0.0.1:9")
+        let model = CaptureModel(client: client)
+
+        let drawContext = GrabbedContext(
+            url: "https://draw.decocereus.com/",
+            title: "Draw",
+            text: "https://draw.decocereus.com/",
+            sourceApp: "Dew"
+        )
+        let youtubeContext = GrabbedContext(
+            url: "https://www.youtube.com/watch?v=O_zcc6Xl12g",
+            title: "All Code Is Slop",
+            text: "https://www.youtube.com/watch?v=O_zcc6Xl12g",
+            sourceApp: "Dew"
+        )
+
+        // 1. Auto-attaching a tab does not create a sticky user draft.
+        XCTAssertFalse(model.prepareForOpen(with: drawContext))
+        XCTAssertEqual(model.link?.url, drawContext.url)
+        XCTAssertEqual(model.link?.initialTitle, "Draw")
+        XCTAssertEqual(model.link?.origin, .autoContext)
+        XCTAssertFalse(model.hasUserDraft)
+
+        // 2. Switching to YouTube and reopening replaces the stale auto-attached tab.
+        XCTAssertFalse(model.prepareForOpen(with: youtubeContext))
+        XCTAssertEqual(model.link?.url, youtubeContext.url)
+        XCTAssertEqual(model.link?.initialTitle, "All Code Is Slop")
+        XCTAssertEqual(model.payload().captureType, "video")
+        XCTAssertEqual(model.payload().title, "All Code Is Slop")
+
+        // 3. Reopening with no context clears untouched auto-attached state.
+        XCTAssertFalse(model.prepareForOpen(with: nil))
+        XCTAssertNil(model.link)
+        XCTAssertTrue(model.isEmpty)
+
+        // 4. Typing a note turns the session into a user draft that survives reopen.
+        XCTAssertFalse(model.prepareForOpen(with: drawContext))
+        model.text = "Review this architecture diagram"
+        XCTAssertTrue(model.hasUserDraft)
+        XCTAssertTrue(model.prepareForOpen(with: youtubeContext))
+        XCTAssertEqual(model.link?.url, drawContext.url)
+        XCTAssertEqual(model.text, "Review this architecture diagram")
+
+        // 5. Explicitly removing an auto-attached link prevents it from re-attaching onto the same draft.
+        model.removeLink()
+        XCTAssertNil(model.link)
+        XCTAssertTrue(model.prepareForOpen(with: youtubeContext))
+        XCTAssertNil(model.link)
+
+        // 6. Clearing the user draft allows fresh auto-context again.
+        model.text = ""
+        XCTAssertFalse(model.hasUserDraft)
+        XCTAssertFalse(model.prepareForOpen(with: youtubeContext))
+        XCTAssertEqual(model.link?.url, youtubeContext.url)
+
+        // 7. Pasting a lone URL replaces an auto-attached link and marks it user-owned.
+        model.text = "https://example.com/article"
+        XCTAssertEqual(model.text, "")
+        XCTAssertEqual(model.link?.url, "https://example.com/article")
+        XCTAssertEqual(model.link?.origin, .user)
+        XCTAssertTrue(model.hasUserDraft)
+        XCTAssertTrue(model.prepareForOpen(with: drawContext))
+        XCTAssertEqual(model.link?.url, "https://example.com/article")
+
+        // 8. Dropping a link replaces an existing link, and dropping plain text appends text.
+        let droppedLink = GrabbedContext.text("https://youtu.be/abc123", sourceApp: "Dropped Link")
+        model.apply(droppedLink, origin: .user)
+        XCTAssertEqual(model.link?.url, "https://youtu.be/abc123")
+        XCTAssertEqual(model.link?.origin, .user)
+
+        let droppedText = GrabbedContext.text("Follow up with agents", sourceApp: "Dropped Text")
+        model.apply(droppedText, origin: .user)
+        XCTAssertEqual(model.text, "Follow up with agents")
+
+        // 9. Entering Ask view after Save-and-Ask clears compose state and resets dismissedAutoContext.
+        model.highlight = "Selected snippet"
+        model.enterAskView(spaceSlug: "building", captureID: "01CAP")
+        XCTAssertEqual(model.view, .ask(spaceSlug: "building", captureID: "01CAP"))
+        XCTAssertNil(model.link)
+        XCTAssertNil(model.image)
+        XCTAssertNil(model.highlight)
+        XCTAssertEqual(model.text, "")
+        XCTAssertFalse(model.hasUserDraft)
+
+        // 10. removeLastAttachment pops image -> link -> highlight in order.
+        model.clearDraft()
+        model.highlight = "Quote"
+        model.attachLink("https://example.com", title: "Example", origin: .autoContext)
+        model.image = CaptureImageCard(png: Data([1, 2, 3]), thumbnail: nil, source: "Screenshot", ocrDone: true, origin: .user)
+        model.removeLastAttachment()
+        XCTAssertNil(model.image)
+        XCTAssertNotNil(model.link)
+        model.removeLastAttachment()
+        XCTAssertNil(model.link)
+        XCTAssertNotNil(model.highlight)
+        model.removeLastAttachment()
+        XCTAssertNil(model.highlight)
+
+        model.clearDraft()
+    }
+
+    func testContextGrabberDialectAddressBarAndVisibleAreaRules() {
+        XCTAssertEqual(
+            ContextGrabber.parseScriptDialect(sdefXML: #"<property name="active tab" code="acTa"/><property name="URL" code="URL "/>"#),
+            .activeTabBrowser
+        )
+        XCTAssertEqual(
+            ContextGrabber.parseScriptDialect(sdefXML: #"<property name="current tab" code="cTab"/><property name="URL" code="pURL"/>"#),
+            .currentTabBrowser
+        )
+        XCTAssertEqual(
+            ContextGrabber.parseScriptDialect(sdefXML: #"<class-extension extends="document"><property name="URL" code="pURL"/></class-extension>"#),
+            .documentUrlBrowser
+        )
+        XCTAssertEqual(ContextGrabber.parseScriptDialect(sdefXML: #"<class name="window"/>"#), .none)
+
+        XCTAssertEqual(
+            ContextGrabber.normalizeAddressBarURL("https://www.youtube.com/watch?v=O_zcc6Xl12g"),
+            "https://www.youtube.com/watch?v=O_zcc6Xl12g"
+        )
+        XCTAssertEqual(
+            ContextGrabber.normalizeAddressBarURL("youtube.com/watch?v=O_zcc6Xl12g"),
+            "https://youtube.com/watch?v=O_zcc6Xl12g"
+        )
+        XCTAssertEqual(
+            ContextGrabber.normalizeAddressBarURL("draw.decocereus.com"),
+            "https://draw.decocereus.com"
+        )
+        XCTAssertNil(ContextGrabber.normalizeAddressBarURL("search query with spaces"))
+        XCTAssertNil(ContextGrabber.normalizeAddressBarURL("chrome://newtab"))
+        XCTAssertNil(ContextGrabber.normalizeAddressBarURL("dew://agents/live"))
+        XCTAssertNil(ContextGrabber.normalizeAddressBarURL("about:blank"))
+        XCTAssertNil(ContextGrabber.normalizeAddressBarURL("file:///tmp/test.html"))
+
+        let window = CGRect(x: 0, y: 0, width: 1400, height: 900)
+        XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 0, width: 0, height: 0), windowFrame: window))
+        XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 0, width: 40, height: 40), windowFrame: window))
+        XCTAssertNil(ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: -2000, y: 0, width: 1200, height: 800), windowFrame: window))
+        let sidebarScore = ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 0, y: 50, width: 300, height: 800), windowFrame: window) ?? 0
+        let mainScore = ContextGrabber.visibleAreaScore(elementFrame: CGRect(x: 300, y: 50, width: 1100, height: 850), windowFrame: window) ?? 0
+        XCTAssertGreaterThan(mainScore, sidebarScore)
+
+        let empty = ContextGrabber.capture(targetApp: nil)
+        XCTAssertNil(empty.url)
+        XCTAssertNil(empty.clipboardImagePNG)
+        XCTAssertEqual(empty.text, "")
+    }
 }

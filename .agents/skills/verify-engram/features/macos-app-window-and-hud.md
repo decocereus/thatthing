@@ -4,7 +4,8 @@ The native macOS SwiftUI + AppKit app (`EngramMac`) implements the Graphite Quie
 
 ## Sub-features
 
-- `macos-swift-tests` runs `cd apps/macos && xcrun swift test` covering Markdown block/table/citation parsing, OCR title cleaning, protocol decoding, and diagnostic log rotation.
+- `macos-swift-tests` runs `./scripts/check.sh --macos` (`swiftlint --strict`, `scripts/lint-macos.py`, and `cd apps/macos && xcrun swift test`) covering Markdown block/table/citation parsing, OCR title cleaning, protocol decoding, diagnostic log rotation, Quick Capture draft/auto-context lifecycle, `ContextGrabber` parsing/visibility rules, and headless SwiftUI rendering.
+- `macos-ui-snapshots` runs `.agents/skills/verify-engram/scripts/render-ui-snapshots.sh "$EVIDENCE_DIR/macos-ui/snapshots" --rebuild` to produce 2x Retina offscreen PNGs of Quick Capture (YouTube dark/light, loading skeleton, screenshot + quote, Save & Ask) and Settings -> Capture without requiring Desktop 3 to be on-screen.
 - `macos-isolated-connect` launches `EngramMac` pointed at the isolated daemon (`ENGRAM_DAEMON_URL` + `ENGRAM_BIN`), isolated on Desktop 3 (`ENGRAM_DEV_SPACE`) with logs redirected to `ENGRAM_LOG_DIR` and Keychain redirected via `ENGRAM_KEYCHAIN_BACKEND`.
 - `macos-surfaces-dev-hooks` opens Ask/Brain/Library (`ENGRAM_START_TAB`), Settings panes (`ENGRAM_DEV_SETTINGS`), Quick Capture (`ENGRAM_DEV_CAPTURE=1`), and Onboarding (`ENGRAM_DEV_ONBOARDING=0..5`) without touching the user's active desktop.
 - `macos-diagnostics` verifies `ENGRAM_LOG_DIR/app.jsonl` records `app_launched` and no unexpected `http_error` / `daemon_spawn_failed` entries.
@@ -20,10 +21,15 @@ The native macOS SwiftUI + AppKit app (`EngramMac`) implements the Graphite Quie
 
 Preconditions:
 
-- Run Swift unit tests first:
+- Run macOS lint, invariants, and Swift unit/headless UI tests first:
   ```bash
-  (cd apps/macos && xcrun swift test)
+  ./scripts/check.sh --macos
   ```
+- Render and visually inspect offscreen 2x UI snapshots (guaranteed to work even when Desktop 3 is offscreen):
+  ```bash
+  .agents/skills/verify-engram/scripts/render-ui-snapshots.sh "$EVIDENCE_DIR/macos-ui/snapshots" --rebuild
+  ```
+  Open the rendered PNGs and verify typography, contrast (dark & light), truncation, and visible remove (`×`) affordances on attachment cards.
 - Launch an isolated daemon + `EngramMac` on Desktop 3:
   ```bash
   STATE_JSON="$(ENGRAM_START_TAB=library .agents/skills/verify-engram/scripts/launch.sh --with-macos)"

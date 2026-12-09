@@ -72,19 +72,9 @@ struct LibraryView: View {
 
     private func load() async {
         let kind = app.libraryKind
-        var hits: [SearchHit] = []
-        if kind.types.isEmpty {
-            if kind == .all { hits = (try? await client.fetchCaptures(CaptureQuery(limit: 300))) ?? [] }
-        } else {
-            await withTaskGroup(of: [SearchHit].self) { group in
-                for type in kind.types {
-                    group.addTask { (try? await client.fetchCaptures(CaptureQuery(type: type, limit: 300))) ?? [] }
-                }
-                for await part in group { hits += part }
-            }
-            hits.sort { $0.capturedAt > $1.capturedAt }
-        }
-        guard kind == app.libraryKind else { return }
+        let typeFilter = kind.types.isEmpty ? nil : kind.types.joined(separator: ",")
+        let hits = (try? await client.fetchCaptures(CaptureQuery(type: typeFilter, limit: 300))) ?? []
+        guard !Task.isCancelled, kind == app.libraryKind else { return }
         items = hits
         loaded = true
         if app.selectedCaptureID == nil || (!hits.contains { $0.id == app.selectedCaptureID } && kind != .all) {

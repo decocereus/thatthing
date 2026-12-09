@@ -14,8 +14,6 @@ struct ExtractedPageContext: Sendable, Equatable {
     var author: String?
     var thumbnailURL: String?
     var selectedText: String?
-    /// YouTube playback position, only when past the first 5 seconds.
-    var currentTimestampSecs: Int?
     /// `video`, `tweet`, `article`, or `link`.
     var captureTypeHint: String?
     var source: ExtractionSource = .none
@@ -36,10 +34,14 @@ struct ExtractedPageContext: Sendable, Equatable {
 enum PageExtractor {
     static let maxBodyChars = 28_000
 
+    /// Runs on a GCD background queue instead of Swift's cooperative pool because `osascript`
+    /// and Accessibility polling block the calling thread.
     static func extract(pid: pid_t, bundleID: String?, url: String?) async -> ExtractedPageContext {
-        await Task.detached(priority: .userInitiated) {
-            extractBlocking(pid: pid, bundleID: bundleID, url: url)
-        }.value
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: extractBlocking(pid: pid, bundleID: bundleID, url: url))
+            }
+        }
     }
 
     /// Blocks for up to a couple of seconds. Call off the main thread.
@@ -76,16 +78,11 @@ enum PageExtractor {
         page.author = nonEmpty(page.author)
         page.thumbnailURL = nonEmpty(page.thumbnailURL)
         page.selectedText = nonEmpty(page.selectedText)
-        if let secs = page.currentTimestampSecs, secs <= 5 {
-            page.currentTimestampSecs = nil
-        }
         if isYouTubeWatchURL(url) {
             page.captureTypeHint = CaptureKind.video.apiValue
             if page.thumbnailURL == nil, let id = youTubeVideoID(url) {
                 page.thumbnailURL = "https://i.ytimg.com/vi/\(id)/hqdefault.jpg"
             }
-        } else {
-            page.currentTimestampSecs = nil
         }
         if isXURL(url), page.author == nil, let handle = xHandle(url) {
             page.author = "@\(handle)"
@@ -143,62 +140,22 @@ enum PageExtractor {
         return path[0]
     }
 
-    /// The capture type the URL alone implies, for the badge before anything loads.
-    static func urlCaptureTypeHint(_ url: String?) -> String? {
-        if isYouTubeWatchURL(url) { return CaptureKind.video.apiValue }
-        guard isXURL(url), let url, let path = URLComponents(string: url)?.path else { return nil }
-        if path.contains("/article/") { return CaptureKind.article.apiValue }
-        if path.contains("/status/") { return CaptureKind.tweet.apiValue }
-        return nil
+    /// Whether two web URLs point to the same page (ignoring scheme, `www.`, trailing slash, and fragment).
+    static func samePageURL(_ lhs: String, _ rhs: String) -> Bool {
+        guard let a = pageKey(lhs), let b = pageKey(rhs) else { return false }
+        return a == b
     }
 
-    /// Adds `t=<secs>` to a YouTube URL. A `t` already in the URL is kept as it is.
-    static func youTubeURL(_ url: String, atSeconds secs: Int) -> String {
-        guard isYouTubeWatchURL(url), secs > 0, var comps = URLComponents(string: url) else { return url }
-        var items = comps.queryItems ?? []
-        if items.contains(where: { $0.name == "t" }) { return url }
-        items.append(URLQueryItem(name: "t", value: "\(secs)"))
-        comps.queryItems = items
-        return comps.string ?? url
+    private static func pageKey(_ raw: String) -> String? {
+        guard let comps = URLComponents(string: raw), let h = host(raw) else { return nil }
+        var path = comps.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path.isEmpty { path = "/" }
+        let query = comps.percentEncodedQuery.map { "?\($0)" } ?? ""
+        return "\(h)\(path)\(query)"
     }
 
     // MARK: - Text helpers
-
-    /// Parses a playback position from a seek bar label.
-    /// Handles `4 Minutes 12 Seconds of 12 Minutes 34 Seconds`, `1 Hour 2 Minutes 5 Seconds`,
-    /// `4:12 / 12:34`, and `1:02:05`. Returns the first (current) position.
-    static func parsePlaybackSeconds(_ raw: String) -> Int? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-
-        if let clock = text.range(of: #"\d{1,2}(:\d{2}){1,2}"#, options: .regularExpression) {
-            let parts = text[clock].split(separator: ":").compactMap { Int($0) }
-            return parts.reduce(0) { $0 * 60 + $1 }
-        }
-
-        var current = text
-        if let of = current.range(of: " of ", options: .caseInsensitive) {
-            current = String(current[..<of.lowerBound])
-        }
-        let pattern = #"(\d+)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
-        let ns = current as NSString
-        var total = 0
-        var matched = false
-        for match in regex.matches(in: current, range: NSRange(location: 0, length: ns.length)) {
-            guard let value = Int(ns.substring(with: match.range(at: 1))) else { continue }
-            let unit = ns.substring(with: match.range(at: 2)).lowercased()
-            matched = true
-            if unit.hasPrefix("h") {
-                total += value * 3600
-            } else if unit.hasPrefix("m") {
-                total += value * 60
-            } else {
-                total += value
-            }
-        }
-        return matched ? total : nil
-    }
 
     /// Words that contain at least one letter or digit, so `#` and `-` markers don't count.
     static func wordCount(_ text: String) -> Int {
@@ -245,7 +202,6 @@ private enum JavaScriptTier {
         var author: String?
         var thumbnailUrl: String?
         var selectedText: String?
-        var currentTimestampSecs: Int?
         var captureType: String?
         var bodyMarkdown: String?
     }
@@ -281,7 +237,7 @@ private enum JavaScriptTier {
         else { return nil }
 
         // The user may have switched tabs since the HUD opened. Don't save another page's text.
-        if let href = payload.href, PageExtractor.host(href) != PageExtractor.host(url) {
+        if let href = payload.href, !PageExtractor.samePageURL(href, url) {
             return nil
         }
 
@@ -291,7 +247,6 @@ private enum JavaScriptTier {
             author: payload.author,
             thumbnailURL: payload.thumbnailUrl,
             selectedText: payload.selectedText,
-            currentTimestampSecs: payload.currentTimestampSecs,
             captureTypeHint: payload.captureType,
             source: .appleScriptJS
         )
@@ -325,8 +280,14 @@ private enum JavaScriptTier {
         } catch {
             return nil
         }
-        stdin.fileHandleForWriting.write(Data(source.utf8))
-        try? stdin.fileHandleForWriting.close()
+        do {
+            try stdin.fileHandleForWriting.write(contentsOf: Data(source.utf8))
+            try stdin.fileHandleForWriting.close()
+        } catch {
+            try? stdin.fileHandleForWriting.close()
+            if process.isRunning { process.terminate() }
+            return nil
+        }
 
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [process] in
             if process.isRunning { process.terminate() }
@@ -359,14 +320,13 @@ private enum JavaScriptTier {
     var s='';out.forEach(function(t,i){s+=(i?(t.slice(0,2)==='- '&&out[i-1].slice(0,2)==='- '?'\n':'\n\n'):'')+t});
     if(s.length<200){var f=flat(c.textContent);if(f.length>s.length)s=f}
     return s}
-    var r={href:loc.href,title:'',author:'',thumbnailUrl:'',selectedText:'',currentTimestampSecs:null,captureType:'link',bodyMarkdown:''};
+    var r={href:loc.href,title:'',author:'',thumbnailUrl:'',selectedText:'',captureType:'link',bodyMarkdown:''};
     try{r.selectedText=String(window.getSelection()||'').trim().slice(0,10000)}catch(e){}
     r.title=meta('meta[property="og:title"]')||d.title||'';
     r.author=meta('meta[name="author"]')||meta('meta[property="article:author"]');
     r.thumbnailUrl=meta('meta[property="og:image"]');
     if(/(^|\.)youtube\.com$/.test(host)||host==='youtu.be'){
     r.captureType='video';
-    var v=d.querySelector('video'),t=Math.floor(v&&v.currentTime||0);if(t>5)r.currentTimestampSecs=t;
     var h=txt(d.querySelector('h1.ytd-watch-metadata,#title h1'));if(h)r.title=h;
     var ch=txt(d.querySelector('ytd-video-owner-renderer #channel-name a,#owner #channel-name a'));if(ch)r.author=ch;
     var id=new URLSearchParams(loc.search).get('v');if(id)r.thumbnailUrl='https://i.ytimg.com/vi/'+id+'/hqdefault.jpg';
@@ -412,7 +372,9 @@ private enum AccessibilityTier {
 
         let app = AXUIElementCreateApplication(pid)
         // Chromium and Electron build their web tree only for assistive apps that ask.
-        let justEnabled = enableManualAccessibility(app)
+        if url != nil {
+            _ = enableManualAccessibility(app)
+        }
 
         guard let window = AX.element(app, kAXFocusedWindowAttribute)
             ?? AX.element(app, kAXMainWindowAttribute)
@@ -421,7 +383,7 @@ private enum AccessibilityTier {
 
         // WebKit and Chromium build the web tree on the first AX query, so it can start out empty.
         var targets = ContentTargets.find(in: window)
-        if url != nil || justEnabled {
+        if url != nil {
             var waited: TimeInterval = 0
             while targets.webArea == nil || targets.webAreaIsEmpty, waited < webTreeWait {
                 Thread.sleep(forTimeInterval: 0.15)
@@ -451,7 +413,7 @@ private enum AccessibilityTier {
     private static func extractWeb(webArea: AXUIElement, windowTitle: String?, url: String?) -> ExtractedPageContext? {
         // Skip a web area showing another page than the one captured.
         if let url, let areaURL = AX.urlString(webArea, "AXURL"),
-           areaURL.hasPrefix("http"), PageExtractor.host(areaURL) != PageExtractor.host(url)
+           areaURL.hasPrefix("http"), !PageExtractor.samePageURL(areaURL, url)
         {
             return nil
         }
@@ -459,13 +421,10 @@ private enum AccessibilityTier {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(walkDeadline * 1_000_000_000)
 
         if PageExtractor.isYouTubeWatchURL(url) {
-            var budget = 1_800
-            let secs = YouTubeSeekScanner.position(in: webArea, budget: &budget, deadline: deadline)
             var title = pageTitle
             if let t = title, t.hasSuffix(" - YouTube") { title = String(t.dropLast(" - YouTube".count)) }
             return ExtractedPageContext(
                 title: title,
-                currentTimestampSecs: secs,
                 captureTypeHint: CaptureKind.video.apiValue,
                 source: .accessibility
             )
@@ -529,8 +488,8 @@ private struct ContentTargets {
 
     static func find(in window: AXUIElement) -> ContentTargets {
         var targets = ContentTargets()
-        var bestWebArea: CGFloat = 0
-        var bestScrollArea: CGFloat = 0
+        var bestWebArea: CGFloat = -1
+        var bestScrollArea: CGFloat = -1
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var index = 0
         var budget = 700
@@ -890,50 +849,6 @@ private struct InlineRun {
     mutating func take() -> String {
         defer { text = "" }
         return text
-    }
-}
-
-/// Finds YouTube's seek bar, or its `4:12 / 12:34` time readout, and reads the current position.
-private enum YouTubeSeekScanner {
-    static func position(in root: AXUIElement, budget: inout Int, deadline: UInt64) -> Int? {
-        var queue: [(AXUIElement, Int)] = [(root, 0)]
-        var index = 0
-        var recentText: [String] = []
-
-        while index < queue.count, budget > 0, DispatchTime.now().uptimeNanoseconds < deadline {
-            let (element, depth) = queue[index]
-            index += 1
-            budget -= 1
-            let node = AXNode.fetch(element)
-
-            switch node.role {
-            case "AXSlider":
-                let labels = [
-                    AX.string(element, "AXValueDescription"),
-                    node.value as? String,
-                    node.title,
-                ].compactMap { $0 }
-                for label in labels {
-                    if let secs = PageExtractor.parsePlaybackSeconds(label) { return secs }
-                }
-            case kAXStaticTextRole:
-                guard let text = node.stringValue?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { break }
-                recentText.append(text)
-                if recentText.count > 3 { recentText.removeFirst() }
-                let joined = recentText.joined(separator: " ")
-                if let range = joined.range(
-                    of: #"\d{1,2}(:\d{2}){1,2}\s*/\s*\d{1,2}(:\d{2}){1,2}"#, options: .regularExpression
-                ) {
-                    return PageExtractor.parsePlaybackSeconds(String(joined[range]))
-                }
-            default:
-                break
-            }
-            if depth < 40 {
-                queue.append(contentsOf: node.children.map { ($0, depth + 1) })
-            }
-        }
-        return nil
     }
 }
 

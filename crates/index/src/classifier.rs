@@ -1,9 +1,5 @@
-use anyhow::{Context, Result};
-use async_trait::async_trait;
-use engram_protocol::{CaptureType, ClassifierConfig, SearchHit, SpaceDef};
-use serde_json::{json, Value};
-use std::time::Duration;
-use tracing::warn;
+use engram_protocol::{CaptureType, SpaceDef};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
 pub struct ClassifyInput {
@@ -24,49 +20,65 @@ pub struct Classification {
     pub provider: String,
 }
 
-#[async_trait]
-pub trait Classifier: Send + Sync {
-    async fn classify(&self, input: &ClassifyInput) -> Result<Classification>;
-    async fn rerank(&self, _query: &str, hits: Vec<SearchHit>) -> Vec<SearchHit> {
-        hits
-    }
-}
-
 /// Instant, offline deterministic classifier using explicit `#space` hints and Space keyword matching.
 #[derive(Debug, Default, Clone)]
 pub struct LocalClassifier {
     pub confidence_threshold: f32,
 }
 
+fn tokenize_ascii_words(text: &str) -> HashSet<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn contains_token(combined: &str, words: &HashSet<&str>, token: &str) -> bool {
+    if token.contains('-') || token.contains(' ') {
+        combined.contains(token)
+    } else {
+        words.contains(token)
+    }
+}
+
+fn has_hashtag(text: &str, slug: &str) -> bool {
+    for tok in text.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('#') {
+            let cleaned = rest.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if cleaned == slug {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl LocalClassifier {
     pub fn new(confidence_threshold: f32) -> Self {
-        Self {
-            confidence_threshold,
-        }
+        Self { confidence_threshold }
     }
 
     pub fn classify_sync(&self, input: &ClassifyInput) -> Classification {
+        let intent_lower = input.intent.to_ascii_lowercase();
+        let source_no_fragment = input
+            .source_url
+            .as_deref()
+            .map(|u| u.split('#').next().unwrap_or(u))
+            .unwrap_or("");
         let combined = format!(
             "{} {} {} {}",
-            input.intent,
-            input.title.as_deref().unwrap_or(""),
-            input.source_url.as_deref().unwrap_or(""),
-            input.content
-        )
-        .to_ascii_lowercase();
+            intent_lower,
+            input.title.as_deref().unwrap_or("").to_ascii_lowercase(),
+            source_no_fragment.to_ascii_lowercase(),
+            input.content.to_ascii_lowercase()
+        );
+        let words = tokenize_ascii_words(&combined);
+        let intent_words = tokenize_ascii_words(&intent_lower);
 
         let mut tags = Vec::new();
-        if combined.contains("inspo")
-            || combined.contains("inspiration")
-            || combined.contains("reference")
-        {
+        if ["inspo", "inspiration", "reference"].iter().any(|w| words.contains(w)) {
             tags.push("inspiration".to_string());
         }
-        if combined.contains("todo")
-            || combined.contains("try")
-            || combined.contains("build")
-            || combined.contains("implement")
-        {
+        if ["todo", "try", "build", "implement"].iter().any(|w| words.contains(w)) {
             tags.push("actionable".to_string());
         }
         if matches!(input.capture_type, CaptureType::Video) {
@@ -76,12 +88,10 @@ impl LocalClassifier {
             tags.push("tweet".to_string());
         }
 
-        // 1. Check explicit `#space-slug` mention in intent/content.
+        // 1. Check explicit `#space-slug` hashtag in intent or content (not URL fragments).
+        let text_for_hashtags = format!("{} {}", intent_lower, input.content.to_ascii_lowercase());
         for sp in &input.spaces {
-            if sp.slug == "inbox" {
-                continue;
-            }
-            if combined.contains(&format!("#{}", sp.slug)) {
+            if sp.slug != "inbox" && has_hashtag(&text_for_hashtags, &sp.slug) {
                 return Classification {
                     space: sp.slug.clone(),
                     runner_up_space: None,
@@ -92,7 +102,7 @@ impl LocalClassifier {
             }
         }
 
-        // 2. Score each non-inbox space by overlapping tokens from slug, name, and description.
+        // 2. Score each non-inbox space by overlapping whole-word tokens from slug, name, description.
         let mut scored: Vec<(String, f32)> = Vec::new();
         let mut total_score = 0.0f32;
 
@@ -102,7 +112,10 @@ impl LocalClassifier {
             }
             let mut score = 0.0f32;
             let slug_spaced = sp.slug.replace('-', " ");
-            if combined.contains(&slug_spaced) || combined.contains(&sp.name.to_ascii_lowercase()) {
+            let name_lower = sp.name.to_ascii_lowercase();
+            if contains_token(&combined, &words, &slug_spaced)
+                || contains_token(&combined, &words, &name_lower)
+            {
                 score += 4.0;
             }
 
@@ -127,7 +140,7 @@ impl LocalClassifier {
             };
 
             let vocab = format!("{} {} {}", sp.slug, sp.name, sp.description).to_ascii_lowercase();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             for token in vocab
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|t| t.len() >= 4)
@@ -136,9 +149,8 @@ impl LocalClassifier {
                 if !seen.insert(token) {
                     continue;
                 }
-                if combined.contains(token) {
-                    // Weight matches inside intent higher than body.
-                    if input.intent.to_ascii_lowercase().contains(token) {
+                if contains_token(&combined, &words, token) {
+                    if contains_token(&intent_lower, &intent_words, token) {
                         score += 2.5;
                     } else {
                         score += 1.0;
@@ -159,7 +171,7 @@ impl LocalClassifier {
             }
         }
 
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let (best_space, best_score) = scored
             .first()
             .cloned()
@@ -177,7 +189,6 @@ impl LocalClassifier {
             if confidence >= self.confidence_threshold.min(0.60) && best_score >= 2.0 {
                 (best_space, second_space)
             } else {
-                // Fell back to inbox — expose the top candidate as runner-up so agents can offer to re-file!
                 let candidate = (best_space != "inbox").then_some(best_space);
                 ("inbox".to_string(), candidate)
             };
@@ -192,232 +203,36 @@ impl LocalClassifier {
     }
 }
 
-#[async_trait]
-impl Classifier for LocalClassifier {
-    async fn classify(&self, input: &ClassifyInput) -> Result<Classification> {
-        Ok(self.classify_sync(input))
-    }
-}
-
-/// TypeSafe AI Jev ("System One") decision model classifier.
-/// Sends a single parallel decision call (`Choice` for Space + `Noul` booleans for attributes),
-/// falling back cleanly to `LocalClassifier` if the API key is missing or the network fails.
-pub struct JevClassifier {
-    config: ClassifierConfig,
-    http: reqwest::Client,
-    fallback: LocalClassifier,
-}
-
-impl JevClassifier {
-    pub fn new(config: ClassifierConfig) -> Self {
-        let fallback = LocalClassifier::new(config.confidence_threshold);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
-        Self {
-            config,
-            http,
-            fallback,
-        }
-    }
-
-    fn api_key(&self) -> Option<String> {
-        std::env::var(&self.config.api_key_env)
-            .ok()
-            .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
-    async fn call_jev(&self, api_key: &str, input: &ClassifyInput) -> Result<Classification> {
-        let space_choices: Vec<Value> = input
-            .spaces
-            .iter()
-            .map(|s| {
-                json!({
-                    "value": s.slug,
-                    "description": format!("{}: {}", s.name, s.description)
-                })
-            })
-            .collect();
-
-        let state = json!({
-            "capture_type": input.capture_type.as_str(),
-            "intent": input.intent,
-            "title": input.title,
-            "source_url": input.source_url,
-            "content": input.content.chars().take(4000).collect::<String>(),
-        });
-
-        let payload = json!({
-            "model": self.config.model,
-            "state": state,
-            "questions": [
-                {
-                    "id": "space",
-                    "type": "choice",
-                    "prompt": "Which Space best fits this capture given the user's intent and content?",
-                    "options": space_choices
-                },
-                {
-                    "id": "is_inspiration",
-                    "type": "noul",
-                    "prompt": "Is the user saving this primarily as creative, design, or video inspiration?"
-                },
-                {
-                    "id": "is_reference",
-                    "type": "noul",
-                    "prompt": "Is this a factual/technical reference, tool, or article to consult later?"
-                },
-                {
-                    "id": "is_actionable",
-                    "type": "noul",
-                    "prompt": "Does this capture describe a concrete task, idea, or experiment to act on?"
-                }
-            ]
-        });
-
-        let resp = self
-            .http
-            .post(&self.config.endpoint)
-            .bearer_auth(api_key)
-            .json(&payload)
-            .send()
-            .await
-            .context("Jev API request failed")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Jev API error {status}: {text}");
-        }
-
-        let body: Value = resp.json().await.context("failed to decode Jev response")?;
-        let answers = body
-            .get("answers")
-            .or_else(|| body.get("results"))
-            .unwrap_or(&body);
-
-        let (raw_space, confidence) = extract_choice(answers, "space")
-            .unwrap_or_else(|| ("inbox".to_string(), 0.0));
-
-        let (space, runner_up_space) = if confidence >= self.config.confidence_threshold {
-            (raw_space, None)
-        } else {
-            let candidate = (raw_space != "inbox").then_some(raw_space);
-            ("inbox".to_string(), candidate)
-        };
-
-        let mut tags = Vec::new();
-        for (qid, tag) in [
-            ("is_inspiration", "inspiration"),
-            ("is_reference", "reference"),
-            ("is_actionable", "actionable"),
-        ] {
-            if extract_noul(answers, qid).unwrap_or(0.0) >= 0.65 {
-                tags.push(tag.to_string());
-            }
-        }
-
-        Ok(Classification {
-            space,
-            runner_up_space,
-            tags,
-            confidence,
-            provider: format!("jev:{}", self.config.model),
-        })
-    }
-}
-
-fn extract_choice(answers: &Value, id: &str) -> Option<(String, f32)> {
-    let entry = if let Some(obj) = answers.as_object() {
-        obj.get(id)?
-    } else if let Some(arr) = answers.as_array() {
-        arr.iter().find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))?
-    } else {
-        return None;
-    };
-
-    let val = entry
-        .get("value")
-        .or_else(|| entry.get("choice"))
-        .and_then(|v| v.as_str())?
-        .to_string();
-    let conf = entry
-        .get("confidence")
-        .or_else(|| entry.get("probability"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.8) as f32;
-    Some((val, conf))
-}
-
-fn extract_noul(answers: &Value, id: &str) -> Option<f32> {
-    let entry = if let Some(obj) = answers.as_object() {
-        obj.get(id)?
-    } else if let Some(arr) = answers.as_array() {
-        arr.iter().find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))?
-    } else {
-        return None;
-    };
-
-    if let Some(p) = entry
-        .get("probability")
-        .or_else(|| entry.get("score"))
-        .and_then(|v| v.as_f64())
-    {
-        return Some(p as f32);
-    }
-    entry
-        .get("value")
-        .and_then(|v| v.as_bool())
-        .map(|b| if b { 1.0 } else { 0.0 })
-}
-
-#[async_trait]
-impl Classifier for JevClassifier {
-    async fn classify(&self, input: &ClassifyInput) -> Result<Classification> {
-        if let Some(key) = self.api_key() {
-            match self.call_jev(&key, input).await {
-                Ok(res) => return Ok(res),
-                Err(e) => {
-                    warn!("Jev classification failed, falling back to local classifier: {e}");
-                }
-            }
-        }
-        self.fallback.classify(input).await
-    }
-}
-
-pub fn build_classifier(config: &ClassifierConfig) -> Box<dyn Classifier> {
-    match config.provider.as_str() {
-        "jev" => Box::new(JevClassifier::new(config.clone())),
-        _ => Box::new(LocalClassifier::new(config.confidence_threshold)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use engram_core::default_spaces;
 
-    #[tokio::test]
-    async fn local_classifier_routes_video_editing_inspo() {
+    #[test]
+    fn local_classifier_routes_and_respects_word_boundaries() {
         let cls = LocalClassifier::new(0.75);
-        let res = cls
-            .classify(&ClassifyInput {
-                content: "https://youtube.com/watch?v=abc123 fast pacing and jump cut hooks".into(),
-                intent: "save this video and show me when I ask for video editing inspiration".into(),
-                title: None,
-                source_url: Some("https://youtube.com/watch?v=abc123".into()),
-                capture_type: CaptureType::Video,
-                spaces: default_spaces(),
-            })
-            .await
-            .unwrap();
-
+        let res = cls.classify_sync(&ClassifyInput {
+            content: "https://youtube.com/watch?v=abc123 fast pacing and jump cut hooks".into(),
+            intent: "save this video and show me when I ask for video editing inspiration".into(),
+            title: None,
+            source_url: Some("https://youtube.com/watch?v=abc123".into()),
+            capture_type: CaptureType::Video,
+            spaces: default_spaces(),
+        });
         assert_eq!(res.space, "video-editing");
         assert!(res.tags.contains(&"inspiration".to_string()));
         assert!(res.confidence > 0.5);
+
+        // Substring words like "country", "reddit", "freelance" must not trigger "try"/"edit"/"reel".
+        let false_pos = cls.classify_sync(&ClassifyInput {
+            content: "Exploring country roads and freelance credit options on reddit".into(),
+            intent: "random diary entry".into(),
+            title: None,
+            source_url: Some("https://example.com/page#reading".into()),
+            capture_type: CaptureType::Note,
+            spaces: default_spaces(),
+        });
+        assert_eq!(false_pos.space, "inbox");
+        assert!(!false_pos.tags.contains(&"actionable".to_string()));
     }
 }

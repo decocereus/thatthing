@@ -20,6 +20,7 @@ final class CaptureController {
     private var resignObserver: NSObjectProtocol?
     private var appToRestore: NSRunningApplication?
     private var isSuspended = false
+    private var saveGeneration = 0
 
     /// Shows the menu bar confirmation. Set by the app delegate.
     var confirm: (_ message: String, _ area: String?, _ count: Int?, _ tint: Color) -> Void = { _, _, _, _ in }
@@ -32,12 +33,25 @@ final class CaptureController {
     var isVisible: Bool { panel?.isVisible == true && presentation.shown }
 
     func toggle(targetApp: NSRunningApplication?) {
-        if isVisible { hide() } else { show(context: CaptureSettings.attachContext ? ContextGrabber.capture(targetApp: targetApp) : nil) }
+        if isVisible {
+            hide()
+        } else {
+            let context: GrabbedContext? = CaptureSettings.attachContext
+                ? targetApp.map { ContextGrabber.capture(targetApp: $0) }
+                : nil
+            show(context: context)
+        }
     }
 
     func show(context: GrabbedContext?) {
-        let hadDraft = model.hasContent
-        if let context { model.apply(context) }
+        if isVisible, let panel {
+            if !DevSpace.isOn {
+                panel.orderFrontRegardless()
+                panel.makeKey()
+            }
+            return
+        }
+        let hadDraft = model.prepareForOpen(with: context)
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.setFrame(frame(on: activeScreen()), display: false)
@@ -56,16 +70,22 @@ final class CaptureController {
         ensureKeyFocus(panel)
     }
 
-    /// Esc: the panel leaves, the draft stays.
-    func hide() {
+    /// Esc or click-away: the panel leaves. User-authored drafts stay; untouched auto-attached
+    /// context is cleared so the next opening reflects whatever app or tab you are on then.
+    func hide(restoreApp: Bool = true) {
         guard let panel, presentation.shown else { return }
         presentation.shown = false
         removeMonitors()
-        if let app = appToRestore { appToRestore = nil; app.activate() }
+        if restoreApp, let app = appToRestore { appToRestore = nil; app.activate() }
+        else { appToRestore = nil }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.presentation.shown else { return }
             panel.orderOut(nil)
-            if case .ask = self.model.view { self.model.clearDraft() }
+            if case .ask = self.model.view {
+                self.model.clearDraft()
+            } else if !self.model.hasUserDraft {
+                self.model.clearDraft()
+            }
         }
     }
 
@@ -78,12 +98,17 @@ final class CaptureController {
             return
         }
         let reduce = Motion.reduceMotion
+        saveGeneration += 1
+        let generation = saveGeneration
         model.isSaving = true
         model.error = nil
         let guess = model.guessSpace()
         let tint = Palette.area(guess)
         if let guess { model.fileLabel = .saved(slug: guess) }
 
+        // If screenshot OCR is still running when the user hits Enter, detach the recognition task
+        // so `clearDraft()` doesn't cancel it and attach the text via PATCH once the capture saves.
+        let pendingOCR = model.detachOCRTask()
         let request = Task { try await client.submitCapture(model.payload()) }
 
         // Gather: wipe the text and fly a dot from where it ends into the mark.
@@ -103,17 +128,15 @@ final class CaptureController {
             try? await Task.sleep(for: .milliseconds(reduce ? 0 : 260))
             do {
                 let saved = try await request.value
+                if let pendingOCR {
+                    client.attachOCRText(toCapture: saved.frontmatter.id, from: pendingOCR)
+                }
+                guard saveGeneration == generation else { return }
                 let slug = saved.frontmatter.space
                 if ask {
-                    model.fileLabel = .saved(slug: slug)
-                    model.isSaving = false
                     presentation.wipe = false
                     presentation.fadeAttachments = false
-                    model.text = ""
-                    model.link = nil
-                    model.image = nil
-                    model.highlight = nil
-                    model.view = .ask(spaceSlug: slug, captureID: saved.frontmatter.id)
+                    model.enterAskView(spaceSlug: slug, captureID: saved.frontmatter.id)
                 } else {
                     model.clearDraft()
                     hide()
@@ -121,6 +144,8 @@ final class CaptureController {
                     confirm(slug == "inbox" ? "Saved" : "Saved to", slug == "inbox" ? nil : app.spaceName(slug), count, Palette.area(slug))
                 }
             } catch {
+                pendingOCR?.cancel()
+                guard saveGeneration == generation else { return }
                 model.isSaving = false
                 model.error = "Couldn't save. \(error.localizedDescription)"
                 model.fileLabel = .unknown
@@ -236,7 +261,7 @@ final class CaptureController {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.isSuspended, !self.model.isSaving, self.model.handoffChoice == nil else { return }
-                self.hide()
+                self.hide(restoreApp: false)
             }
         }
     }
@@ -254,7 +279,7 @@ final class CaptureController {
         if editor?.hasMarkedText() == true { return false }
         switch Int(event.keyCode) {
         case kVK_Escape:
-            hide()
+            if !model.isSaving { hide() }
             return true
         case kVK_Return, kVK_ANSI_KeypadEnter:
             guard flags.isEmpty || flags == .command else { return false }
@@ -272,6 +297,8 @@ final class CaptureController {
             model.removeLastAttachment()
             return true
         case kVK_ANSI_V where flags == .command:
+            // Explicit user paste (⌘V): attach a clipboard image when no text is on the pasteboard.
+            // swiftlint:disable:next no_direct_pasteboard_in_ui
             if NSPasteboard.general.string(forType: .string) == nil, let png = ContextGrabber.clipboardImagePNG() {
                 model.attachImage(png, source: "Pasted image")
                 return true

@@ -4,17 +4,17 @@
 //! in to (Claude Code, Codex, OpenCode and other ACP agents), runs prompts through them, and hands
 //! captures to T3 Code threads over MCP.
 
-pub mod acp;
-pub mod ask;
-pub mod handoff;
-pub mod path;
-pub mod probe;
+mod acp;
+mod ask;
+mod handoff;
+mod path;
+mod probe;
 mod proc;
 
 pub use acp::McpEndpoint;
 pub use ask::{AcpDriver, AskBackend, AskFailure, AskInvocation, ClaudeCliDriver, CodexCliDriver, build_ask_prompt};
 pub use handoff::{
-    T3McpClient, build_handoff_prompt, launch_command, launch_command_with_binary, validate_http_url,
+    T3McpClient, build_handoff_prompt, launch_command_with_binary, validate_http_url,
     validate_mcp_url,
 };
 pub use probe::{HARNESSES, T3_CODE_ID};
@@ -126,10 +126,20 @@ impl AgentBridge {
         self.config.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Use new `[agent_bridge]` settings (e.g. after `engram.toml` changed). Cached probe results
-    /// stay until [`AgentBridge::recheck`].
+    /// Use new `[agent_bridge]` settings (e.g. after `engram.toml` changed). Drops the cached
+    /// probe status whenever `t3_code_mcp_url` changes so stale T3 readiness is never served.
     pub fn set_config(&self, config: AgentBridgeConfig) {
-        *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
+        let t3_changed = {
+            let mut guard = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let changed = guard.t3_code_mcp_url != config.t3_code_mcp_url;
+            *guard = config;
+            changed
+        };
+        if t3_changed {
+            if let Ok(mut cache) = self.cache.try_write() {
+                *cache = None;
+            }
+        }
     }
 
     /// The T3 Code MCP URL: `engram.toml` first, then the environment.

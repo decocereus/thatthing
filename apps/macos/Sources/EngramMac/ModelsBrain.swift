@@ -4,185 +4,123 @@ import Foundation
 // related captures, Ask (SSE), and the agent bridge. All keys are snake_case on the wire.
 
 struct CaptureLink: Decodable, Equatable, Hashable {
-    let target: String
-    let targetKind: String
-    let reason: String?
+    @Default<Defaults.EmptyString> var target: String
     /// "auto", "agent" or "user".
-    let source: String
-    let weight: Double
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        target = c.value("target", or: "")
-        targetKind = c.text("target_kind") ?? "capture"
-        reason = c.text("reason")
-        source = c.text("source") ?? "user"
-        weight = c.value("weight", or: 1)
-    }
+    @NonBlankDefault<Defaults.UserSource> var source: String
+    @Default<Defaults.OneDouble> var weight: Double
 }
 
 struct CaptureHandoff: Decodable, Equatable, Hashable {
-    let harness: String
-    let threadID: String?
-    let threadURL: String?
-    let startedAt: String
+    @Default<Defaults.EmptyString> var harness: String
+    @NonBlank var threadID: String?
+    @NonBlank var threadURL: String?
+    @Default<Defaults.EmptyString> var startedAt: String
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        harness = c.value("harness", or: "")
-        threadID = c.text("thread_id")
-        threadURL = c.text("thread_url")
-        startedAt = c.value("started_at", or: "")
+    enum CodingKeys: String, CodingKey {
+        case harness
+        case threadID = "thread_id"
+        case threadURL = "thread_url"
+        case startedAt = "started_at"
     }
 }
 
 struct RelatedHit: Decodable, Identifiable, Equatable {
     var id: String { hit.id }
     let hit: SearchHit
-    let similarity: Double?
-    let explicitLink: CaptureLink?
+    @LossyOptional var similarity: Double?
+    @LossyOptional var explicitLink: CaptureLink?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        hit = try c.decode(SearchHit.self, forKey: AnyKey("hit"))
-        similarity = c.optional("similarity")
-        explicitLink = c.optional("explicit_link")
+    enum CodingKeys: String, CodingKey {
+        case hit, similarity
+        case explicitLink = "explicit_link"
     }
 }
 
 struct AccessReport: Decodable, Equatable {
-    let id: String
-    let accessCount: Int
-    let agentReads: Int
+    @Default<Defaults.EmptyString> var id: String
+    @LossyInt var accessCount: Int
+    @LossyInt var agentReads: Int
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        id = c.value("id", or: "")
-        accessCount = c.int("access_count") ?? 0
-        agentReads = c.int("agent_reads") ?? 0
+    enum CodingKeys: String, CodingKey {
+        case id
+        case accessCount = "access_count"
+        case agentReads = "agent_reads"
     }
 }
 
 // MARK: - Brain
 
 struct BrainGraph: Decodable, Equatable {
-    let root: String
-    let breadcrumbs: [BrainCrumb]
-    let totalCaptures: Int
-    let totalLinks: Int
-    /// "seed" (<15), "sprouting" (<100), "forming" (<500), "dense".
-    let growthStage: String
-    let nodes: [BrainNode]
-    let edges: [BrainEdge]
-    let crossAreaAnchors: [CrossAreaAnchor]
+    @Default<Defaults.BrainRoot> var root: String
+    @Default<Defaults.EmptyArray<BrainCrumb>> var breadcrumbs: [BrainCrumb]
+    @LossyInt var totalCaptures: Int
+    @Default<Defaults.EmptyArray<BrainNode>> var nodes: [BrainNode]
+    @Default<Defaults.EmptyArray<BrainEdge>> var edges: [BrainEdge]
+    @Default<Defaults.EmptyArray<CrossAreaAnchor>> var crossAreaAnchors: [CrossAreaAnchor]
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        root = c.value("root", or: "brain")
-        breadcrumbs = c.value("breadcrumbs", or: [])
-        totalCaptures = c.int("total_captures") ?? 0
-        totalLinks = c.int("total_links") ?? 0
-        growthStage = c.value("growth_stage", or: "seed")
-        nodes = c.value("nodes", or: [])
-        edges = c.value("edges", or: [])
-        crossAreaAnchors = c.value("cross_area_anchors", or: [])
+    enum CodingKeys: String, CodingKey {
+        case root, breadcrumbs
+        case totalCaptures = "total_captures"
+        case nodes, edges
+        case crossAreaAnchors = "cross_area_anchors"
     }
 }
 
 struct BrainCrumb: Decodable, Equatable, Hashable {
-    let root: String
-    let label: String
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        root = c.value("root", or: "")
-        label = c.value("label", or: "")
-    }
+    @Default<Defaults.EmptyString> var root: String
+    @Default<Defaults.EmptyString> var label: String
 }
 
 struct BrainNode: Decodable, Equatable, Identifiable {
-    let id: String
+    @NonBlankDefault<Defaults.UUIDFallback> var id: String
     /// "space", "group" or "capture".
-    let kind: String
-    let label: String
-    let space: String
-    let group: String?
-    let captureType: String?
-    let x: Double
-    let y: Double
-    let z: Double
-    let maturity: Double
-    let itemCount: Int
-    let accessCount: Int
-    let agentReads: Int
-    let linkCount: Int
-    let hasChildren: Bool
+    @Default<Defaults.CaptureKindNode> var kind: String
+    @Default<Defaults.EmptyString> var label: String
+    @Default<Defaults.InboxSpace> var space: String
+    @NonBlank var group: String?
+    @NonBlank var captureType: String?
+    @Default<Defaults.ZeroDouble> var x: Double
+    @Default<Defaults.ZeroDouble> var y: Double
+    @Default<Defaults.ZeroDouble> var z: Double
+    @Default<Defaults.ZeroDouble> var maturity: Double
+    @LossyInt var itemCount: Int
+    @LossyInt var accessCount: Int
+    @LossyInt var agentReads: Int
+    @LossyInt var linkCount: Int
+    @Default<Defaults.False> var hasChildren: Bool
     /// Distinct groups inside an area. Zero for groups and captures.
-    let groupCount: Int
-    let summary: String?
-    let intent: String?
+    @LossyInt var groupCount: Int
+    @NonBlank var summary: String?
+    @NonBlank var intent: String?
 
     var isCapture: Bool { kind == "capture" }
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        id = c.value("id", or: UUID().uuidString)
-        kind = c.value("kind", or: "capture")
-        label = c.value("label", or: "")
-        space = c.value("space", or: "inbox")
-        group = c.text("group")
-        captureType = c.text("capture_type")
-        x = c.value("x", or: 0)
-        y = c.value("y", or: 0)
-        z = c.value("z", or: 0)
-        maturity = c.value("maturity", or: 0)
-        itemCount = c.int("item_count") ?? 0
-        accessCount = c.int("access_count") ?? 0
-        agentReads = c.int("agent_reads") ?? 0
-        linkCount = c.int("link_count") ?? 0
-        hasChildren = c.value("has_children", or: false)
-        groupCount = c.int("group_count") ?? 0
-        summary = c.text("summary")
-        intent = c.text("intent")
+    enum CodingKeys: String, CodingKey {
+        case id, kind, label, space, group
+        case captureType = "capture_type"
+        case x, y, z, maturity
+        case itemCount = "item_count"
+        case accessCount = "access_count"
+        case agentReads = "agent_reads"
+        case linkCount = "link_count"
+        case hasChildren = "has_children"
+        case groupCount = "group_count"
+        case summary, intent
     }
 }
 
 struct BrainEdge: Decodable, Equatable, Hashable {
-    let source: String
-    let target: String
-    let targetKind: String
-    let linkSource: String
-    let weight: Double
-    let crossArea: Bool
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        source = c.value("source", or: "")
-        target = c.value("target", or: "")
-        targetKind = c.text("target_kind") ?? "capture"
-        linkSource = c.text("link_source") ?? "auto"
-        weight = c.value("weight", or: 1)
-        crossArea = c.value("cross_area", or: false)
-    }
+    @Default<Defaults.EmptyString> var source: String
+    @Default<Defaults.EmptyString> var target: String
+    @Default<Defaults.OneDouble> var weight: Double
 }
 
 struct CrossAreaAnchor: Decodable, Equatable, Hashable {
-    let space: String
-    let label: String
-    let x: Double
-    let y: Double
-    let z: Double
-    let edgeCount: Int
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        space = c.value("space", or: "")
-        label = c.value("label", or: "")
-        x = c.value("x", or: 0)
-        y = c.value("y", or: 0)
-        z = c.value("z", or: 0)
-        edgeCount = c.int("edge_count") ?? 0
-    }
+    @Default<Defaults.EmptyString> var space: String
+    @Default<Defaults.EmptyString> var label: String
+    @Default<Defaults.ZeroDouble> var x: Double
+    @Default<Defaults.ZeroDouble> var y: Double
+    @Default<Defaults.ZeroDouble> var z: Double
 }
 
 // MARK: - Agent bridge
@@ -190,46 +128,38 @@ struct CrossAreaAnchor: Decodable, Equatable, Hashable {
 /// One harness Engram can ask through or hand off to. Ids here are bridge ids
 /// (`claude`, `codex`, `opencode`, `t3-code`), not MCP harness ids (`claude-code`).
 struct HarnessStatus: Decodable, Equatable, Identifiable {
-    let id: String
-    let name: String
-    let installed: Bool
-    let version: String?
-    let authState: String
-    let authDetail: String?
-    let loginCommand: String?
-    let supportsAsk: Bool
-    let supportsHandoff: Bool
+    @Default<Defaults.EmptyString> var id: String
+    @Default<Defaults.EmptyString> var name: String
+    @Default<Defaults.False> var installed: Bool
+    @NonBlank var version: String?
+    @Default<Defaults.UnknownAuth> var authState: String
+    @NonBlank var authDetail: String?
+    @NonBlank var loginCommand: String?
+    @Default<Defaults.False> var supportsHandoff: Bool
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        id = c.value("id", or: "")
-        name = c.value("name", or: "")
-        installed = c.value("installed", or: false)
-        version = c.text("version")
-        authState = c.value("auth_state", or: "unknown")
-        authDetail = c.text("auth_detail")
-        loginCommand = c.text("login_command")
-        supportsAsk = c.value("supports_ask", or: false)
-        supportsHandoff = c.value("supports_handoff", or: false)
+    enum CodingKeys: String, CodingKey {
+        case id, name, installed, version
+        case authState = "auth_state"
+        case authDetail = "auth_detail"
+        case loginCommand = "login_command"
+        case supportsHandoff = "supports_handoff"
     }
 }
 
 struct HandoffResponse: Decodable, Equatable {
-    let harness: String
-    let threadID: String?
-    let threadURL: String?
-    let launched: Bool
-    let prompt: String
-    let launchCommand: String?
+    @Default<Defaults.EmptyString> var harness: String
+    @NonBlank var threadID: String?
+    @NonBlank var threadURL: String?
+    @Default<Defaults.False> var launched: Bool
+    @Default<Defaults.EmptyString> var prompt: String
+    @NonBlank var launchCommand: String?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        harness = c.value("harness", or: "")
-        threadID = c.text("thread_id")
-        threadURL = c.text("thread_url")
-        launched = c.value("launched", or: false)
-        prompt = c.value("prompt", or: "")
-        launchCommand = c.text("launch_command")
+    enum CodingKeys: String, CodingKey {
+        case harness
+        case threadID = "thread_id"
+        case threadURL = "thread_url"
+        case launched, prompt
+        case launchCommand = "launch_command"
     }
 }
 
@@ -243,44 +173,63 @@ enum AskEvent: Equatable {
 struct AskEventWire: Decodable {
     let event: AskEvent?
 
+    private enum CodingKeys: String, CodingKey {
+        case type, hits, harness, text
+        case fullText = "full_text"
+        case message
+        case authRequired = "auth_required"
+        case loginCommand = "login_command"
+    }
+
     init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        switch c.value("type", or: "") {
-        case "sources": event = .sources(hits: c.value("hits", or: []), harness: c.value("harness", or: ""))
-        case "delta": event = .delta(c.value("text", or: ""))
-        case "done": event = .done(fullText: c.value("full_text", or: ""))
-        case "error": event = .failed(message: c.value("message", or: "Ask failed."), authRequired: c.value("auth_required", or: false), loginCommand: c.text("login_command"))
-        default: event = nil
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? ""
+        switch type {
+        case "sources":
+            let hits = (try? c.decodeIfPresent([SearchHit].self, forKey: .hits)) ?? []
+            let harness = (try? c.decodeIfPresent(String.self, forKey: .harness)) ?? ""
+            event = .sources(hits: hits, harness: harness)
+        case "delta":
+            let text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+            event = .delta(text)
+        case "done":
+            let fullText = (try? c.decodeIfPresent(String.self, forKey: .fullText)) ?? ""
+            event = .done(fullText: fullText)
+        case "error":
+            let message = (try? c.decodeIfPresent(String.self, forKey: .message)) ?? "Ask failed."
+            let authRequired = (try? c.decodeIfPresent(Bool.self, forKey: .authRequired)) ?? false
+            let loginCommand = (try? c.decode(NonBlank.self, forKey: .loginCommand))?.wrappedValue
+            event = .failed(message: message, authRequired: authRequired, loginCommand: loginCommand)
+        default:
+            event = nil
         }
     }
 }
 
 struct ProfileResponse: Decodable, Equatable {
-    let exists: Bool
-    let path: String
-    let updatedAt: String?
-    let content: String
-    let charCount: Int
-    let wordCount: Int
-    let interviewPromptVersion: String
-    let interviewPrompt: String
-    let harnessSnippet: String
-    let template: String
-    let loadError: String?
+    @Default<Defaults.False> var exists: Bool
+    @Default<Defaults.EmptyString> var path: String
+    @NonBlank var updatedAt: String?
+    @Default<Defaults.EmptyString> var content: String
+    @LossyInt var charCount: Int
+    @LossyInt var wordCount: Int
+    @Default<Defaults.PromptV1> var interviewPromptVersion: String
+    @Default<Defaults.EmptyString> var interviewPrompt: String
+    @Default<Defaults.EmptyString> var harnessSnippet: String
+    @Default<Defaults.EmptyString> var template: String
+    @NonBlank var loadError: String?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        exists = c.value("exists", or: false)
-        path = c.value("path", or: "")
-        updatedAt = c.text("updated_at")
-        content = c.value("content", or: "")
-        charCount = c.value("char_count", or: 0)
-        wordCount = c.value("word_count", or: 0)
-        interviewPromptVersion = c.value("interview_prompt_version", or: "v1")
-        interviewPrompt = c.value("interview_prompt", or: "")
-        harnessSnippet = c.value("harness_snippet", or: "")
-        template = c.value("template", or: "")
-        loadError = c.text("load_error")
+    enum CodingKeys: String, CodingKey {
+        case exists, path
+        case updatedAt = "updated_at"
+        case content
+        case charCount = "char_count"
+        case wordCount = "word_count"
+        case interviewPromptVersion = "interview_prompt_version"
+        case interviewPrompt = "interview_prompt"
+        case harnessSnippet = "harness_snippet"
+        case template
+        case loadError = "load_error"
     }
 }
 
@@ -370,117 +319,186 @@ enum LibraryKind: String, CaseIterable, Identifiable {
     }
 }
 
-struct SyncRegisterResponse: Decodable {
-    let vaultID: String
-    let synced: Bool
-    let warning: String?
+struct SyncRegisterResponse: Decodable, Equatable {
+    @Default<Defaults.EmptyString> var vaultID: String
+    @NonBlank var warning: String?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        vaultID = c.value("vault_id", or: "")
-        synced = c.value("synced", or: false)
-        warning = c.text("warning")
+    enum CodingKeys: String, CodingKey {
+        case vaultID = "vault_id"
+        case warning
     }
 }
 
 // MARK: - Quick Capture filing guess
 
-/// `POST /api/classify/preview`: where the capture being typed would land. Nothing is saved.
+/// `POST /api/v1/classify/preview`: where the capture being typed would land. Nothing is saved.
 struct ClassifyPreviewResponse: Decodable, Equatable {
-    let space: String
-    let spaceName: String
-    let confidence: Double
+    @Default<Defaults.InboxSpace> var space: String
+    @NonBlank private var rawSpaceName: String?
+    @Default<Defaults.ZeroDouble> var confidence: Double
     /// An existing group of `space` the text names ("storytelling/hooks").
-    let group: String?
-    let tags: [String]
-    let reason: String?
+    @NonBlank var group: String?
+    @Default<Defaults.EmptyArray<String>> var tags: [String]
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        let space = c.value("space", or: "inbox")
-        self.space = space
-        spaceName = c.text("space_name") ?? Format.titleCase(slug: space)
-        confidence = c.value("confidence", or: 0)
-        group = c.text("group")
-        tags = c.value("tags", or: [])
-        reason = c.text("reason")
+    var spaceName: String { rawSpaceName ?? Format.titleCase(slug: space) }
+
+    enum CodingKeys: String, CodingKey {
+        case space
+        case rawSpaceName = "space_name"
+        case confidence, group, tags
     }
 }
 
 // MARK: - Settings
 
-/// `GET /api/config/settings`. Holds no tokens or keys.
+/// `GET /api/v1/config/settings`. Holds no tokens or keys.
 struct SettingsResponse: Decodable, Equatable {
     let decisions: DecisionsSettings
     /// The engine filing saves right now: "local", "gemini-decisions", "jev" or "custom".
-    let activeDecisionsProvider: String
+    @Default<Defaults.LocalProvider> var activeDecisionsProvider: String
     let agentBridge: AgentBridgeSettings
     let sync: SyncSettingsSummary
+    @Default<Defaults.DefaultVideoTranscription> var videoTranscription: VideoTranscriptionSettings
+    @Default<Defaults.DefaultVideoTranscriptionStatus> var videoTranscriptionStatus: VideoTranscriptionStatus
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        decisions = try c.decode(DecisionsSettings.self, forKey: AnyKey("decisions"))
-        activeDecisionsProvider = c.value("active_decisions_provider", or: "local")
-        agentBridge = try c.decode(AgentBridgeSettings.self, forKey: AnyKey("agent_bridge"))
-        sync = try c.decode(SyncSettingsSummary.self, forKey: AnyKey("sync"))
+    enum CodingKeys: String, CodingKey {
+        case decisions
+        case activeDecisionsProvider = "active_decisions_provider"
+        case agentBridge = "agent_bridge"
+        case sync
+        case videoTranscription = "video_transcription"
+        case videoTranscriptionStatus = "video_transcription_status"
     }
+}
+
+struct VideoTranscriptionSettings: Decodable, Equatable {
+    @Default<Defaults.False> var enabled: Bool
+    /// "auto", "cohere-mlx", or "whisper-cli".
+    @NonBlankDefault<Defaults.AutoProvider> var provider: String
+    @NonBlank var modelPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, provider
+        case modelPath = "model_path"
+    }
+}
+
+struct DetectedAsrModel: Decodable, Equatable, Identifiable {
+    var id: String { "\(engine):\(path)" }
+    @Default<Defaults.EmptyString> var engine: String
+    @Default<Defaults.EmptyString> var name: String
+    @Default<Defaults.EmptyString> var path: String
+    @Default<Defaults.EmptyString> var source: String
+    @LossyInt var sizeBytes: Int
+    @Default<Defaults.False> var runtimeReady: Bool
+
+    var formattedSize: String {
+        let gb = Double(sizeBytes) / 1_000_000_000.0
+        if gb >= 1.0 {
+            return String(format: "%.1f GB", gb)
+        }
+        let mb = max(1, Int((Double(sizeBytes) / 1_000_000.0).rounded()))
+        return "\(mb) MB"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case engine, name, path, source
+        case sizeBytes = "size_bytes"
+        case runtimeReady = "runtime_ready"
+    }
+}
+
+struct VideoModelDownloadState: Decodable, Equatable {
+    /// "idle", "downloading", "done", or "failed".
+    @NonBlankDefault<Defaults.IdleStatus> var status: String
+    @NonBlank var stage: String?
+    @NonBlank var error: String?
+}
+
+struct VideoTranscriptionStatus: Decodable, Equatable {
+    @Default<Defaults.False> var appleSilicon: Bool
+    @Default<Defaults.EmptyArray<DetectedAsrModel>> var detectedModels: [DetectedAsrModel]
+    @NonBlank var activeEngine: String?
+    @Default<Defaults.False> var ready: Bool
+    @Default<Defaults.False> var cohereModelPresent: Bool
+    @Default<Defaults.False> var cohereRuntimeReady: Bool
+    @NonBlankDefault<Defaults.CohereModelID> var cohereModelID: String
+    @Default<Defaults.CohereDownloadGB> var cohereDownloadSizeGB: Double
+    @Default<Defaults.EmptyArray<String>> var missingTools: [String]
+    @Default<Defaults.DefaultVideoModelDownload> var download: VideoModelDownloadState
+
+    var activeReadyModel: DetectedAsrModel? {
+        if let activeEngine {
+            return detectedModels.first { $0.engine == activeEngine && $0.runtimeReady }
+        }
+        return detectedModels.first { $0.runtimeReady }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case appleSilicon = "apple_silicon"
+        case detectedModels = "detected_models"
+        case activeEngine = "active_engine"
+        case ready
+        case cohereModelPresent = "cohere_model_present"
+        case cohereRuntimeReady = "cohere_runtime_ready"
+        case cohereModelID = "cohere_model_id"
+        case cohereDownloadSizeGB = "cohere_download_size_gb"
+        case missingTools = "missing_tools"
+        case download
+    }
+}
+
+/// `PATCH /api/v1/config/video-transcription`.
+struct VideoTranscriptionPatch: Encodable {
+    var enabled: Bool?
+    var provider: String?
+    var modelPath: String?
 }
 
 struct DecisionsSettings: Decodable, Equatable {
     /// "auto", "local", "gemini-decisions", "jev" or "custom".
-    let provider: String
+    @NonBlankDefault<Defaults.AutoProvider> var provider: String
     /// Shown without credentials or query.
-    let endpoint: String?
-    let model: String?
+    @NonBlank var endpoint: String?
+    @NonBlank var model: String?
     /// The name of the environment variable holding the key, never the key.
-    let apiKeyEnv: String?
-    let confidenceThreshold: Double
-    let linkThreshold: Double
+    @NonBlank var apiKeyEnv: String?
+    @Default<Defaults.LinkThreshold> var linkThreshold: Double
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        provider = c.text("provider") ?? "auto"
-        endpoint = c.text("endpoint")
-        model = c.text("model")
-        apiKeyEnv = c.text("api_key_env")
-        confidenceThreshold = c.value("confidence_threshold", or: 0.7)
-        linkThreshold = c.value("link_threshold", or: 0.8)
+    enum CodingKeys: String, CodingKey {
+        case provider, endpoint, model
+        case apiKeyEnv = "api_key_env"
+        case linkThreshold = "link_threshold"
     }
 }
 
 struct AgentBridgeSettings: Decodable, Equatable {
     /// Bridge id Ask uses when none is named: "claude", "codex", "t3-code".
-    let defaultHarness: String?
-    let t3CodeMcpURL: String?
-    let askTimeoutSecs: Int
-    let probeTimeoutSecs: Int
+    @NonBlank var defaultHarness: String?
+    @NonBlank var t3CodeMcpURL: String?
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        defaultHarness = c.text("default_harness")
-        t3CodeMcpURL = c.text("t3_code_mcp_url")
-        askTimeoutSecs = c.int("ask_timeout_secs") ?? 120
-        probeTimeoutSecs = c.int("probe_timeout_secs") ?? 5
+    enum CodingKeys: String, CodingKey {
+        case defaultHarness = "default_harness"
+        case t3CodeMcpURL = "t3_code_mcp_url"
     }
 }
 
 struct SyncSettingsSummary: Decodable, Equatable {
-    let enabled: Bool
-    let serverURL: String?
-    let vaultID: String?
+    @Default<Defaults.False> var enabled: Bool
+    @NonBlank var serverURL: String?
+    @NonBlank var vaultID: String?
     /// The sync token lives in the macOS Keychain, not `engram.toml`.
-    let tokenInKeychain: Bool
+    @Default<Defaults.False> var tokenInKeychain: Bool
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        enabled = c.value("enabled", or: false)
-        serverURL = c.text("server_url")
-        vaultID = c.text("vault_id")
-        tokenInKeychain = c.value("token_in_keychain", or: false)
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case serverURL = "server_url"
+        case vaultID = "vault_id"
+        case tokenInKeychain = "token_in_keychain"
     }
 }
 
-/// `PATCH /api/config/decisions`. Encoded with `.convertToSnakeCase`; nil fields stay as they
+/// `PATCH /api/v1/config/decisions`. Encoded with `.convertToSnakeCase`; nil fields stay as they
 /// are and an empty string clears an optional one.
 struct DecisionsPatch: Encodable {
     var provider: String?
@@ -491,53 +509,46 @@ struct DecisionsPatch: Encodable {
 
 // MARK: - Activity and auto-grouping
 
-/// One row of `GET /api/activity`: local opens and agent reads of a capture.
+/// One row of `GET /api/v1/activity`: local opens and agent reads of a capture.
 struct ActivityRow: Decodable, Equatable, Identifiable {
     var id: String { captureID }
-    let captureID: String
-    let accessCount: Int
-    let agentReads: Int
-    let lastAccessedAt: String?
-    let lastAgent: String?
+    @Default<Defaults.EmptyString> var captureID: String
+    @LossyInt var accessCount: Int
+    @LossyInt var agentReads: Int
+    @NonBlank var lastAgent: String?
     /// Per-agent read counts (`agent_name -> reads`).
-    let agentCounts: [String: Int]
+    @Default<Defaults.EmptyDict<String, Int>> var agentCounts: [String: Int]
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        captureID = c.value("capture_id", or: "")
-        accessCount = c.int("access_count") ?? 0
-        agentReads = c.int("agent_reads") ?? 0
-        lastAccessedAt = c.text("last_accessed_at")
-        lastAgent = c.text("last_agent")
-        agentCounts = c.value("agent_counts", or: [:])
+    enum CodingKeys: String, CodingKey {
+        case captureID = "capture_id"
+        case accessCount = "access_count"
+        case agentReads = "agent_reads"
+        case lastAgent = "last_agent"
+        case agentCounts = "agent_counts"
     }
 }
 
-/// `POST /api/spaces/{slug}/auto-group`.
+/// `POST /api/v1/spaces/{slug}/auto-group`.
 struct AutoGroupResponse: Decodable, Equatable {
     struct Created: Decodable, Equatable {
-        let group: String
-        let captureIDs: [String]
-        let namedBy: String
+        @Default<Defaults.EmptyString> var group: String
+        @Default<Defaults.EmptyArray<String>> var captureIDs: [String]
 
-        init(from decoder: Decoder) throws {
-            let c = try decoder.fields()
-            group = c.value("group", or: "")
-            captureIDs = c.value("capture_ids", or: [])
-            namedBy = c.value("named_by", or: "local")
+        enum CodingKeys: String, CodingKey {
+            case group
+            case captureIDs = "capture_ids"
         }
     }
 
-    let space: String
-    let dryRun: Bool
-    let groupsCreated: [Created]
-    let capturesAssigned: Int
+    @Default<Defaults.EmptyString> var space: String
+    @Default<Defaults.False> var dryRun: Bool
+    @Default<Defaults.EmptyArray<Created>> var groupsCreated: [Created]
+    @LossyInt var capturesAssigned: Int
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.fields()
-        space = c.value("space", or: "")
-        dryRun = c.value("dry_run", or: false)
-        groupsCreated = c.value("groups_created", or: [])
-        capturesAssigned = c.int("captures_assigned") ?? 0
+    enum CodingKeys: String, CodingKey {
+        case space
+        case dryRun = "dry_run"
+        case groupsCreated = "groups_created"
+        case capturesAssigned = "captures_assigned"
     }
 }

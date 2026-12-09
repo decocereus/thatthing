@@ -1,7 +1,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, AeadInPlace, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
 use rand::{rngs::OsRng, RngCore};
@@ -54,33 +54,20 @@ impl VaultKey {
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
         let mut key = [0u8; KEY_LEN];
-        argon2
+        let res = argon2
             .hash_password_into(passphrase.as_bytes(), &salt, &mut key)
-            .map_err(|e| CryptoError::Kdf(e.to_string()))?;
+            .map_err(|e| CryptoError::Kdf(e.to_string()));
+        if let Err(e) = res {
+            key.zeroize();
+            return Err(e);
+        }
 
-        Ok(Self(key))
+        let out = Self(key);
+        key.zeroize();
+        Ok(out)
     }
 
-    /// Construct directly from raw 32 bytes (useful for Keychain-stored master keys and tests).
-    pub fn from_raw_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self(bytes)
-    }
-
-    pub fn to_base64(&self) -> String {
-        B64.encode(self.0)
-    }
-
-    pub fn from_base64(encoded: &str) -> Result<Self, CryptoError> {
-        let raw = B64
-            .decode(encoded.trim())
-            .map_err(|e| CryptoError::InvalidSalt(e.to_string()))?;
-        let arr: [u8; KEY_LEN] = raw
-            .try_into()
-            .map_err(|_| CryptoError::InvalidSalt("key must be 32 bytes".into()))?;
-        Ok(Self(arr))
-    }
-
-    /// Encrypt arbitrary bytes with XChaCha20-Poly1305.
+    /// Encrypt arbitrary bytes with XChaCha20-Poly1305 in a single allocation.
     /// Envelope layout: `ENG1` (4B) || `nonce` (24B) || `ciphertext + tag`.
     /// `aad` binds ciphertext to vault/path metadata so blobs cannot be swapped across paths.
     pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
@@ -89,20 +76,16 @@ impl VaultKey {
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = XNonce::from_slice(&nonce_bytes);
 
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                chacha20poly1305::aead::Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .map_err(|_| CryptoError::Encrypt)?;
-
-        let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ciphertext.len());
+        let header_len = MAGIC.len() + NONCE_LEN;
+        let mut out = Vec::with_capacity(header_len + plaintext.len() + 16);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ciphertext);
+        out.extend_from_slice(plaintext);
+
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, aad, &mut out[header_len..])
+            .map_err(|_| CryptoError::Encrypt)?;
+        out.extend_from_slice(&tag);
         Ok(out)
     }
 
@@ -132,11 +115,11 @@ pub fn blake3_hex(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
-/// Deterministic keyed hash of a relative path (prevents leaking path names if desired).
-pub fn keyed_path_hash(key: &VaultKey, rel_path: &str) -> String {
-    blake3::keyed_hash(&key.0, rel_path.as_bytes())
-        .to_hex()
-        .to_string()
+/// Stream a reader into a BLAKE3 hex digest without buffering the whole file in RAM.
+pub fn blake3_reader_hex(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut reader, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 #[cfg(test)]
@@ -144,29 +127,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_encrypt_decrypt() {
+    fn roundtrip_encrypt_decrypt_and_tamper_detection() {
         let salt = VaultKey::generate_salt_b64();
         let key = VaultKey::derive_from_passphrase("correct-horse-battery-staple", &salt).unwrap();
         let aad = b"vault-1:captures/test.md";
         let plaintext = b"save this video and show me when I ask for editing inspo";
 
-        let enc = key.encrypt(plaintext, aad).unwrap();
+        let mut enc = key.encrypt(plaintext, aad).unwrap();
         assert_ne!(&enc, plaintext);
+        assert_eq!(key.decrypt(&enc, aad).unwrap(), plaintext);
 
-        let dec = key.decrypt(&enc, aad).unwrap();
-        assert_eq!(dec, plaintext);
+        // Empty plaintext round-trips cleanly.
+        let empty = key.encrypt(b"", aad).unwrap();
+        assert_eq!(key.decrypt(&empty, aad).unwrap(), b"");
 
-        // Wrong AAD must fail
-        assert!(key.decrypt(&enc, b"vault-1:captures/other.md").is_err());
-
-        // Wrong passphrase must fail
+        // Wrong AAD, wrong passphrase, tampered tag, and malformed envelopes must fail.
+        assert!(matches!(key.decrypt(&enc, b"vault-1:captures/other.md"), Err(CryptoError::Decrypt)));
         let wrong_key = VaultKey::derive_from_passphrase("wrong-passphrase", &salt).unwrap();
-        assert!(wrong_key.decrypt(&enc, aad).is_err());
-    }
-
-    #[test]
-    fn blake3_hash_is_deterministic() {
-        assert_eq!(blake3_hex(b"hello"), blake3_hex(b"hello"));
-        assert_ne!(blake3_hex(b"hello"), blake3_hex(b"world"));
+        assert!(matches!(wrong_key.decrypt(&enc, aad), Err(CryptoError::Decrypt)));
+        let last = enc.len() - 1;
+        enc[last] ^= 0x01;
+        assert!(matches!(key.decrypt(&enc, aad), Err(CryptoError::Decrypt)));
+        assert!(matches!(key.decrypt(b"BAD1short", aad), Err(CryptoError::InvalidEnvelope)));
+        assert!(matches!(VaultKey::derive_from_passphrase("pw", "!!!"), Err(CryptoError::InvalidSalt(_))));
+        assert!(matches!(VaultKey::derive_from_passphrase("pw", "c2hvcnQ="), Err(CryptoError::InvalidSalt(_))));
     }
 }

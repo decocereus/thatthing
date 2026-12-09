@@ -222,10 +222,12 @@ enum AnswerInline {
 }
 
 /// The answer laid out block by block, in primary text at a reading size.
-struct AnswerMarkdown: View {
+struct AnswerMarkdown: View, Equatable {
     let text: String
     static let size: CGFloat = 15
     static let lineSpacing: CGFloat = 6
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.text == rhs.text }
 
     var body: some View {
         let blocks = AnswerParser.blocks(text)

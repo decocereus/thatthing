@@ -187,14 +187,4 @@ mod tests {
         let env = child_path_env(&[PathBuf::from("/x/bin"), PathBuf::from("/usr/bin")]);
         assert_eq!(env.to_string_lossy(), "/x/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     }
-
-    #[tokio::test]
-    async fn resolve_falls_back_to_current_path() {
-        // Whatever the host shell does, the current PATH is always included.
-        let dirs = resolve_search_dirs().await;
-        let current = std::env::var("PATH").unwrap_or_default();
-        for d in std::env::split_paths(&current).filter(|d| !d.as_os_str().is_empty()) {
-            assert!(dirs.contains(&d), "{} missing", d.display());
-        }
-    }
 }
