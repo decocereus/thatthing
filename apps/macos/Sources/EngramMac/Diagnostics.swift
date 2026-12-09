@@ -1,8 +1,5 @@
 import Foundation
 
-/// Local-only rolling diagnostics under `~/Library/Logs/Engram/` (or `ENGRAM_LOG_DIR` in tests).
-/// Captures daemon stderr and structured app error events so dogfooding issues can be debugged
-/// without ever recording capture contents, passphrases, or tokens.
 enum Diagnostics {
     static let maxLogBytes: UInt64 = 2 * 1024 * 1024
     private static let queue = DispatchQueue(label: "ai.engram.diagnostics", qos: .utility)
@@ -19,8 +16,6 @@ enum Diagnostics {
             .appendingPathComponent("Library/Logs/Engram", isDirectory: true)
     }
 
-    /// Streams a managed daemon's stdout/stderr through a `Pipe` into `daemon.log`, rotating
-    /// mid-stream whenever `daemon.log` would exceed `limit`.
     final class DaemonLogSink: @unchecked Sendable {
         let pipe = Pipe()
 
@@ -59,7 +54,6 @@ enum Diagnostics {
         DaemonLogSink(directory: directory, limit: limit)
     }
 
-    /// Appends one structured JSONL event to `app.jsonl`. Safe from any thread; never blocks UI.
     static func log(_ event: String, level: String = "info", fields: [String: String] = [:], in directory: URL? = nil) {
         let dir = directory ?? logDirectory
         let now = Date()
@@ -77,7 +71,6 @@ enum Diagnostics {
         }
     }
 
-    /// Synchronous helper for deterministic unit tests.
     static func flushForTests() {
         queue.sync {}
     }
@@ -122,8 +115,6 @@ enum Diagnostics {
     }
 }
 
-/// Checks standard macOS app bundle locations for T3 Code (stable or Nightly) without probing
-/// any undocumented local ports.
 enum T3CodeApp {
     static var isInstalledOnMac: Bool {
         let fm = FileManager.default

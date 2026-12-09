@@ -20,7 +20,6 @@ pub struct Classification {
     pub provider: String,
 }
 
-/// Instant, offline deterministic classifier using explicit `#space` hints and Space keyword matching.
 #[derive(Debug, Default, Clone)]
 pub struct LocalClassifier {
     pub confidence_threshold: f32,
@@ -96,7 +95,6 @@ impl LocalClassifier {
             tags.push("tweet".to_string());
         }
 
-        // 1. Check explicit `#space-slug` hashtag in intent or content (not URL fragments).
         let text_for_hashtags = format!("{} {}", intent_lower, input.content.to_ascii_lowercase());
         for sp in &input.spaces {
             if sp.slug != "inbox" && has_hashtag(&text_for_hashtags, &sp.slug) {
@@ -110,7 +108,6 @@ impl LocalClassifier {
             }
         }
 
-        // 2. Score each non-inbox space by overlapping whole-word tokens from slug, name, description.
         let mut scored: Vec<(String, f32)> = Vec::new();
         let mut total_score = 0.0f32;
 
@@ -281,7 +278,6 @@ mod tests {
         assert!(res.tags.contains(&"inspiration".to_string()));
         assert!(res.confidence > 0.5);
 
-        // Substring words like "country", "reddit", "freelance" must not trigger "try"/"edit"/"reel".
         let false_pos = cls.classify_sync(&ClassifyInput {
             content: "Exploring country roads and freelance credit options on reddit".into(),
             intent: "random diary entry".into(),

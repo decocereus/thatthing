@@ -1,5 +1,3 @@
-//! Which harnesses are installed, and whether the user is signed in to each.
-
 use crate::acp::{AcpLaunch, probe_acp};
 use crate::handoff::{T3McpClient, validate_mcp_url};
 use crate::path::find_binary_in_dirs;
@@ -10,29 +8,23 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Id of the T3 Code handoff target.
 pub const T3_CODE_ID: &str = "t3-code";
 
-/// A harness Engram knows how to find and drive.
 #[derive(Debug, Clone, Copy)]
 pub struct HarnessSpec {
     pub id: &'static str,
     pub name: &'static str,
-    /// Executable name looked up on the search dirs (empty for T3 Code, which is reached over HTTP).
     pub binary: &'static str,
     pub protocol: HarnessProtocol,
     /// Prints the version. `None` for bare ACP adapters, which may start serving on any argv.
     pub version_args: Option<&'static [&'static str]>,
-    /// Prints whether the user is signed in (CLI harnesses).
     pub auth_args: Option<&'static [&'static str]>,
-    /// Starts the harness as an ACP agent on stdio.
     pub acp_args: &'static [&'static str],
     pub login_command: Option<&'static str>,
     pub supports_ask: bool,
     pub supports_handoff: bool,
 }
 
-/// Every harness, in the order statuses are reported and defaults are picked.
 pub const HARNESSES: &[HarnessSpec] = &[
     HarnessSpec {
         id: "claude",
@@ -124,18 +116,15 @@ pub fn spec(id: &str) -> Option<&'static HarnessSpec> {
     HARNESSES.iter().find(|s| s.id == id)
 }
 
-/// Inputs shared by every probe.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeEnv<'a> {
     pub dirs: &'a [PathBuf],
     pub path_env: &'a OsString,
     pub timeout: Duration,
-    /// Working directory for ACP agents during `initialize`.
     pub cwd: &'a Path,
     pub t3_url: Option<&'a str>,
 }
 
-/// Probe every harness at once; each probe is bounded by `env.timeout`.
 pub async fn probe_all(env: ProbeEnv<'_>) -> Vec<HarnessStatus> {
     futures_util::future::join_all(HARNESSES.iter().map(|s| probe_one(s, env))).await
 }
@@ -209,7 +198,6 @@ pub async fn probe_one(spec: &HarnessSpec, env: ProbeEnv<'_>) -> HarnessStatus {
     status
 }
 
-/// A configured T3 Code endpoint is "installed"; answering MCP `initialize` makes it `Authenticated`.
 async fn probe_t3(mut status: HarnessStatus, env: ProbeEnv<'_>) -> HarnessStatus {
     let Some(raw) = env.t3_url.filter(|_| status.installed) else {
         return status;
@@ -261,7 +249,6 @@ fn auth_run_failure(err: RunError, timeout: Duration) -> AuthProbe {
     (HarnessAuthState::Unknown, Some(detail), None)
 }
 
-/// Classify sign-in from text output and exit status.
 fn classify_auth_text(out: &CmdOutput) -> (HarnessAuthState, Option<String>) {
     let combined = format!("{}\n{}", out.stdout, out.stderr);
     let lower = combined.to_ascii_lowercase();
@@ -298,8 +285,6 @@ fn classify_auth_text(out: &CmdOutput) -> (HarnessAuthState, Option<String>) {
     }
 }
 
-/// `claude auth status`: JSON (`loggedIn` / `authenticated`) or text, then the exit status.
-/// The detail never includes the account email, only how the user signed in.
 pub(crate) fn parse_claude_auth(out: Result<CmdOutput, RunError>, timeout: Duration) -> AuthProbe {
     let out = match out {
         Ok(out) => out,
@@ -339,7 +324,6 @@ pub(crate) fn parse_claude_auth(out: Result<CmdOutput, RunError>, timeout: Durat
     (state, detail, None)
 }
 
-/// `codex login status`: "Logged in using ..." / "Not logged in" on stdout or stderr.
 pub(crate) fn parse_codex_auth(out: Result<CmdOutput, RunError>, timeout: Duration) -> AuthProbe {
     match out {
         Ok(out) => {

@@ -2,7 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// Welcome, then five steps: vault, first thought, permissions, agents, proof.
 struct OnboardingView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -45,9 +44,6 @@ struct OnboardingView: View {
     }
 }
 
-// MARK: - Step frame
-
-/// Shared layout: "Step N of 5", title, body, the step's content, then progress dashes and an action.
 private struct StepFrame<Content: View, Action: View>: View {
     let step: Int
     var eyebrow: String? = nil
@@ -110,8 +106,6 @@ private struct QuietLink: View {
     }
 }
 
-// MARK: - Welcome
-
 private struct WelcomeStep: View {
     let next: () -> Void
     @State private var shown = false
@@ -140,8 +134,6 @@ private struct WelcomeStep: View {
     }
 }
 
-// MARK: - 1. Vault
-
 private struct VaultStep: View {
     @ObservedObject var client: DaemonClient
     let next: () -> Void
@@ -169,8 +161,6 @@ private struct VaultStep: View {
         return count == 0 ? "New folder · 0 files" : "\(count) saves already here"
     }
 }
-
-// MARK: - 2. First thought
 
 private struct FirstThoughtStep: View {
     @ObservedObject var app: AppModel
@@ -243,9 +233,6 @@ private struct PulsingDot: View {
     }
 }
 
-// MARK: - 3. Permissions
-
-/// One System Settings privacy pane Engram asks for, with how to check and open it.
 private struct Permission: Identifiable {
     let id: String
     let title: String
@@ -351,7 +338,6 @@ private struct PermissionsStep: View {
     }
 }
 
-/// The draggable Engram tile. Dropping it into a System Settings privacy list adds the app.
 private struct AppTile: View {
     var body: some View {
         HStack(spacing: 10) {
@@ -383,7 +369,6 @@ private struct DragArrow: View {
     }
 }
 
-/// A sketch of the System Settings list, so the drag target is recognisable.
 private struct SettingsMock: View {
     let pane: String
     let granted: Bool
@@ -423,8 +408,6 @@ private struct SettingsMock: View {
         .ringed(Palette.panel, radius: 12, ring: Palette.line2)
     }
 }
-
-// MARK: - 4. Agents
 
 private struct AgentsStep: View {
     @ObservedObject var app: AppModel
@@ -535,8 +518,6 @@ private struct AgentsStep: View {
         }
     }
 }
-
-// MARK: - 5. Proof
 
 private struct ProofStep: View {
     @ObservedObject var app: AppModel

@@ -1,8 +1,3 @@
-//! Unified [`VaultStore`] façade: coordinates Markdown vault files, cross-process `flock` locks,
-//! `engram.toml` config updates, and the pooled SQLite index ([`BrainPool`]) through one type so
-//! every caller (daemon HTTP API, MCP server, CLI, file watcher, and sync sink) preserves all
-//! capture-lifecycle invariants by construction.
-
 use crate::decisions::DecisionEngine;
 use crate::pipeline::{
     CaptureOutcome, SpaceError, analyze_capture_on, apply_auto_links, apply_capture_patch,
@@ -23,7 +18,6 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Outcome of a typed [`VaultStore::patch_capture`] call.
 #[derive(Debug, Clone)]
 pub struct PatchOutcome {
     pub item: CaptureItem,
@@ -31,7 +25,6 @@ pub struct PatchOutcome {
     pub ocr_merged: bool,
 }
 
-/// Typed error for [`VaultStore::patch_capture`].
 #[derive(Debug)]
 pub enum PatchError {
     NotFound(String),
@@ -56,7 +49,6 @@ impl From<anyhow::Error> for PatchError {
     }
 }
 
-/// Summary of incremental index changes produced by [`VaultStore::sync_vault_changes`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncIndexDelta {
     pub upserted_ids: Vec<String>,
@@ -64,7 +56,6 @@ pub struct SyncIndexDelta {
     pub profile_changed: bool,
 }
 
-/// Single choke point for vault file + lock + SQLite index operations.
 #[derive(Clone)]
 pub struct VaultStore {
     paths: VaultPaths,
@@ -72,7 +63,6 @@ pub struct VaultStore {
 }
 
 impl VaultStore {
-    /// Open (initializing config + SQLite schema if needed) a [`VaultStore`] for `vault_root`.
     pub fn open(vault_root: impl AsRef<Path>) -> Result<Self> {
         let (paths, _cfg) = load_or_init_config(vault_root.as_ref())?;
         let pool = Arc::new(BrainPool::open(&paths.index_db)?);
@@ -87,27 +77,22 @@ impl VaultStore {
         &self.pool
     }
 
-    /// Load the latest `engram.toml` (initializing defaults if missing).
     pub fn load_config(&self) -> Result<EngramConfig> {
         Ok(load_or_init_config(&self.paths.root)?.1)
     }
 
-    /// Execute a read-only SQLite query on a pooled WAL reader connection.
     pub fn read<T>(&self, f: impl FnOnce(&BrainIndex) -> Result<T>) -> Result<T> {
         self.pool.with_read(f)
     }
 
-    /// Execute a write SQLite operation on the serialized writer connection.
     pub fn write<T>(&self, f: impl FnOnce(&BrainIndex) -> Result<T>) -> Result<T> {
         self.pool.with_write(f)
     }
 
-    /// Resolve an exact capture ID or unique prefix via a pooled reader.
     pub fn resolve_id(&self, id_or_prefix: &str) -> Result<Option<String>> {
         self.read(|idx| idx.resolve_id(id_or_prefix))
     }
 
-    /// O(1) capture read using the indexed `rel_path`, falling back to disk prefix lookup.
     pub fn read_capture(&self, id_or_prefix: &str) -> Result<Option<CaptureItem>> {
         self.read(|idx| {
             let target = idx.resolve_id(id_or_prefix)?;
@@ -118,7 +103,6 @@ impl VaultStore {
         })
     }
 
-    /// Save a capture with synchronous link enrichment (when applicable).
     pub async fn capture_with_enrichment(
         &self,
         cfg: &EngramConfig,
@@ -127,7 +111,6 @@ impl VaultStore {
         capture_with_enrichment_on(&self.paths, &self.pool, cfg, req).await
     }
 
-    /// Save a capture immediately without network enrichment.
     pub fn capture_without_enrichment(
         &self,
         cfg: &EngramConfig,
@@ -136,7 +119,6 @@ impl VaultStore {
         self.write(|idx| capture_without_enrichment_on(&self.paths, idx, cfg, req))
     }
 
-    /// Enrich an existing capture in place (network outside locks; merge under cross-process lock).
     pub async fn enrich_capture(
         &self,
         cfg: &EngramConfig,
@@ -145,7 +127,6 @@ impl VaultStore {
         enrich_capture_on(&self.paths, &self.pool, cfg, id).await
     }
 
-    /// Run Decisions analysis on an existing capture and merge under cross-process lock.
     pub async fn analyze_capture(
         &self,
         cfg: &EngramConfig,
@@ -156,7 +137,6 @@ impl VaultStore {
         analyze_capture_on(&self.paths, &self.pool, cfg, engine, semantic, capture_id).await
     }
 
-    /// Validate and apply a typed [`CapturePatchRequest`] under the capture's cross-process write lock.
     pub fn patch_capture(
         &self,
         id_or_prefix: &str,
@@ -194,7 +174,6 @@ impl VaultStore {
         })?
     }
 
-    /// Locked read-modify-write for one capture, updating SQLite atomically afterward.
     pub fn update_capture<F>(&self, id: &str, mutate: F) -> Result<Option<CaptureItem>>
     where
         F: FnOnce(&mut CaptureItem) -> Result<bool>,
@@ -202,12 +181,10 @@ impl VaultStore {
         self.write(|idx| update_capture(&self.paths, idx, id, mutate))
     }
 
-    /// Permanently delete a capture (Markdown + attachment + SQLite row) under its cross-process lock.
     pub fn delete_capture(&self, id: &str) -> Result<Option<CaptureItem>> {
         self.write(|idx| delete_capture_locked(&self.paths, idx, id))
     }
 
-    /// Create a new space in `engram.toml` under `config.lock`.
     pub fn create_space(
         &self,
         name: &str,
@@ -217,22 +194,17 @@ impl VaultStore {
         create_space(&self.paths, name, slug_override, description)
     }
 
-    /// Delete a space (persisting `engram.toml` first), reassign its captures to `inbox` with
-    /// `group = None`, and update SQLite incrementally.
     pub fn delete_space(
         &self,
         slug: &str,
     ) -> std::result::Result<(Vec<String>, Vec<SpaceDef>), SpaceError> {
         let mut guard = self.pool.write().map_err(SpaceError::Other)?;
-        // Deref guard as &BrainIndex.
         let idx: &BrainIndex = &guard;
         let res = delete_space(&self.paths, idx, slug);
-        // Keep `guard` alive across the entire sweep so writers stay ordered.
         let _ = &mut guard;
         res
     }
 
-    /// Add or upgrade an explicit link on `source_id`.
     pub fn link_capture(
         &self,
         source_id: &str,
@@ -241,7 +213,6 @@ impl VaultStore {
         self.write(|idx| link_capture(&self.paths, idx, source_id, link))
     }
 
-    /// Remove an explicit link from whichever endpoint stores it.
     pub fn unlink_capture(
         &self,
         source_id: &str,
@@ -251,7 +222,6 @@ impl VaultStore {
         self.write(|idx| unlink_capture(&self.paths, idx, source_id, target, target_kind))
     }
 
-    /// Merge embedding-based Tier 1 `auto` links onto `capture_id`.
     pub fn apply_auto_links(
         &self,
         capture_id: &str,
@@ -261,11 +231,6 @@ impl VaultStore {
         self.write(|idx| apply_auto_links(&self.paths, idx, capture_id, model, floor))
     }
 
-    /// Incrementally reconcile a batch of external vault path changes (from the file watcher or
-    /// sync pulls) into SQLite.
-    ///
-    /// Always upserts existing paths BEFORE processing removed paths, preserving the
-    /// `RenamePreservesTelemetry` invariant so renames never cascade-delete embeddings or activity.
     pub fn sync_vault_changes(
         &self,
         changed_rel_paths: &[String],
@@ -275,7 +240,6 @@ impl VaultStore {
         let mut upserted_set = HashSet::new();
 
         self.write(|idx| {
-            // Phase 1: upsert all existing capture files first.
             for rel in changed_rel_paths {
                 let norm = rel.replace('\\', "/");
                 if norm == "profile.md" {
@@ -292,7 +256,6 @@ impl VaultStore {
                 if let Ok(item) = load_capture_file(&self.paths, &full) {
                     let id = item.frontmatter.id.clone();
                     let _lock = capture_write_lock(&self.paths, &id)?;
-                    // Re-read under lock so we never index stale pre-edit content.
                     if full.is_file()
                         && let Ok(fresh) = load_capture_file(&self.paths, &full)
                     {
@@ -304,7 +267,6 @@ impl VaultStore {
                 }
             }
 
-            // Phase 2: delete only IDs still mapped to removed paths (renames already moved rel_path).
             for rel in removed_rel_paths {
                 let norm = rel.replace('\\', "/");
                 if norm == "profile.md" {
@@ -323,7 +285,6 @@ impl VaultStore {
                         continue;
                     }
                     let _lock = capture_write_lock(&self.paths, &id)?;
-                    // Re-check under lock in case another writer recreated or renamed the capture.
                     if idx.rel_path_for_id(&id)?.as_deref() == Some(norm.as_str()) && !full.exists()
                     {
                         idx.delete_capture(&id)?;
@@ -365,7 +326,6 @@ mod tests {
         let store = VaultStore::open(&cfg.vault_dir).unwrap();
         let paths = store.paths();
 
-        // Create 5 captures with deterministic timestamps, 2 pinned.
         let base = Utc::now() - Duration::hours(10);
         let mut ids = Vec::new();
         for i in 0..5 {
@@ -389,7 +349,6 @@ mod tests {
             ids.push(item.frontmatter.id);
         }
 
-        // Keyset pagination newest-first: 2 + 2 + 1 = all 5 without duplicates or drops.
         let mut seen = Vec::new();
         let mut cur: Option<String> = None;
         let filter = CaptureFilter {
@@ -410,7 +369,6 @@ mod tests {
         expected_newest.reverse();
         assert_eq!(seen, expected_newest);
 
-        // Pinned-first pagination puts pinned items (3, 1) before (4, 2, 0).
         let mut seen_pinned = Vec::new();
         let mut cur: Option<String> = None;
         let pfilter = CaptureFilter {
@@ -439,7 +397,6 @@ mod tests {
             ]
         );
 
-        // Invalid or mismatched cursor fails cleanly.
         assert!(
             store
                 .read(|idx| idx.list_filtered_page(&filter, Some("not-base64!!!")))
@@ -454,7 +411,6 @@ mod tests {
                 .is_err()
         );
 
-        // Activity cursor pagination across 3 accessed captures.
         for id in [&ids[0], &ids[1], &ids[2]] {
             store
                 .write(|idx| idx.record_access(id, true, Some("claude-code")))
@@ -471,7 +427,6 @@ mod tests {
         assert_eq!(a2.len(), 1);
         assert!(acur2.is_none());
 
-        // Concurrent readers on separate threads share the WAL pool cleanly.
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..6)
                 .map(|_| {

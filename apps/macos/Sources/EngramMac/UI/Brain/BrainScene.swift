@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Camera, level transitions and hit-testing for the Brain. Positions come from
-/// `GET /api/brain/graph` (x, y, z in [-1, 1]); this only projects and animates them.
 @MainActor
 final class BrainScene: ObservableObject {
     @Published private(set) var graph: BrainGraph?
@@ -10,30 +8,23 @@ final class BrainScene: ObservableObject {
     @Published var hoveredArea: String?
     @Published var hoveredNode: String?
 
-    /// Precomputed per-graph indices so `Canvas` draws and hover hit-tests stay O(1) without
-    /// rebuilding filters/dictionaries 60–120 times per second.
     private(set) var captures: [BrainNode] = []
     private(set) var areas: [BrainNode] = []
     private(set) var nodesByID: [String: BrainNode] = [:]
     private(set) var nodeArea: [String: String] = [:]
 
-    /// Camera in layout units. Eased toward the targets each frame.
     private(set) var camX: Double = 0, camY: Double = 0, camZoom: Double = 1
     private var targetX: Double = 0, targetY: Double = 0, targetZoom: Double = 1
-    /// 0 = level hidden, 1 = shown. Eased.
     private(set) var levelAlpha: Double = 0
     private var targetAlpha: Double = 1
     private var lastFrame = Date()
 
-    /// Mouse parallax, -1...1, eased.
     private var mx: Double = 0, my: Double = 0
     var pointer: CGPoint?
 
-    /// When each node id was first seen, so new saves land with a ripple.
     private var firstSeen: [String: Date] = [:]
     private var knownRoot: String?
 
-    /// Last frame's screen positions, for hit tests.
     private(set) var projected: [String: (point: CGPoint, radius: CGFloat)] = [:]
     private(set) var areaLabels: [String: CGRect] = [:]
 
@@ -52,8 +43,6 @@ final class BrainScene: ObservableObject {
             && abs(mx) < 1e-3 && abs(my) < 1e-3 && pointer == nil
     }
 
-    // MARK: - Loading and levels
-
     func load(root: String) {
         pending?.cancel()
         pending = Task { await fetch(root: root) }
@@ -69,7 +58,6 @@ final class BrainScene: ObservableObject {
         }
     }
 
-    /// Zooms into a node at this level, then swaps to its own graph.
     func enter(_ node: BrainNode, onRoot: @escaping (String) -> Void) {
         guard node.hasChildren || node.kind != "capture" else { return }
         let root = node.kind == "space" ? "space:\(node.space)" : node.id
@@ -92,8 +80,6 @@ final class BrainScene: ObservableObject {
         guard !Task.isCancelled else { return }
         let previousRoot = graph?.root
         let goingUp = previousRoot.map { root.count < $0.count || root == "brain" } ?? false
-        // Arrive: when stepping in, start slightly zoomed out and settle; when stepping out,
-        // start zoomed on the area we came from and pull back.
         if goingUp, let prev = previousRoot,
             let from = fresh.nodes.first(where: { "space:\($0.space)" == prev && $0.kind == "space" || $0.id == prev })
         {
@@ -136,14 +122,11 @@ final class BrainScene: ObservableObject {
         let isNewLevel = knownRoot != g.root
         knownRoot = g.root
         for n in g.nodes where firstSeen[n.id] == nil {
-            // Existing nodes on first load appear at once; nodes that arrive later ripple in.
             firstSeen[n.id] = isNewLevel ? .distantPast : now
         }
     }
 
     func appearedAt(_ id: String) -> Date { firstSeen[id] ?? .distantPast }
-
-    // MARK: - Frame
 
     struct Projection {
         let center: CGPoint
@@ -170,12 +153,10 @@ final class BrainScene: ObservableObject {
         }
     }
 
-    /// Advances the camera and returns this frame's projection.
     func step(size: CGSize, at now: Date) -> Projection {
         let dt = min(0.05, max(0, now.timeIntervalSince(lastFrame)))
         lastFrame = now
         let reduce = Motion.reduceMotion
-        // Exponential ease, about 10% per 60fps frame as in the growth prototype.
         let e = reduce ? 1 : 1 - pow(0.9, dt * 60)
         camX += (targetX - camX) * e
         camY += (targetY - camY) * e
@@ -204,9 +185,6 @@ final class BrainScene: ObservableObject {
         areaLabels = labels
     }
 
-    // MARK: - Hit testing
-
-    /// The node under the pointer: a dot within 10pt, else an area label.
     func hit(_ p: CGPoint) -> (node: String?, area: String?) {
         var best: (String, CGFloat)?
         for (id, v) in projected {
@@ -220,7 +198,6 @@ final class BrainScene: ObservableObject {
         return (nil, nil)
     }
 
-    /// At the root an area is a space; inside a space it is a group.
     func areaKey(_ n: BrainNode) -> String? {
         guard let root = graph?.root else { return nil }
         return Self.areaKey(n, root: root)

@@ -3,14 +3,9 @@ import Foundation
 import ImageIO
 import Vision
 
-/// On-device text recognition for screenshots with Apple's Vision framework. Nothing leaves the Mac.
 enum ScreenshotOCR {
     static let maxCharacters = 12_000
 
-    /// The text in an image (PNG or any format ImageIO reads), top to bottom and left to right.
-    /// Nil when the image can't be decoded, recognition fails, or no text is found.
-    /// Runs on a GCD background queue (off the main thread and cooperative pool); cancelling the
-    /// calling task stops recognition.
     static func recognizeText(png: Data) async -> String? {
         let request = RecognitionRequest()
         return await withTaskCancellationHandler {
@@ -38,8 +33,6 @@ enum ScreenshotOCR {
         return clean(lines(from: request.vision.results ?? []))
     }
 
-    /// Recognized lines in reading order, with an empty string where a wide vertical gap
-    /// separates two blocks of text.
     private static func lines(from observations: [VNRecognizedTextObservation]) -> [String] {
         let items = observations.compactMap { obs -> (box: CGRect, text: String)? in
             guard let text = obs.topCandidates(1).first?.string else { return nil }
@@ -47,8 +40,7 @@ enum ScreenshotOCR {
         }
         guard !items.isEmpty else { return [] }
 
-        // Vision's boxes are normalized with the origin at the bottom left. Group boxes whose
-        // vertical centers are within half a line of each other into one row, rows top to bottom.
+        // Vision's boxes are normalized with the origin at the bottom left.
         let byTop = items.sorted { $0.box.midY > $1.box.midY }
         var rows: [[(box: CGRect, text: String)]] = []
         for item in byTop {
@@ -75,9 +67,6 @@ enum ScreenshotOCR {
         return out
     }
 
-    /// Trims lines, keeps at most one blank line between blocks, and caps the output at
-    /// `maxCharacters` on a line boundary (slicing only if the very first line exceeds the cap).
-    /// Nil when nothing readable is left.
     static func clean(_ lines: [String]) -> String? {
         var kept: [String] = []
         var count = 0
@@ -106,8 +95,6 @@ enum ScreenshotOCR {
     }
 }
 
-/// A configured text request shared between the recognizing thread and the cancel handler.
-/// Guards state transitions so a cancellation before `perform(_:)` skips Vision work entirely.
 private final class RecognitionRequest: @unchecked Sendable {
     let vision: VNRecognizeTextRequest
     private let lock = NSLock()
@@ -125,7 +112,6 @@ private final class RecognitionRequest: @unchecked Sendable {
         vision.automaticallyDetectsLanguage = true
     }
 
-    /// Transitions from pending to running. Returns false if already cancelled.
     func beginPerform() -> Bool {
         lock.withLock {
             guard !cancelled else { return false }

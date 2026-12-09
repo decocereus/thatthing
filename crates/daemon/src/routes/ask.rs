@@ -1,5 +1,3 @@
-//! Agent bridge routes: harness status/recheck, BYOS Ask SSE, and capture handoffs.
-
 use crate::state::{ApiError, ApiResult, DaemonState, SEARCH_EMBED_TIMEOUT};
 use axum::{
     Json,
@@ -21,21 +19,18 @@ use std::time::Duration;
 const ASK_DEFAULT_SOURCES: usize = 8;
 const ASK_MAX_SOURCES: usize = 20;
 
-/// Pick up `[agent_bridge]` edits in `engram.toml`.
 fn refresh_bridge_config(st: &DaemonState) {
     if let Ok(cfg) = st.store.load_config() {
         st.agent_bridge.set_config(cfg.agent_bridge);
     }
 }
 
-/// `GET /api/harnesses/status`: installed harnesses and sign-in state (cached after first probe).
 pub(crate) async fn api_harness_status(
     State(st): State<DaemonState>,
 ) -> ApiResult<Vec<HarnessStatus>> {
     Ok(Json(st.agent_bridge.status().await))
 }
 
-/// `POST /api/harnesses/recheck`: probe again now, e.g. after the user signs in to a harness.
 pub(crate) async fn api_harness_recheck(
     State(st): State<DaemonState>,
 ) -> ApiResult<Vec<HarnessStatus>> {
@@ -43,8 +38,6 @@ pub(crate) async fn api_harness_recheck(
     Ok(Json(st.agent_bridge.recheck().await))
 }
 
-/// Grounding for an Ask: the given captures, or a hybrid search, plus captures linked to them
-/// (one hop). Deduplicated, seeds first. Archived neighbors are left out.
 async fn ask_sources(
     st: &DaemonState,
     query: &str,
@@ -55,7 +48,6 @@ async fn ask_sources(
         .unwrap_or(ASK_DEFAULT_SOURCES)
         .clamp(1, ASK_MAX_SOURCES);
     let explicit: Option<&Vec<String>> = req.capture_ids.as_ref().filter(|ids| !ids.is_empty());
-    // Embed before acquiring a reader so no SQLite connection is held across an await.
     let engine = st.semantic().filter(|_| explicit.is_none());
     let vector = match &engine {
         Some(e) => e.query_vector_within(query, SEARCH_EMBED_TIMEOUT).await,
@@ -162,8 +154,6 @@ pub(crate) async fn api_ask(
     ))
 }
 
-/// `POST /api/handoff`: hand captures to an agent thread (T3 Code) or get a command to run.
-/// A started thread is recorded on each capture (Markdown + SQLite), once per thread.
 pub(crate) async fn api_handoff(
     State(st): State<DaemonState>,
     Json(req): Json<HandoffRequest>,

@@ -67,10 +67,10 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
-    } else if path == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
+    } else if path == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
     }
     PathBuf::from(path)
 }
@@ -166,7 +166,6 @@ pub fn load_config(paths: &VaultPaths) -> Result<EngramConfig> {
         .with_context(|| format!("failed to read {}", paths.config_file.display()))?;
     let mut cfg: EngramConfig = toml::from_str(&raw)
         .with_context(|| format!("failed to parse {}", paths.config_file.display()))?;
-    // Always reflect the actual opened vault location (handles moved/renamed vaults cleanly).
     cfg.vault_dir = paths.root.to_string_lossy().to_string();
     if cfg.spaces.is_empty() {
         cfg.spaces = default_spaces();
@@ -182,7 +181,6 @@ pub fn load_or_init_config(vault_root: impl AsRef<Path>) -> Result<(VaultPaths, 
     }
     paths.ensure_dirs()?;
     let _lock = lock_config(&paths)?;
-    // Re-check under the cross-process lock so concurrent startup never clobbers device_id/salt.
     let cfg = if paths.config_file.exists() {
         load_config(&paths)?
     } else {
@@ -193,7 +191,6 @@ pub fn load_or_init_config(vault_root: impl AsRef<Path>) -> Result<(VaultPaths, 
 
 pub type ConfigFileLock = FileLock;
 
-/// Wait for an exclusive cross-process OS lock on `<vault>/.engram/config.lock`.
 pub fn lock_config(paths: &VaultPaths) -> Result<ConfigFileLock> {
     FileLock::acquire(&paths.local_state_dir.join("config.lock"))
 }
@@ -234,7 +231,6 @@ mod tests {
             AgentBridgeConfig::default()
         );
 
-        // Existing `engram.toml` files with unknown/removed tables still deserialize cleanly.
         let older: String = raw.split("[agent_bridge]").next().unwrap().to_string();
         let older = older
             .lines()

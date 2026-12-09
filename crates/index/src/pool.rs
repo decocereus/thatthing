@@ -1,10 +1,3 @@
-//! Managed SQLite connection pool (`BrainPool`): one persistent serialized writer connection
-//! plus a bounded pool of read-only WAL connections (`query_only = ON`).
-//!
-//! Eliminates per-request `BrainIndex::open` overhead, keeps SQLite prepared-statement caches
-//! warm across requests, serializes in-process writes cleanly (avoiding `SQLITE_BUSY` storms),
-//! and lets concurrent HTTP/MCP readers run in parallel under WAL mode.
-
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
 use std::ops::Deref;
@@ -38,7 +31,6 @@ struct WriterSlot {
     identity: Option<(u64, u64)>,
 }
 
-/// Persistent SQLite pool for a single vault's `index.sqlite`.
 pub struct BrainPool {
     db_path: PathBuf,
     writer: Mutex<WriterSlot>,
@@ -46,7 +38,6 @@ pub struct BrainPool {
 }
 
 impl BrainPool {
-    /// Open and initialize the vault's SQLite index once, returning a pooled writer + reader set.
     pub fn open(db_path: impl Into<PathBuf>) -> Result<Self> {
         let db_path = db_path.into();
         let writer_idx = BrainIndex::open(&db_path)?;
@@ -67,7 +58,6 @@ impl BrainPool {
         &self.db_path
     }
 
-    /// Acquire the serialized writer connection (reopening automatically if the DB file was replaced).
     pub fn write(&self) -> Result<BrainWriteGuard<'_>> {
         let mut guard = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(unix)]
@@ -76,7 +66,6 @@ impl BrainPool {
             if cur != guard.identity {
                 guard.index = BrainIndex::open(&self.db_path)?;
                 guard.identity = file_identity(&self.db_path);
-                // Drop stale reader handles pointing at the unlinked inode.
                 self.readers
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -86,8 +75,6 @@ impl BrainPool {
         Ok(BrainWriteGuard { guard })
     }
 
-    /// Checkout a read-only WAL connection from the pool (or open a fresh one if all pooled readers
-    /// are busy). Automatically returns to the pool when dropped.
     pub fn read(&self) -> Result<BrainReadGuard<'_>> {
         #[cfg(unix)]
         let cur_id = file_identity(&self.db_path);
@@ -109,7 +96,6 @@ impl BrainPool {
         let reader = match reused {
             Some(r) => r,
             None => {
-                // Ensure the DB exists & schema is ready if a caller deleted the file externally.
                 if !self.db_path.exists() {
                     let _ = self.write()?;
                 }
@@ -127,13 +113,11 @@ impl BrainPool {
         })
     }
 
-    /// Run a read-only query against a pooled WAL reader.
     pub fn with_read<T>(&self, f: impl FnOnce(&BrainIndex) -> Result<T>) -> Result<T> {
         let guard = self.read()?;
         f(&guard)
     }
 
-    /// Run a write/mutation against the serialized writer connection.
     pub fn with_write<T>(&self, f: impl FnOnce(&BrainIndex) -> Result<T>) -> Result<T> {
         let guard = self.write()?;
         f(&guard)

@@ -1,21 +1,10 @@
 ---
-// A word set on a tinted chip in the middle of a sentence. Punctuation that
-// follows goes in `after`, so a line never starts with it.
 interface Props {
-  after?: string;
+  after?: "." | ",";
 }
 const { after } = Astro.props;
+const chip = `<span class="b-chip">${(await Astro.slots.render("default")).trim()}</span>`;
+const html = after ? `<span class="nw">${chip}${after}</span>` : chip;
 ---
 
-{after ? (
-  <span class="nw">
-    <span class="b-chip">
-      <slot />
-    </span>
-    {after}
-  </span>
-) : (
-  <span class="b-chip">
-    <slot />
-  </span>
-)}
+<Fragment set:html={html} />

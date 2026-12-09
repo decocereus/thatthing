@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// The item card (.det): why you saved it, connected to, agent activity. All filled by Engram, all editable.
 struct ItemCard: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -104,8 +103,6 @@ struct ItemCard: View {
         }
     }
 
-    // MARK: Title
-
     @ViewBuilder private func title(_ c: CaptureFrontmatter) -> some View {
         if editingTitle {
             TextField("Title", text: $titleDraft, axis: .vertical)
@@ -134,8 +131,6 @@ struct ItemCard: View {
         guard !t.isEmpty, t != c.title else { return }
         Task { _ = try? await client.updateCapture(id: c.id, patch: CapturePatch(title: t)) }
     }
-
-    // MARK: Why you saved it
 
     private func whyBlock(_ c: CaptureFrontmatter) -> some View {
         Block(
@@ -179,7 +174,6 @@ struct ItemCard: View {
         }
     }
 
-    /// A note's summary is its own text, which says nothing about why it was saved.
     static func repeatsTitle(_ summary: String, _ title: String) -> Bool {
         let a = summary.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         let b = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
@@ -192,8 +186,6 @@ struct ItemCard: View {
         guard text != c.intent else { return }
         Task { _ = try? await client.updateCapture(id: c.id, patch: CapturePatch(intent: text)) }
     }
-
-    // MARK: Connected to
 
     private func connectedBlock(_ c: CaptureFrontmatter) -> some View {
         Block(title: "Connected to", action: (Icon.plus, "Connect to another save", { addingLink = true })) {
@@ -218,8 +210,6 @@ struct ItemCard: View {
             }
         }
     }
-
-    // MARK: Agent activity
 
     private func activityBlock(_ c: CaptureFrontmatter) -> some View {
         Block(title: "Agent activity", action: nil) {
@@ -254,7 +244,6 @@ struct ItemCard: View {
         var url: URL? = nil
     }
 
-    /// Built from hand-offs, agent reads and how Engram filed it. Times exist only for hand-offs.
     private func activity(_ c: CaptureFrontmatter) -> [Activity] {
         var out: [Activity] = []
         for h in c.handoffs.sorted(by: { $0.startedAt > $1.startedAt }) {
@@ -283,11 +272,9 @@ struct ItemCard: View {
     }
 }
 
-/// How to name the way out to a save's source: "Watch on YouTube", "Open on X", "Read article".
 private struct SourceLink {
     let icon: Icon
     let label: String
-    /// The domain, shown after the label when the label doesn't already name the site.
     let domain: String?
 
     init(_ c: CaptureFrontmatter) {
@@ -310,7 +297,6 @@ private struct SourceLink {
     var help: String { domain.map { "\(label) on \($0)" } ?? label }
 }
 
-/// The labelled way out to the source: icon, label, domain, ↗.
 private struct SourceButton: View {
     let link: SourceLink
     let url: URL
@@ -334,7 +320,6 @@ private struct SourceButton: View {
     }
 }
 
-/// The thumbnail. With a source it opens it; a video gets a centred play badge.
 private struct Thumbnail: View {
     let url: URL
     let source: URL?
@@ -430,7 +415,6 @@ private struct PointingHandCursor: ViewModifier {
     }
 }
 
-/// A labelled block (.blk) with an optional trailing action icon.
 private struct Block<Content: View>: View {
     let title: String
     let action: (Icon, String, () -> Void)?
@@ -455,7 +439,6 @@ private struct Block<Content: View>: View {
     }
 }
 
-/// A connected save (.cn): kind icon, title, on a ground-coloured ring.
 private struct ConnectionRow: View {
     @ObservedObject var app: AppModel
     let related: RelatedHit
@@ -481,7 +464,6 @@ private struct ConnectionRow: View {
     }
 }
 
-/// Moves a save to another area. The chip itself is the control.
 private struct AreaPicker: View {
     @ObservedObject var app: AppModel
     let capture: CaptureFrontmatter
@@ -504,7 +486,6 @@ private struct AreaPicker: View {
     }
 }
 
-/// Search to connect this save to another one.
 private struct LinkPicker: View {
     let client: DaemonClient
     let excluding: String

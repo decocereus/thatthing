@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Read-only health check for an isolated Engram verification instance.
-# Answers: "Is this instance healthy, isolated, and worth driving?"
-
 if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
     echo "Usage: doctor.sh <state.json>" >&2
     exit 2
@@ -38,7 +35,6 @@ MACOS_PID="$(jq -r '.macos_pid // empty' "$STATE_FILE")"
 
 echo "=== Engram Verification Doctor (run_id: ${RUN_ID}) ==="
 
-# 1. Isolation guard: never drive ~/Engram or default port 47821
 CANON_VAULT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$VAULT_DIR")"
 CANON_REAL_VAULT="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~/Engram")))')"
 if [[ "$CANON_VAULT" == "$CANON_REAL_VAULT" ]]; then
@@ -49,14 +45,12 @@ else
     ok "Isolation: temp vault ($VAULT_DIR) on ephemeral port $DAEMON_PORT"
 fi
 
-# 2. Daemon PID alive
 if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
     ok "Daemon PID $DAEMON_PID is alive"
 else
     fail "Daemon PID ${DAEMON_PID:-<unset>} is not running"
 fi
 
-# 3. Port owned by daemon PID
 OWNING_PIDS="$(lsof -nP -iTCP:"$DAEMON_PORT" -sTCP:LISTEN -Fp 2>/dev/null | sed -n 's/^p//p' | tr '\n' ' ' || true)"
 if [[ " $OWNING_PIDS " == *" $DAEMON_PID "* ]]; then
     ok "Port 127.0.0.1:${DAEMON_PORT} is owned by PID ${DAEMON_PID}"
@@ -64,7 +58,6 @@ else
     fail "Port ${DAEMON_PORT} is NOT owned by PID ${DAEMON_PID} (found: ${OWNING_PIDS:-none})"
 fi
 
-# 4. Binary version matches Cargo.toml workspace version
 CARGO_VERSION="$(python3 - "$REPO_ROOT/Cargo.toml" <<'PY'
 import re, sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
@@ -83,7 +76,6 @@ else
     fail "Engram binary not executable: $ENGRAM_BIN"
 fi
 
-# 5. /api/health
 HEALTH_RESP="$(curl -fsS --max-time 3 "${DAEMON_URL}/api/health" 2>/dev/null || true)"
 if [[ "$(printf '%s' "$HEALTH_RESP" | jq -r '.ok // false' 2>/dev/null || echo false)" == "true" ]]; then
     ok "GET ${DAEMON_URL}/api/health -> {\"ok\":true}"
@@ -91,7 +83,6 @@ else
     fail "GET ${DAEMON_URL}/api/health failed (got: ${HEALTH_RESP:-<empty>})"
 fi
 
-# 6. /api/status
 STATUS_RESP="$(curl -fsS --max-time 3 "${DAEMON_URL}/api/status" 2>/dev/null || true)"
 if [[ -n "$STATUS_RESP" ]]; then
     ST_VER="$(printf '%s' "$STATUS_RESP" | jq -r '.version // empty' 2>/dev/null || true)"
@@ -107,7 +98,6 @@ else
     fail "GET ${DAEMON_URL}/api/status failed"
 fi
 
-# 7. Vault and evidence writability (read-only permission checks)
 if [[ -d "$VAULT_DIR" && -w "$VAULT_DIR" && -w "${VAULT_DIR}/captures" && -f "${VAULT_DIR}/.engram/index.sqlite" ]]; then
     ok "Vault writable and SQLite index present (${VAULT_DIR}/.engram/index.sqlite)"
 else
@@ -120,7 +110,6 @@ else
     fail "Evidence directory missing or not writable: $EVIDENCE_DIR"
 fi
 
-# 8. Optional sync server check
 if [[ -n "$SYNC_PID" ]]; then
     if kill -0 "$SYNC_PID" 2>/dev/null; then
         SYNC_OWNERS="$(lsof -nP -iTCP:"$SYNC_PORT" -sTCP:LISTEN -Fp 2>/dev/null | sed -n 's/^p//p' | tr '\n' ' ' || true)"
@@ -135,7 +124,6 @@ if [[ -n "$SYNC_PID" ]]; then
     fi
 fi
 
-# 9. Optional macOS app check
 if [[ -n "$MACOS_PID" ]]; then
     if kill -0 "$MACOS_PID" 2>/dev/null; then
         ok "EngramMac PID ${MACOS_PID} is alive"

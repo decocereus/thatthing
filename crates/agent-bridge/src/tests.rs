@@ -1,6 +1,3 @@
-//! Bridge tests against mock harness CLIs, a mock ACP agent and a mock T3 Code MCP server.
-//! Harness lookup is pinned to temp dirs, so host-installed CLIs never matter.
-//!
 //! Timeouts are generous on paths expected to succeed: macOS scans a freshly written script on
 //! its first exec, which takes seconds when many tests start scripts at once.
 
@@ -50,8 +47,6 @@ fn status_of<'a>(all: &'a [HarnessStatus], id: &str) -> &'a HarnessStatus {
     all.iter().find(|h| h.id == id).unwrap()
 }
 
-/// A `claude` that is signed in while `<state>/logged_in` exists and answers `-p` with
-/// stream-json, saving the prompt it read on stdin.
 fn mock_claude(bin: &Path, state: &Path) {
     let s = state.display();
     write_script(
@@ -178,7 +173,6 @@ while True:
         send({"jsonrpc": "2.0", "id": i, "result": {"stopReason": "end_turn"}})
 "#;
 
-/// An `opencode` whose `acp` subcommand is the Python mock agent with `flags`.
 fn mock_opencode(bin: &Path, state: &Path, python: &Path, flags: &str) {
     let agent = state.join("acp_agent.py");
     std::fs::write(&agent, ACP_AGENT).unwrap();
@@ -240,7 +234,6 @@ async fn probes_mock_clis_and_recheck_sees_sign_in_changes() {
     let t3 = status_of(&all, T3_CODE_ID);
     assert!(!t3.installed && !t3.supports_ask && t3.supports_handoff);
 
-    // Signing in is invisible to the cache until a recheck.
     std::fs::write(state.path().join("logged_in"), "").unwrap();
     std::fs::write(state.path().join("codex_in"), "").unwrap();
     assert_eq!(
@@ -264,7 +257,6 @@ async fn probes_mock_clis_and_recheck_sees_sign_in_changes() {
         Some("Logged in using ChatGPT")
     );
 
-    // Uninstalling shows up on recheck too.
     std::fs::remove_file(bin.path().join("codex")).unwrap();
     assert!(!status_of(&bridge.recheck().await, "codex").installed);
 }
@@ -273,7 +265,6 @@ async fn probes_mock_clis_and_recheck_sees_sign_in_changes() {
 async fn hanging_auth_checks_and_acp_agents_time_out_as_unknown() {
     let bin = TempDir::new().unwrap();
     write_script(bin.path(), "claude", "#!/bin/sh\nexec sleep 30\n");
-    // An ACP agent that never answers `initialize`.
     write_script(bin.path(), "codex-acp", "#!/bin/sh\nexec sleep 30\n");
     let bridge = bridge_for(
         bin.path(),
@@ -319,9 +310,7 @@ async fn harness_selection_rules() {
     std::fs::write(state.path().join("codex_in"), "").unwrap();
     let bridge = bridge_for(bin.path(), state.path(), fast_config());
 
-    // Signed-in codex beats signed-out claude.
     assert_eq!(bridge.select_ask_harness(None).await.unwrap().id, "codex");
-    // The configured default wins when installed.
     bridge.set_config(AgentBridgeConfig {
         default_harness: Some("claude".into()),
         ..fast_config()
@@ -359,7 +348,6 @@ async fn claude_driver_streams_and_reports_auth_errors() {
     mock_claude(bin.path(), state.path());
     let bridge = bridge_for(bin.path(), state.path(), fast_config());
 
-    // Signed out: an auth error with the login command, never a partial answer.
     let h = bridge.select_ask_harness(Some("claude")).await.unwrap();
     let (tx, rx) = mpsc::channel(16);
     bridge
@@ -406,8 +394,6 @@ async fn claude_driver_streams_and_reports_auth_errors() {
     );
     assert!(!state.path().join("pwned").exists());
 
-    // With an MCP endpoint configured, Claude receives an Ask-only --mcp-config file and
-    // read-only --allowedTools; the bearer token stays out of argv and the temp file is removed.
     let mut opts = BridgeOptions::new(fast_config(), state.path());
     opts.search_dirs = Some(vec![bin.path().to_path_buf()]);
     opts.mcp = Some(McpEndpoint {
@@ -674,11 +660,6 @@ async fn ask_times_out_and_kills_a_silent_cli() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// T3 Code MCP mock
-// ---------------------------------------------------------------------------
-
-/// `(Mcp-Session-Id header, tools/call params)` per call.
 type T3Calls = Arc<std::sync::Mutex<Vec<(Option<String>, Value)>>>;
 
 #[derive(Clone, Default)]

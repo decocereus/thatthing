@@ -19,7 +19,6 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_ite
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-/// Filters shared by listing and search.
 #[derive(Debug, Clone)]
 pub struct CaptureFilter {
     pub space: Option<String>,
@@ -27,10 +26,7 @@ pub struct CaptureFilter {
     pub pinned_only: bool,
     pub include_archived: bool,
     pub limit: usize,
-    /// List pinned captures before the rest (listing only; search ranks by relevance).
     pub pinned_first: bool,
-    /// Captures in this group or any group nested under it (`storytelling` matches
-    /// `storytelling` and `storytelling/hooks`).
     pub group_prefix: Option<String>,
     pub media_category: Option<String>,
 }
@@ -51,7 +47,6 @@ impl Default for CaptureFilter {
 }
 
 impl CaptureFilter {
-    /// Append `AND ...` clauses for this filter (columns qualified with `c.`).
     fn sql(&self, binds: &mut Vec<SqlValue>) -> String {
         let mut sql = String::new();
         if !self.include_archived {
@@ -106,7 +101,6 @@ impl CaptureFilter {
         {
             match normalize_group_path(raw) {
                 Some(group) => {
-                    // Range predicate uses idx_captures_group_path (`/` = 0x2f, `0` = 0x30).
                     let lo = format!("{group}/");
                     let hi = format!("{group}0");
                     binds.push(SqlValue::Text(group));
@@ -139,14 +133,12 @@ impl CaptureFilter {
     }
 }
 
-/// Escape `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern.
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
 }
 
-/// Map a link row's `(target_kind, link_source)` text back to enums (unknown text → defaults).
 fn link_from_row(
     target: String,
     kind: &str,
@@ -163,8 +155,6 @@ fn link_from_row(
     }
 }
 
-/// Stable order for related captures: explicit links first (user > agent > auto, then weight),
-/// then by similarity, then by id.
 fn related_order(a: &RelatedHit, b: &RelatedHit) -> std::cmp::Ordering {
     let key = |r: &RelatedHit| {
         (
@@ -191,30 +181,22 @@ const HIT_COLUMNS: &str = "c.id, c.capture_type, c.title, c.author, c.space, c.i
        + (SELECT COUNT(*) FROM capture_links l WHERE l.target_id = c.id AND l.target_kind = 'capture' AND EXISTS (SELECT 1 FROM captures s WHERE s.id = l.source_id AND s.status != 'archived')), \
      a.access_count, a.agent_reads, a.last_agent, c.handoffs_json";
 const HIT_FROM: &str = "captures c LEFT JOIN capture_activity a ON a.capture_id = c.id";
-/// Index of the first column after `HIT_COLUMNS`.
 const EXTRA_COL: usize = 27;
 const SCHEMA_VERSION: i64 = 2;
 const FTS_CANDIDATES: usize = 200;
 const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
 const SNIPPET_CHARS: usize = 180;
-/// Fused-score bonus for brand-new captures, decaying over ~60 days; a tie-breaker only.
 const FUSED_RECENCY_WEIGHT: f64 = 2e-5;
 
-/// Dense half of a hybrid search: a query vector plus the model's admission thresholds.
 #[derive(Debug, Clone, Copy)]
 pub struct SemanticQuery<'a> {
-    /// Only vectors stored under this model id are compared.
     pub model: &'a str,
-    /// L2-normalized query embedding.
     pub vector: &'a [f32],
-    /// Minimum cosine similarity for any semantic contribution.
     pub floor: f32,
-    /// Pure-semantic hits must be within this of the best similarity (pools of 3+).
     pub margin: f32,
 }
 
-/// A capture whose stored embedding is missing or stale, with the text to embed.
 #[derive(Debug, Clone)]
 pub struct PendingEmbedding {
     pub capture_id: String,
@@ -222,12 +204,10 @@ pub struct PendingEmbedding {
     pub content_hash: String,
 }
 
-/// Little-endian `f32` bytes, `dim * 4` long.
 fn vector_to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// Decode a stored vector, or `None` when `dim == 0`, the blob length mismatches, or any float is non-finite.
 fn blob_to_vector(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
     if dim == 0 || dim.checked_mul(4) != Some(blob.len()) {
         return None;
@@ -239,10 +219,8 @@ fn blob_to_vector(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
     vec.iter().all(|x| x.is_finite()).then_some(vec)
 }
 
-/// Columns `embedding_source` reads, in order.
 const EMBED_SOURCE_COLUMNS: &str = "c.id, c.title, c.intent, c.tags_json, c.space, c.summary, c.body, c.group_path, c.media_category";
 
-/// `(id, canonical text)` from a row selected with `EMBED_SOURCE_COLUMNS`.
 fn embedding_source(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
     let tags: Vec<String> = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
     let summary: Option<String> = r.get(5)?;
@@ -294,8 +272,6 @@ impl BrainIndex {
         Ok(idx)
     }
 
-    /// Open a read-only WAL connection (`query_only = ON`) against an already-initialized index DB.
-    /// Used by [`crate::BrainPool`] to serve concurrent reads without write lock contention.
     pub fn open_readonly(db_path: impl AsRef<Path>) -> Result<Self> {
         let db_path = db_path.as_ref();
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -382,7 +358,6 @@ impl BrainIndex {
             "#,
         )?;
 
-        // Forward-compatible migrations: add any column an older DB is missing.
         let existing: HashSet<String> = {
             let mut stmt = self.conn.prepare("PRAGMA table_info(captures)")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -398,7 +373,6 @@ impl BrainIndex {
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("normalized_url", "TEXT"),
             ("enrichment_status", "TEXT"),
-            // BLAKE3 of the canonical embedding text; a stored vector is current iff it matches.
             ("embed_hash", "TEXT"),
             ("group_path", "TEXT"),
             ("media_category", "TEXT"),
@@ -421,7 +395,6 @@ impl BrainIndex {
              CREATE INDEX IF NOT EXISTS idx_capture_activity_last_accessed ON capture_activity(last_accessed_at DESC);",
         )?;
 
-        // Backfill dedup keys for rows indexed before `normalized_url` existed.
         let missing: Vec<(String, String)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, source_url FROM captures WHERE normalized_url IS NULL AND source_url IS NOT NULL",
@@ -440,7 +413,6 @@ impl BrainIndex {
             tx.commit()?;
         }
 
-        // Backfill embedding hashes only when migrating an older DB that lacked `embed_hash`.
         if !existing.contains("embed_hash") {
             let unhashed: Vec<(String, String)> = {
                 let mut stmt = self.conn.prepare(&format!(
@@ -461,8 +433,6 @@ impl BrainIndex {
             }
         }
 
-        // One-time v2 alignment: ensure captures_fts.rowid matches captures.rowid so FTS5 deletes
-        // and joins are O(log N) instead of O(N) full virtual-table scans.
         let fts_misaligned: bool = self
             .conn
             .query_row(
@@ -535,8 +505,6 @@ impl BrainIndex {
         engram_core::merge_links(&mut normalized_links, cleaned_incoming);
 
         let tags_json = serde_json::to_string(&fm.tags)?;
-        // Author and domain ride along in the `tags` FTS column; the summary in `body`.
-        // So are the group path and media category, so `hooks` or `ui-design` match lexically.
         let tags_text = [
             fm.tags.join(" "),
             fm.author.clone().unwrap_or_default(),
@@ -639,14 +607,12 @@ impl BrainIndex {
                 ],
                 |r| r.get(0),
             )?;
-        // A vector for older content would surface this capture for text it no longer has.
         conn.prepare_cached(
             "DELETE FROM capture_embeddings WHERE capture_id = ?1 AND content_hash != ?2",
         )?
         .execute(params![fm.id, embed_hash])?;
 
         if !fresh_bulk {
-            // Keyed on captures.rowid → O(log N) instead of O(N) full FTS5 table scan.
             conn.prepare_cached("DELETE FROM captures_fts WHERE rowid = ?1")?
                 .execute(params![rowid])?;
             conn.prepare_cached("DELETE FROM capture_links WHERE source_id = ?1")?
@@ -679,8 +645,6 @@ impl BrainIndex {
         Ok(())
     }
 
-    /// Remove a capture row, its FTS entry, its embedding, its links (both directions) and its
-    /// activity atomically.
     pub fn delete_capture(&self, id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         if let Some(rowid) = tx
@@ -714,7 +678,6 @@ impl BrainIndex {
         Ok(())
     }
 
-    /// Vault-relative path currently indexed for `id` (O(log N) PK lookup).
     pub fn rel_path_for_id(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -723,7 +686,6 @@ impl BrainIndex {
             .optional()?)
     }
 
-    /// IDs currently indexed for `rel_path`.
     pub fn ids_for_rel_path(&self, rel_path: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -732,8 +694,6 @@ impl BrainIndex {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Find an existing capture of the same link. Accepts a raw or already-normalized URL.
-    /// Active captures win over archived ones.
     pub fn find_by_source_url(&self, url: &str) -> Result<Option<SearchHit>> {
         let key = normalize_url_for_dedup(url);
         let sql = format!(
@@ -747,10 +707,6 @@ impl BrainIndex {
         Ok(found.map(|c| finish_hit(c, None, 1.0)))
     }
 
-    /// Rebuild the entire local SQLite index from markdown files on disk in O(N) time.
-    /// Embeddings survive for captures whose content is unchanged; the rest are dropped.
-    /// Links are rebuilt from each file's frontmatter. Activity counts survive for captures that
-    /// still exist.
     pub fn reindex_from_vault(&self, paths: &VaultPaths) -> Result<usize> {
         let items = list_captures(paths)?;
         let tx = self.conn.unchecked_transaction()?;
@@ -776,8 +732,6 @@ impl BrainIndex {
         Ok(items.len())
     }
 
-    /// Store `vector` for a capture, but only if `content_hash` still matches the indexed
-    /// content (a slow embed must not overwrite a newer edit). Returns whether it was stored.
     pub fn upsert_embedding(
         &self,
         capture_id: &str,
@@ -789,7 +743,6 @@ impl BrainIndex {
             .map(|n| n > 0)
     }
 
-    /// Atomically upsert a batch of embeddings in one SQLite transaction.
     pub fn upsert_embeddings_batch(&self, batch: &[(&str, &str, &str, &[f32])]) -> Result<usize> {
         if batch.is_empty() {
             return Ok(0);
@@ -829,7 +782,6 @@ impl BrainIndex {
         Ok(written)
     }
 
-    /// Current (model, vector) stored for a capture.
     pub fn embedding(&self, capture_id: &str) -> Result<Option<(String, Vec<f32>)>> {
         let row: Option<(String, i64, Vec<u8>)> = self
             .conn
@@ -844,7 +796,6 @@ impl BrainIndex {
         }))
     }
 
-    /// Active captures with a current embedding for `model`.
     pub fn embedding_count(&self, model: &str) -> Result<usize> {
         let n: i64 = self
             .conn
@@ -856,7 +807,6 @@ impl BrainIndex {
         Ok(n as usize)
     }
 
-    /// Quick O(1) check for whether any embedding vectors exist in this index.
     pub fn has_any_embeddings(&self) -> Result<bool> {
         let has: i64 = self
             .conn
@@ -865,13 +815,10 @@ impl BrainIndex {
         Ok(has != 0)
     }
 
-    /// Up to `limit` captures (newest first) whose embedding for `model` is missing or stale.
     pub fn embedding_jobs(&self, model: &str, limit: usize) -> Result<Vec<PendingEmbedding>> {
         self.embedding_jobs_for_dim(model, 0, limit)
     }
 
-    /// Same as [`Self::embedding_jobs`], also treating vectors whose `dim != expected_dim` (when
-    /// `expected_dim > 0`) as stale so model-dimension changes re-embed cleanly.
     pub fn embedding_jobs_for_dim(
         &self,
         model: &str,
@@ -885,7 +832,6 @@ impl BrainIndex {
         )
     }
 
-    /// The embedding job for one capture, or `None` when its vector is current (or it is gone).
     pub fn embedding_job(&self, capture_id: &str, model: &str) -> Result<Option<PendingEmbedding>> {
         self.embedding_job_for_dim(capture_id, model, 0)
     }
@@ -933,8 +879,6 @@ impl BrainIndex {
         Ok(out)
     }
 
-    /// Cosine similarity (dot product of unit vectors) of every embedded capture passing
-    /// `filter` against the query vector.
     fn semantic_scores(
         &self,
         sq: &SemanticQuery<'_>,
@@ -953,7 +897,6 @@ impl BrainIndex {
             SqlValue::Integer(dim as i64),
         ];
         let where_sql = filter.sql(&mut binds);
-        // No ORDER BY here: callers immediately sort by similarity (avoids temp B-tree of all BLOBs).
         let sql = format!(
             "SELECT e.capture_id, e.embedding FROM capture_embeddings e
              JOIN captures c ON c.id = e.capture_id
@@ -1025,7 +968,6 @@ impl BrainIndex {
         Ok(out)
     }
 
-    /// Agent handoffs recorded on a capture's index row (empty when none or not indexed).
     pub fn handoffs(&self, capture_id: &str) -> Result<Vec<engram_protocol::CaptureHandoff>> {
         let raw: Option<String> = self
             .conn
@@ -1041,7 +983,6 @@ impl BrainIndex {
             .unwrap_or_default())
     }
 
-    /// Search hits for exact capture ids, in the order given. Unknown ids are skipped.
     pub fn hits_by_ids(&self, ids: &[&str]) -> Result<Vec<SearchHit>> {
         let mut by_id: HashMap<String, Candidate> = self
             .candidates_by_ids(ids)?
@@ -1055,7 +996,6 @@ impl BrainIndex {
             .collect())
     }
 
-    /// The full id of the capture matching `id` exactly, or by a prefix that matches exactly one.
     pub fn resolve_id(&self, id: &str) -> Result<Option<String>> {
         let id = id.trim();
         if id.is_empty() {
@@ -1082,8 +1022,6 @@ impl BrainIndex {
         })
     }
 
-    /// Count one open of a capture. Agent reads (`is_agent`) also bump `agent_reads` and record
-    /// `agent_name`. Only SQLite is touched. Returns `false` when no such capture is indexed.
     pub fn record_access(
         &self,
         capture_id: &str,
@@ -1107,23 +1045,22 @@ impl BrainIndex {
                 last_agent = COALESCE(excluded.last_agent, last_agent)",
             params![capture_id, is_agent as i64, now, agent],
         )?;
-        if n > 0 {
-            if let Some(agent) = agent {
-                tx.execute(
-                    "INSERT INTO capture_agent_reads (capture_id, agent, read_count, last_read_at)
+        if n > 0
+            && let Some(agent) = agent
+        {
+            tx.execute(
+                "INSERT INTO capture_agent_reads (capture_id, agent, read_count, last_read_at)
                      VALUES (?1, ?2, 1, ?3)
                      ON CONFLICT(capture_id, agent) DO UPDATE SET
                         read_count = read_count + 1,
                         last_read_at = excluded.last_read_at",
-                    params![capture_id, agent, now],
-                )?;
-            }
+                params![capture_id, agent, now],
+            )?;
         }
         tx.commit()?;
         Ok(n > 0)
     }
 
-    /// `(access_count, agent_reads)` for one capture (zeros when never opened).
     pub fn activity(&self, capture_id: &str) -> Result<(u64, u64)> {
         let row: Option<(i64, i64)> = self
             .conn
@@ -1137,8 +1074,6 @@ impl BrainIndex {
             .unwrap_or((0, 0)))
     }
 
-    /// Activity rows, most recently opened first. `capture_id` narrows to one capture and
-    /// `agent` to captures read by that agent (case-insensitive).
     pub fn list_activity(
         &self,
         capture_id: Option<&str>,
@@ -1148,8 +1083,6 @@ impl BrainIndex {
         Ok(self.list_activity_page(capture_id, agent, limit, None)?.0)
     }
 
-    /// Keyset-paginated activity rows, most recently opened first.
-    /// Returns `(rows, next_cursor)`; an invalid `cursor` returns an error.
     pub fn list_activity_page(
         &self,
         capture_id: Option<&str>,
@@ -1270,8 +1203,6 @@ impl BrainIndex {
         Ok((out, next_cursor))
     }
 
-    /// Every link touching a capture: its own outgoing links, then links other captures make to
-    /// it (as a capture link pointing back at that other capture). Dangling capture targets are skipped.
     pub fn links_for_capture(&self, capture_id: &str) -> Result<Vec<CaptureLink>> {
         let mut out: Vec<CaptureLink> = Vec::new();
         let mut stmt = self.conn.prepare(
@@ -1326,7 +1257,6 @@ impl BrainIndex {
         Ok(out)
     }
 
-    /// The stored vector for `capture_id` under `model`, if it is current.
     fn current_embedding(&self, capture_id: &str, model: &str) -> Result<Option<Vec<f32>>> {
         let row: Option<(i64, Vec<u8>)> = self
             .conn
@@ -1340,8 +1270,6 @@ impl BrainIndex {
         Ok(row.and_then(|(dim, blob)| blob_to_vector(&blob, dim.max(0) as usize)))
     }
 
-    /// Cosine similarity of every other active, embedded capture to `capture_id`, best first.
-    /// Empty when the capture has no current vector for `model`.
     fn neighbors(&self, capture_id: &str, model: &str) -> Result<Vec<(String, f32)>> {
         let Some(vector) = self.current_embedding(capture_id, model)? else {
             return Ok(Vec::new());
@@ -1365,9 +1293,6 @@ impl BrainIndex {
         Ok(scores)
     }
 
-    /// Captures related to `capture_id`: explicit capture links (either direction) plus the
-    /// nearest embedded neighbors with cosine `>= floor` under `model`. Archived captures and
-    /// the capture itself are left out. Explicit links rank first, then by similarity.
     pub fn related_captures(
         &self,
         capture_id: &str,
@@ -1384,10 +1309,9 @@ impl BrainIndex {
             }
         }
         if let Some(model) = model {
-            // Over-fetch a little: some neighbors may turn out archived.
             let mut semantic_only = 0;
             for (id, sim) in self.neighbors(capture_id, model)? {
-                if !(sim >= floor) {
+                if sim.is_nan() || sim < floor {
                     break;
                 }
                 if let Some(entry) = by_id.get_mut(&id) {
@@ -1421,11 +1345,6 @@ impl BrainIndex {
         Ok(out)
     }
 
-    /// Tier 1 offline link suggestions for `capture_id` from stored embeddings: up to
-    /// `max_links` `auto` links with `weight` = cosine similarity. Strong cross-area matches
-    /// (another space, cosine `>= floor + 0.03`) get half the slots first, nearest same-area
-    /// neighbors (`>= floor`) the rest; either side fills slots the other leaves empty.
-    /// Captures already linked to this one, in either direction, are skipped.
     pub fn auto_link_candidates(
         &self,
         capture_id: &str,
@@ -1463,7 +1382,6 @@ impl BrainIndex {
         let spaces = self.spaces_by_ids(&ids)?;
 
         let strong = floor + 0.03;
-        // (id, similarity, its space), best first.
         let mut cross: Vec<(String, f32, String)> = Vec::new();
         let mut same: Vec<(String, f32, String)> = Vec::new();
         for (id, sim) in neighbors {
@@ -1512,7 +1430,6 @@ impl BrainIndex {
             .collect())
     }
 
-    /// Active `group_path` values per space, sorted, so routing can reuse existing sub-groups.
     pub fn distinct_groups_by_space(&self) -> Result<BTreeMap<String, Vec<String>>> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT space, group_path FROM captures
@@ -1528,7 +1445,6 @@ impl BrainIndex {
         Ok(out)
     }
 
-    /// Active captures in `space` with no group and a current embedding under `model`, by id.
     pub fn ungrouped_embedded_captures(
         &self,
         space: &str,
@@ -1569,7 +1485,6 @@ impl BrainIndex {
         Ok(out)
     }
 
-    /// How many captures [`BrainIndex::ungrouped_embedded_captures`] would return.
     pub fn ungrouped_embedded_count(&self, space: &str, model: &str) -> Result<usize> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM captures c JOIN capture_embeddings e ON e.capture_id = c.id
@@ -1581,8 +1496,6 @@ impl BrainIndex {
         Ok(n as usize)
     }
 
-    /// Up to `limit` active captures nearest to `capture_id` under `model` with cosine
-    /// `>= floor`, best first. Empty when the capture has no current vector.
     pub fn nearest_neighbors(
         &self,
         capture_id: &str,
@@ -1608,7 +1521,6 @@ impl BrainIndex {
             .collect())
     }
 
-    /// Subset of `ids` that currently exist in the index with `status != 'archived'`.
     pub fn active_capture_ids(&self, ids: &[&str]) -> Result<HashSet<String>> {
         let mut active = HashSet::new();
         for chunk in ids.chunks(500) {
@@ -1650,7 +1562,6 @@ impl BrainIndex {
         Ok(n as usize)
     }
 
-    /// Active capture counts per type (`video`, `tweet`, `article`, …).
     pub fn type_counts(&self) -> Result<BTreeMap<String, usize>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT capture_type, COUNT(*) FROM captures WHERE status != 'archived' GROUP BY capture_type",
@@ -1664,13 +1575,10 @@ impl BrainIndex {
         Ok(out)
     }
 
-    /// List captures newest-first (optionally pinned-first) matching `filter`.
     pub fn list_filtered(&self, filter: &CaptureFilter) -> Result<Vec<SearchHit>> {
         Ok(self.list_filtered_page(filter, None)?.0)
     }
 
-    /// Keyset-paginated capture listing. Returns `(hits, next_cursor)`; an invalid or mismatched
-    /// `cursor` returns an error.
     pub fn list_filtered_page(
         &self,
         filter: &CaptureFilter,
@@ -1746,7 +1654,6 @@ impl BrainIndex {
         Ok((out, next_cursor))
     }
 
-    /// Hybrid search (see [`BrainIndex::search_filtered`]).
     pub fn search(
         &self,
         query: &str,
@@ -1765,18 +1672,10 @@ impl BrainIndex {
         )
     }
 
-    /// Lexical-only search (see [`BrainIndex::search_hybrid`]).
     pub fn search_filtered(&self, query: &str, filter: &CaptureFilter) -> Result<Vec<SearchHit>> {
         self.search_hybrid(query, filter, None)
     }
 
-    /// Hybrid local retrieval:
-    /// 1. boosted FTS5 (`intent` 4.0, `title` 2.5, `tags` 2.0, `space` 1.5, `body` 1.0) with concept expansion,
-    /// 2. a scan of recent captures when FTS finds few candidates (typos, partial words),
-    /// 3. a trigram + token-IDF cosine rerank with a pinned boost and recency tie-breaker,
-    /// 4. a substring fallback (partial URLs etc.) when nothing else matched,
-    /// 5. with `semantic`, Reciprocal Rank Fusion of that lexical ranking with cosine similarity
-    ///    over stored embeddings (see [`crate::hybrid::admit_semantic`] for the noise gate).
     pub fn search_hybrid(
         &self,
         query: &str,
@@ -1806,8 +1705,6 @@ impl BrainIndex {
                 .map(|(score, c)| finish_hit(c, Some(&plan), score))
                 .collect());
         }
-        // Only fall back to plain substring matching (partial URLs etc.) when both lexical
-        // and semantic retrieval returned nothing; substring hits use summary snippets.
         Ok(self
             .substring_candidates(trimmed, filter, limit)?
             .into_iter()
@@ -1815,8 +1712,6 @@ impl BrainIndex {
             .collect())
     }
 
-    /// RRF-merge a lexical ranking with admitted semantic candidates; pinned and recency nudges
-    /// are applied to the fused score.
     fn fuse_semantic(
         &self,
         lexical: Vec<(f64, Candidate)>,
@@ -1834,7 +1729,6 @@ impl BrainIndex {
             return Ok(lexical);
         }
         let mut fused = rrf_fuse(&lexical_ids, &admitted);
-        // Pinned boost (1.15x) cannot lift anything past ~1.15x rank headroom into top `limit`.
         fused.truncate((limit * 3).max(200));
 
         let mut pool: HashMap<String, Candidate> = lexical
@@ -1865,7 +1759,6 @@ impl BrainIndex {
         Ok(scored)
     }
 
-    /// FTS5 candidates (plus a recent-capture scan when few), reranked best first.
     fn lexical_ranked(
         &self,
         plan: &QueryPlan,
@@ -1918,7 +1811,6 @@ impl BrainIndex {
         Ok(rerank(plan, candidates, Utc::now()))
     }
 
-    /// Plain substring match over intent/title/body/tags/URL, newest first.
     fn substring_candidates(
         &self,
         query: &str,
@@ -2071,7 +1963,6 @@ fn finish_hit(c: Candidate, plan: Option<&QueryPlan>, score: f64) -> SearchHit {
     hit
 }
 
-/// Build a clean content preview skipping headings and fenced code blocks.
 fn make_snippet(body: &str, max_chars: usize) -> String {
     let content_lines: Vec<&str> = body
         .lines()
@@ -2262,17 +2153,14 @@ mod tests {
         let idx = BrainIndex::open(&paths.index_db).unwrap();
         idx.reindex_from_vault(&paths).unwrap();
 
-        // "hook" never appears in the retention capture's body/title, only via tag + concept group.
         let hits = idx
             .search("good hooks for my reels", None, None, 5)
             .unwrap();
         assert_eq!(hits[0].id, items[2].frontmatter.id);
 
-        // "ui" is not in any capture; concept expansion maps it to design/typography.
         let hits = idx.search("ui", None, None, 5).unwrap();
         assert_eq!(hits[0].id, items[0].frontmatter.id);
 
-        // Partial phrase + snippet focused on the match.
         let hits = idx.search("work-stealing", None, None, 5).unwrap();
         assert_eq!(hits[0].id, items[3].frontmatter.id);
         assert!(
@@ -2281,7 +2169,6 @@ mod tests {
             hits[0].snippet
         );
 
-        // Unrelated gibberish returns nothing rather than random captures.
         assert!(idx.search("zxqv", None, None, 5).unwrap().is_empty());
     }
 
@@ -2309,7 +2196,6 @@ mod tests {
         let idx = BrainIndex::open(&paths.index_db).unwrap();
         idx.reindex_from_vault(&paths).unwrap();
 
-        // B is newer, so it wins the recency tie-break until A is pinned.
         let hits = idx.search("hook ideas", None, None, 5).unwrap();
         assert_eq!(hits[0].id, b.frontmatter.id);
 
@@ -2428,12 +2314,9 @@ mod tests {
             .len(),
             1
         );
-        // Re-opening is idempotent and hits schema_version fast path.
         drop(idx);
         BrainIndex::open(&db).unwrap();
     }
-
-    // ---- embeddings + hybrid retrieval ----
 
     use crate::embed::SemanticEngine;
     use crate::embed::tests::ConceptEmbedder;
@@ -2549,7 +2432,6 @@ mod tests {
         );
         assert_eq!(idx.embedding_count("m1").unwrap(), 1);
         assert!(idx.embedding_job(&id, "m1").unwrap().is_none());
-        // Switching models re-queues the capture.
         assert!(idx.embedding_job(&id, "m2").unwrap().is_some());
         assert_eq!(idx.embedding_count("m2").unwrap(), 0);
         assert!(
@@ -2575,13 +2457,11 @@ mod tests {
         assert_eq!(engine.backfill(&paths.index_db).await.unwrap(), 0);
         assert_eq!(embedder.calls.load(Ordering::SeqCst), 5);
 
-        // Pinning does not change embedded text, so the vector stays.
         let mut sourdough = items[3].clone();
         sourdough.frontmatter.pinned = true;
         idx.upsert_capture(&sourdough).unwrap();
         assert_eq!(idx.embedding_count("test-concepts").unwrap(), 5);
 
-        // Editing the title (e.g. an OCR patch or enrichment) drops the stale vector at once.
         sourdough.frontmatter.title = "Pricing experiments for the bakery".into();
         idx.upsert_capture(&sourdough).unwrap();
         assert_eq!(idx.embedding_count("test-concepts").unwrap(), 4);
@@ -2608,13 +2488,11 @@ mod tests {
         let (embedder, engine) = concept_engine();
         engine.backfill(&paths.index_db).await.unwrap();
 
-        // Untouched vault: reindex keeps every vector, nothing is re-embedded.
         idx.reindex_from_vault(&paths).unwrap();
         assert_eq!(idx.embedding_count("test-concepts").unwrap(), 5);
         assert_eq!(engine.backfill(&paths.index_db).await.unwrap(), 0);
         assert_eq!(embedder.calls.load(Ordering::SeqCst), 5);
 
-        // One capture edited on disk, one deleted on disk.
         let mut edited = items[0].clone();
         edited.frontmatter.intent = "new reason to keep it".into();
         save_capture_item(&paths, &edited).unwrap();
@@ -2638,7 +2516,6 @@ mod tests {
         engine.backfill(&paths.index_db).await.unwrap();
         let all = CaptureFilter::default();
 
-        // Lexical search alone finds nothing for these.
         for (q, want) in [
             ("midnight landing idea", 0),
             ("keep viewers watching", 1),
@@ -2658,11 +2535,9 @@ mod tests {
                 hits.iter().map(|h| &h.title).collect::<Vec<_>>()
             );
             assert_eq!(hits[0].id, items[want].frontmatter.id, "{q:?}");
-            // No keyword span to focus on: the snippet falls back to the body.
             assert!(!hits[0].snippet.is_empty());
         }
 
-        // Absent rare words stay empty with semantic search on.
         for q in ["quokka", "narwhal", "zxqv"] {
             assert!(
                 semantic_search(&engine, &idx, q, &all).await.is_empty(),
@@ -2670,7 +2545,6 @@ mod tests {
             );
         }
 
-        // A model whose vectors are not stored contributes nothing.
         let v = engine.query_vector("midnight landing idea").await.unwrap();
         let other = SemanticQuery {
             model: "other-model",
@@ -2842,7 +2716,6 @@ mod tests {
             "inbox",
             &[],
         );
-        // Accidental substring: "xyzabc" does not exist as a word in FTS, only inside a URL/word.
         let substring_only = cap(
             &paths,
             "Sourdough Bookmark",
@@ -2856,7 +2729,6 @@ mod tests {
         let (_, engine) = concept_engine();
         engine.backfill(&paths.index_db).await.unwrap();
 
-        // 1. Corrupt vector (+Inf / NaN) must not poison semantic admission.
         let inf_blob = vector_to_blob(&vec![f32::INFINITY; engine.embedder().dim()]);
         idx.conn
             .execute(
@@ -2868,7 +2740,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, semantic_hit.frontmatter.id);
 
-        // Restore valid vector for substring_only.
         let valid_v = engine
             .embedder()
             .embed("baking Sourdough Bookmark")
@@ -2886,15 +2757,11 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Mid-token URL fragment with neither lexical nor semantic match falls back to substring.
         let url_hits = semantic_search(&engine, &idx, "9921", &CaptureFilter::default()).await;
         assert_eq!(url_hits.len(), 1);
         assert_eq!(url_hits[0].id, substring_only.frontmatter.id);
         assert!((url_hits[0].score - 0.5).abs() < 1e-6);
 
-        // 3. Pure-semantic hit suppresses a spurious substring match when both could match.
-        // Query "cat" matches "certificate" only via LIKE '%cat%' substring fallback, while
-        // `feline` is a strong pure-semantic match with zero lexical/substring overlap.
         let spurious = cap(
             &paths,
             "Certificate",
@@ -2952,8 +2819,6 @@ mod tests {
         );
         assert_eq!(hits[0].id, feline.frontmatter.id);
     }
-
-    // ---- brain graph: links, activity, groups ----
 
     fn grouped(
         paths: &VaultPaths,
@@ -3056,7 +2921,6 @@ mod tests {
         assert_eq!(hit(a_id).group.as_deref(), Some("storytelling/hooks"));
         assert_eq!(hit(a_id).media_category.as_deref(), Some("tweet"));
 
-        // Activity is SQLite-only and counts agent reads separately.
         assert!(idx.record_access(a_id, false, None).unwrap());
         assert!(idx.record_access(a_id, true, Some("mcp")).unwrap());
         assert!(!idx.record_access("NOPE", true, Some("mcp")).unwrap());
@@ -3110,7 +2974,6 @@ mod tests {
                 .contains("access")
         );
 
-        // Reindex rebuilds links from Markdown and keeps activity for surviving captures.
         idx.conn.execute("DELETE FROM capture_links", []).unwrap();
         assert!(idx.links_for_capture(a_id).unwrap().is_empty());
         std::fs::remove_file(paths.root.join(&c.rel_path)).unwrap();
@@ -3124,7 +2987,6 @@ mod tests {
         );
         assert_eq!(idx.list_activity(None, None, 50).unwrap().len(), 1);
 
-        // Deleting the link target drops the incoming row; deleting the source drops the rest.
         idx.delete_capture(b_id).unwrap();
         assert_eq!(idx.links_for_capture(a_id).unwrap().len(), 1);
         idx.delete_capture(a_id).unwrap();
@@ -3135,7 +2997,6 @@ mod tests {
         assert_eq!(rows, 0);
         assert!(idx.list_activity(None, None, 50).unwrap().is_empty());
 
-        // Self-links never reach the table.
         let mut selfish = grouped(&paths, "Loop", "inbox", None, None, vec![]);
         selfish.frontmatter.links.push(to(
             &selfish.frontmatter.id,
@@ -3243,7 +3104,6 @@ mod tests {
             }),
             vec![hooks.frontmatter.id.clone()]
         );
-        // Group and media category are searchable words.
         let filter = CaptureFilter {
             group_prefix: Some("storytelling".into()),
             ..Default::default()
@@ -3280,7 +3140,6 @@ mod tests {
         hand_embed(&idx, &id(&y), &[0.98, 0.198_99, 0.0]);
         hand_embed(&idx, &id(&z), &[0.9, 0.435_89, 0.0]);
         hand_embed(&idx, &id(&w), &[0.0, 0.0, 1.0]);
-        // Cross-area but under floor + 0.03: not strong enough for an auto link.
         hand_embed(&idx, &id(&near), &[0.51, 0.860_17, 0.0]);
 
         let auto = idx.auto_link_candidates(&id(&x), "hand", 0.5, 4).unwrap();
@@ -3308,7 +3167,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Explicit links rank first; semantic neighbors follow by similarity; floor applies.
         let mut xi = x.clone();
         xi.frontmatter
             .links
@@ -3327,7 +3185,6 @@ mod tests {
         );
         assert!(related[0].explicit_link.is_some() && related[0].similarity.is_none());
         assert!((related[1].similarity.unwrap() - 0.98).abs() < 1e-3);
-        // Linked from either side counts as explicit, and is skipped by auto-linking.
         assert_eq!(
             idx.related_captures(&id(&w), None, 0.5, 8).unwrap()[0]
                 .hit
@@ -3347,7 +3204,6 @@ mod tests {
             .collect();
         assert_eq!(auto, vec![id(&z)]);
 
-        // No model: explicit links only. Archived captures drop out. Limit applies.
         let explicit = idx.related_captures(&id(&x), None, 0.5, 8).unwrap();
         assert_eq!(
             explicit
@@ -3412,9 +3268,7 @@ mod tests {
             (links[1].target.as_str(), links[1].source),
             (yi.as_str(), LinkSource::Auto)
         );
-        // Links do not feed the embedding: the vector stays current, nothing re-embeds.
         assert!(idx.embedding_job(&xi, "hand").unwrap().is_none());
-        // A second pass changes nothing.
         assert!(
             crate::apply_auto_links(&paths, &idx, &xi, "hand", 0.5)
                 .unwrap()
@@ -3425,7 +3279,6 @@ mod tests {
             .unwrap();
         assert_eq!(on_disk.frontmatter.links, updated.frontmatter.links);
 
-        // Unlinking from the other end removes the stored link.
         let (_, changed) = crate::unlink_capture(&paths, &idx, &yi, &xi, None)
             .unwrap()
             .unwrap();
@@ -3522,7 +3375,6 @@ mod tests {
         assert!(graph("group:video-editing/nothing").is_none());
     }
 
-    /// Real on-device inference through Apple's `NLContextualEmbedding`.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn apple_contextual_embeddings_recall_concepts_end_to_end() {
@@ -3623,12 +3475,10 @@ mod tests {
         assert_eq!(rows[0].agent_counts.get("claude-code"), Some(&2));
         assert_eq!(rows[0].agent_counts.get("codex"), Some(&1));
 
-        // Filtering by an earlier reader still returns the row.
         let codex_rows = idx.list_activity(None, Some("codex"), 10).unwrap();
         assert_eq!(codex_rows.len(), 1);
         assert_eq!(codex_rows[0].capture_id, a.frontmatter.id);
 
-        // Deleting the capture removes its per-agent counters too.
         idx.delete_capture(&a.frontmatter.id).unwrap();
         assert!(idx.list_activity(None, None, 10).unwrap().is_empty());
     }

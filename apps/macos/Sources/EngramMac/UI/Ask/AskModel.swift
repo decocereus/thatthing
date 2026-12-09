@@ -2,15 +2,12 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// A recent save with what agents did with it.
 struct RecentSave: Identifiable, Equatable {
     let hit: SearchHit
-    /// The latest hand-off recorded on the capture, if any.
     var handoff: CaptureHandoff?
     var id: String { hit.id }
 }
 
-/// A finished question and answer kept above the latest one while the user asks follow-ups.
 struct AskTurn: Identifiable, Equatable {
     let id = UUID()
     let question: String
@@ -21,7 +18,6 @@ struct AskTurn: Identifiable, Equatable {
     var interrupted: Bool = false
 }
 
-/// State behind the Ask tab. Lives on AppModel so it survives tab switches.
 @MainActor
 final class AskModel: ObservableObject {
     enum Phase: Equatable { case home, answer }
@@ -33,15 +29,12 @@ final class AskModel: ObservableObject {
     @Published var matches: [SearchHit] = []
     @Published var phase: Phase = .home
 
-    // Answer
     @Published var question = ""
     @Published var answer = ""
     @Published var sources: [SearchHit] = []
     @Published var answering = false
     @Published var answerError: String?
-    /// The bridge that answered the latest question (`claude`, `codex`, ...), from the `sources` event.
     @Published var activeHarness: String?
-    /// Earlier exchanges in this Ask session, oldest first. Cleared on `backHome()`.
     @Published var history: [AskTurn] = []
     @Published var loginCommand: String?
     @Published var handoffStatus: String?
@@ -51,7 +44,6 @@ final class AskModel: ObservableObject {
 
     private var searchTask: Task<Void, Never>?
     private var askTask: Task<Void, Never>?
-    /// Monotonic token so a cancelled Ask task can never clear `answering` on a newer request.
     private var askGeneration = 0
 
     init(client: DaemonClient) {
@@ -59,8 +51,6 @@ final class AskModel: ObservableObject {
     }
 
     var totalSaves: Int { client.status?.captureCount ?? 0 }
-
-    // MARK: - Loading
 
     func loadRecent() async {
         guard let hits = try? await client.fetchCaptures(CaptureQuery(limit: 3)) else { return }
@@ -80,8 +70,6 @@ final class AskModel: ObservableObject {
         status(of: target.rawValue)
     }
 
-    // MARK: - Typing
-
     func textChanged() {
         searchTask?.cancel()
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -98,11 +86,6 @@ final class AskModel: ObservableObject {
         }
     }
 
-    // MARK: - Ask
-
-    /// Sends `harness: nil` so the daemon always resolves the live persisted `default_harness`
-    /// (including external edits and fallback when a configured default is missing). Awaits any
-    /// in-flight menu update first so an immediate Enter after switching picks the new default.
     func ask(waitingFor pendingDefaultPatch: Task<Void, Never>? = nil) {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
@@ -190,8 +173,6 @@ final class AskModel: ObservableObject {
         history = []
     }
 
-    // MARK: - Save a thought
-
     func saveThought(app: AppModel) {
         let thought = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !thought.isEmpty else { return }
@@ -212,8 +193,6 @@ final class AskModel: ObservableObject {
             }
         }
     }
-
-    // MARK: - Hand off
 
     func handoff(to target: HandoffTarget, app: AppModel) {
         let ids = Array(sources.prefix(20).map(\.id))

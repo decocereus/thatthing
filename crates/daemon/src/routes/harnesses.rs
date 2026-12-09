@@ -1,5 +1,3 @@
-//! Daemon status, SSE event stream, machine harness scan, and MCP registration routes.
-
 use crate::state::{ApiError, ApiResult, DaemonState};
 use crate::{build_status, connect_harnesses};
 use axum::{
@@ -107,7 +105,6 @@ fn default_harness_all() -> String {
     "all".into()
 }
 
-/// Connect Engram's MCP server to one harness or `all` installed ones.
 pub(crate) async fn api_register_mcp(
     State(st): State<DaemonState>,
     Json(req): Json<RegisterMcpReq>,
@@ -141,7 +138,6 @@ pub(crate) struct UnregisterMcpReq {
     harness: String,
 }
 
-/// Disconnect Engram's MCP server from one built-in harness, leaving its other servers alone.
 pub(crate) async fn api_unregister_mcp(
     State(st): State<DaemonState>,
     Json(req): Json<UnregisterMcpReq>,

@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// The one-shot CLI can wait longer than the daemon HTTP search route (e.g. for Ollama to load).
 const CLI_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
@@ -593,7 +592,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Load the configured embedder on a blocking thread (Apple's model takes a moment).
 async fn load_semantic(cfg: &engram_protocol::EngramConfig) -> Option<Arc<SemanticEngine>> {
     let embeddings = cfg.embeddings.clone();
     tokio::task::spawn_blocking(move || SemanticEngine::from_config(&embeddings))

@@ -83,12 +83,10 @@ final class EngramMacTests: XCTestCase {
         XCTAssertTrue(content.contains("\"event\":\"unit_test_event\""), content)
         XCTAssertTrue(content.contains("\"k\":\"v\""), content)
 
-        // Rotation triggers when size >= limit.
         Diagnostics.rotateIfOversized(appLog, limit: 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: appLog.appendingPathExtension("1").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: appLog.path))
 
-        // Daemon log sink rotates mid-stream as chunks arrive.
         let sink = Diagnostics.makeDaemonLogSink(in: dir, limit: 32)
         let daemonLog = dir.appendingPathComponent("daemon.log")
         let daemonBackup = daemonLog.appendingPathExtension("1")
@@ -190,26 +188,22 @@ final class EngramMacTests: XCTestCase {
             sourceApp: "Dew"
         )
 
-        // 1. Auto-attaching a tab does not create a sticky user draft.
         XCTAssertFalse(model.prepareForOpen(with: drawContext))
         XCTAssertEqual(model.link?.url, drawContext.url)
         XCTAssertEqual(model.link?.initialTitle, "Draw")
         XCTAssertEqual(model.link?.origin, .autoContext)
         XCTAssertFalse(model.hasUserDraft)
 
-        // 2. Switching to YouTube and reopening replaces the stale auto-attached tab.
         XCTAssertFalse(model.prepareForOpen(with: youtubeContext))
         XCTAssertEqual(model.link?.url, youtubeContext.url)
         XCTAssertEqual(model.link?.initialTitle, "All Code Is Slop")
         XCTAssertEqual(model.payload().captureType, "video")
         XCTAssertEqual(model.payload().title, "All Code Is Slop")
 
-        // 3. Reopening with no context clears untouched auto-attached state.
         XCTAssertFalse(model.prepareForOpen(with: nil))
         XCTAssertNil(model.link)
         XCTAssertTrue(model.isEmpty)
 
-        // 4. Typing a note turns the session into a user draft that survives reopen.
         XCTAssertFalse(model.prepareForOpen(with: drawContext))
         model.text = "Review this architecture diagram"
         XCTAssertTrue(model.hasUserDraft)
@@ -217,19 +211,16 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(model.link?.url, drawContext.url)
         XCTAssertEqual(model.text, "Review this architecture diagram")
 
-        // 5. Explicitly removing an auto-attached link prevents it from re-attaching onto the same draft.
         model.removeLink()
         XCTAssertNil(model.link)
         XCTAssertTrue(model.prepareForOpen(with: youtubeContext))
         XCTAssertNil(model.link)
 
-        // 6. Clearing the user draft allows fresh auto-context again.
         model.text = ""
         XCTAssertFalse(model.hasUserDraft)
         XCTAssertFalse(model.prepareForOpen(with: youtubeContext))
         XCTAssertEqual(model.link?.url, youtubeContext.url)
 
-        // 7. Pasting a lone URL replaces an auto-attached link and marks it user-owned.
         model.text = "https://example.com/article"
         XCTAssertEqual(model.text, "")
         XCTAssertEqual(model.link?.url, "https://example.com/article")
@@ -238,7 +229,6 @@ final class EngramMacTests: XCTestCase {
         XCTAssertTrue(model.prepareForOpen(with: drawContext))
         XCTAssertEqual(model.link?.url, "https://example.com/article")
 
-        // 8. Dropping a link replaces an existing link, and dropping plain text appends text.
         let droppedLink = GrabbedContext.text("https://youtu.be/abc123", sourceApp: "Dropped Link")
         model.apply(droppedLink, origin: .user)
         XCTAssertEqual(model.link?.url, "https://youtu.be/abc123")
@@ -248,7 +238,6 @@ final class EngramMacTests: XCTestCase {
         model.apply(droppedText, origin: .user)
         XCTAssertEqual(model.text, "Follow up with agents")
 
-        // 9. Entering Ask view after Save-and-Ask clears compose state and resets dismissedAutoContext.
         model.highlight = "Selected snippet"
         model.enterAskView(spaceSlug: "building", captureID: "01CAP")
         XCTAssertEqual(model.view, .ask(spaceSlug: "building", captureID: "01CAP"))
@@ -258,7 +247,6 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(model.text, "")
         XCTAssertFalse(model.hasUserDraft)
 
-        // 10. removeLastAttachment pops image -> link -> highlight in order.
         model.clearDraft()
         model.highlight = "Quote"
         model.attachLink("https://example.com", title: "Example", origin: .autoContext)

@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Launch an isolated Engram verification instance:
-# - Never touches ~/Engram or kills existing Engram processes.
-# - Allocates ephemeral 127.0.0.1 ports and a disposable temp vault.
-# - Creates a surviving evidence directory under /tmp/engram-verify-evidence/<run-id>/.
-# - Writes exact PIDs and metadata to /tmp/engram-verify-run-<run-id>/state.json.
-# - Prints state.json to stdout (progress logs go to stderr).
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 
@@ -163,7 +156,6 @@ DAEMON_PORT="$(free_port)"
 DAEMON_BIND="127.0.0.1:${DAEMON_PORT}"
 DAEMON_URL="http://${DAEMON_BIND}"
 
-# Never let an inherited ENGRAM_KEYCHAIN_BACKEND=default|macos touch the real macOS Keychain.
 if [[ "${ENGRAM_KEYCHAIN_BACKEND:-}" == "none" ]]; then
     KEYCHAIN_BACKEND="none"
 else
@@ -178,7 +170,6 @@ SPAWNED_PIDS+=("$DAEMON_PID")
 
 CANON_VAULT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$VAULT_DIR")"
 
-# Wait until BOTH /api/health and /api/status confirm usability against the temp vault
 READY=0
 for _ in $(seq 1 60); do
     if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
@@ -424,7 +415,8 @@ jq -n \
         macos_pid: $macos_pid,
         macos_log: $macos_log,
         extra_pids: []
-    }' >"$STATE_FILE"
+    }' >"$STATE_FILE.tmp"
+mv "$STATE_FILE.tmp" "$STATE_FILE"
 
 trap - EXIT
 echo "[launch] Ready. State file: $STATE_FILE" >&2

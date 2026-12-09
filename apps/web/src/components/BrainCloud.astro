@@ -11,11 +11,6 @@ import {
   viewBox,
 } from "../domain/Brain.ts";
 
-// The brain: every save as a dot, the links between areas, the one link an
-// agent is following, and each area's name and count.
-//
-// Dots carry their growth stage (g0 to g2) and their opacity as --o, so the
-// growth section's CSS can show the same picture with fewer saves.
 const stageSizes = [40, 300, dots.length];
 const stageOf = (index: number) => stageSizes.findIndex((size) => index < size);
 ---

@@ -1,5 +1,3 @@
-/* Graphite Quiet, the Mac app's design tokens. Dark is the default and light
-   follows the system. */
 :root {
   --bg: #1e1e1e;
   --panel: #2a2a2c;

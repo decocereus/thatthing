@@ -1,5 +1,3 @@
-//! Personal profile (`profile.md`) read/write and loopback notify routes.
-
 use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
 use axum::{Json, extract::State, http::StatusCode};
 use engram_core::{

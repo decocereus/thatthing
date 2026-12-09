@@ -1,4 +1,3 @@
-// 16px line icons, the Mac app's set. Each is one path.
 export const paths = {
   note: "M3.5 2.5h9v11h-9z M6 6h4 M6 8.5h4 M6 11h2",
   voice: "M4 6.5v3 M6.5 4v8 M9 5.5v5 M11.5 3.5v9",

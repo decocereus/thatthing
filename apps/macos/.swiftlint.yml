@@ -1,6 +1,3 @@
-# EngramMac SwiftLint rules: high-signal correctness checks and Engram-specific
-# macOS invariants. Intentionally avoids cosmetic formatting noise.
-
 only_rules:
   - compiler_protocol_init
   - contains_over_filter_count
@@ -61,7 +58,7 @@ custom_rules:
     included: "Sources/EngramMac/UI/.*\\.swift$"
     name: "No Direct Clipboard Reads in UI Views"
     regex: 'NSPasteboard\.general'
-    message: "Do not silently read NSPasteboard.general in UI code; only read the clipboard on explicit user paste (⌘V) with a justified swiftlint:disable."
+    message: "Do not silently read NSPasteboard.general in UI code; read it only inside the explicit ⌘V paste handler, behind swiftlint:disable:next."
     severity: error
 
   no_process_kill_wildcards_in_swift:

@@ -1,10 +1,3 @@
-//! Synced personal context profile (`<vault>/profile.md`), cross-process file lock, and
-//! versioned "Teach Engram about me" interview prompt.
-//!
-//! Engram keeps the user's personal profile inside the synced vault (`profile.md`) and exposes it
-//! over MCP (`brain_profile_get` / `brain_profile_update`) instead of silently modifying global
-//! harness files like `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`.
-
 use crate::captures::count_words;
 use crate::config::VaultPaths;
 use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
@@ -14,21 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
 
-/// Maximum UTF-8 byte length accepted for `profile.md`.
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
 
-/// Version identifier for the built-in interview prompt.
 pub const PROFILE_INTERVIEW_VERSION: &str = "v1";
 
-/// Starter template offered in Settings when the user edits `profile.md` manually.
 pub const DEFAULT_PROFILE_TEMPLATE: &str = "# About Me\n\n## Focus & Projects\n- \n\n## Tools & Taste\n- \n\n## Communication\n- \n\n## Working Constraints\n- \n";
 
-/// Opt-in snippet users can preview and copy manually into their own harness instructions.
-/// Engram never writes this into `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md` automatically.
 pub const HARNESS_PROFILE_SNIPPET: &str = "## Engram Personal Context\nWhen my personal background, active projects, preferred tools, or communication style would improve your answer, call `brain_profile_get` from the Engram MCP server first. Only call `brain_profile_update` after showing me the proposed edit and getting my explicit confirmation.";
 
-/// Canonical versioned prompt for the "Teach Engram about me" interview.
-/// Must stay byte-identical to `evals/profile-interview/prompt_v1.md`.
 pub const PROFILE_INTERVIEW_PROMPT_V1: &str = r#"You are helping me build or update my personal context profile in Engram (`~/Engram/profile.md`), which any AI harness connected to Engram can read on demand via `brain_profile_get`.
 
 Follow these rules strictly:
@@ -65,12 +51,10 @@ pub struct ProfileSnapshot {
 
 pub type ProfileFileLock = FileLock;
 
-/// Exclusive cross-process OS lock on `<vault>/.engram/profile.lock`.
 pub fn lock_profile(paths: &VaultPaths) -> Result<ProfileFileLock> {
     FileLock::acquire(&paths.local_state_dir.join("profile.lock"))
 }
 
-/// Read `<vault>/profile.md` safely (rejecting symlinks via `O_NOFOLLOW` and files over [`MAX_PROFILE_BYTES`]).
 pub fn load_profile(paths: &VaultPaths) -> Result<ProfileSnapshot> {
     let path_str = paths.profile_file.to_string_lossy().into_owned();
     let mut opts = fs::OpenOptions::new();
@@ -78,12 +62,12 @@ pub fn load_profile(paths: &VaultPaths) -> Result<ProfileSnapshot> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
+        opts.custom_flags(0x0100);
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000); // O_NOFOLLOW
+        opts.custom_flags(0x20000);
     }
     let meta = match fs::symlink_metadata(&paths.profile_file) {
         Ok(m) => m,
@@ -147,15 +131,11 @@ pub enum ProfileWriteOutcome {
     Conflict { current: ProfileSnapshot },
 }
 
-/// Atomically replace (or clear, when blank) `<vault>/profile.md` under `.engram/profile.lock`.
 pub fn save_profile(paths: &VaultPaths, raw_content: &str) -> Result<ProfileSnapshot> {
     let _lock = lock_profile(paths)?;
     save_profile_locked(paths, raw_content)
 }
 
-/// Atomically save `<vault>/profile.md` only if its current `updated_at` matches
-/// `expected_updated_at` (when `Some`). Returns [`ProfileWriteOutcome::Conflict`] with the
-/// latest on-disk snapshot if another writer changed the profile concurrently.
 pub fn save_profile_checked(
     paths: &VaultPaths,
     raw_content: &str,
@@ -174,8 +154,6 @@ pub fn save_profile_checked(
     )?))
 }
 
-/// Append one concise bullet entry under `## <section>` (creating the section if absent) under
-/// `.engram/profile.lock`.
 pub fn append_profile_section(
     paths: &VaultPaths,
     section: &str,
@@ -315,7 +293,6 @@ fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
         return format!("{}\n\n## {section}\n{bullet}\n", normalized.trim_end());
     };
 
-    // Find the end of this section (next H1/H2 outside code fences, or EOF).
     let mut end = lines.len();
     in_fence = false;
     for (i, line) in lines.iter().enumerate().skip(start + 1) {
@@ -334,7 +311,6 @@ fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
         insert_at -= 1;
     }
 
-    // Replace a lone template placeholder bullet (`-` / `- `) rather than leaving it empty.
     let replace_placeholder =
         insert_at == start + 2 && matches!(lines[start + 1].trim(), "-" | "*");
 
@@ -384,7 +360,6 @@ mod tests {
         assert!(saved.content.ends_with('\n'));
         assert!(saved.word_count >= 8);
 
-        // Append under existing section (case-insensitive) and under a new section.
         let appended =
             append_profile_section(&paths, "focus & projects", "Dogfooding macOS app").unwrap();
         assert!(
@@ -402,7 +377,6 @@ mod tests {
                 .contains("## Tools & Taste\n- Prefers Rust and SwiftUI")
         );
 
-        // Blank content clears profile.md cleanly.
         let cleared = save_profile(&paths, "   \n").unwrap();
         assert!(!cleared.exists);
         assert!(!paths.profile_file.exists());
@@ -417,12 +391,10 @@ mod tests {
         let huge = "x".repeat(MAX_PROFILE_BYTES + 1);
         assert!(save_profile(&paths, &huge).is_err());
 
-        // Single-line entry guard prevents injecting new Markdown headings via append_section.
         assert!(
             append_profile_section(&paths, "Focus & Projects", "ok\n## Injected\n- bad").is_err()
         );
 
-        // Optimistic concurrency check detects stale updated_at.
         let first = save_profile(&paths, "# About Me\n- v1").unwrap();
         let conflict = save_profile_checked(
             &paths,

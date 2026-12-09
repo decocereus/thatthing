@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tear down ONLY the processes and disposable scratch directory started by a verification run.
-# NEVER uses pkill/killall. NEVER touches ~/Engram. NEVER deletes the evidence directory.
-
 if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
     echo "Usage: cleanup.sh <state.json>" >&2
     exit 2
@@ -64,7 +61,6 @@ for pid in "${PIDS[@]:-}"; do
     fi
 done
 
-# Safety guards before deleting scratch run_dir
 CANON_RUN="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$RUN_DIR")"
 CANON_REAL_VAULT="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~/Engram")))')"
 CANON_EVIDENCE="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$EVIDENCE_DIR")"

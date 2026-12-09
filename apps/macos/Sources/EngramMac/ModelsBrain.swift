@@ -1,11 +1,7 @@
 import Foundation
 
-// Types for the routes the Graphite Quiet screens use: links, hand-offs, the brain graph,
-// related captures, Ask (SSE), and the agent bridge. All keys are snake_case on the wire.
-
 struct CaptureLink: Decodable, Equatable, Hashable {
     @Default<Defaults.EmptyString> var target: String
-    /// "auto", "agent" or "user".
     @NonBlankDefault<Defaults.UserSource> var source: String
     @Default<Defaults.OneDouble> var weight: Double
 }
@@ -48,8 +44,6 @@ struct AccessReport: Decodable, Equatable {
     }
 }
 
-// MARK: - Brain
-
 struct BrainGraph: Decodable, Equatable {
     @Default<Defaults.BrainRoot> var root: String
     @Default<Defaults.EmptyArray<BrainCrumb>> var breadcrumbs: [BrainCrumb]
@@ -73,7 +67,6 @@ struct BrainCrumb: Decodable, Equatable, Hashable {
 
 struct BrainNode: Decodable, Equatable, Identifiable {
     @NonBlankDefault<Defaults.UUIDFallback> var id: String
-    /// "space", "group" or "capture".
     @Default<Defaults.CaptureKindNode> var kind: String
     @Default<Defaults.EmptyString> var label: String
     @Default<Defaults.InboxSpace> var space: String
@@ -88,7 +81,6 @@ struct BrainNode: Decodable, Equatable, Identifiable {
     @LossyInt var agentReads: Int
     @LossyInt var linkCount: Int
     @Default<Defaults.False> var hasChildren: Bool
-    /// Distinct groups inside an area. Zero for groups and captures.
     @LossyInt var groupCount: Int
     @NonBlank var summary: String?
     @NonBlank var intent: String?
@@ -123,10 +115,6 @@ struct CrossAreaAnchor: Decodable, Equatable, Hashable {
     @Default<Defaults.ZeroDouble> var z: Double
 }
 
-// MARK: - Agent bridge
-
-/// One harness Engram can ask through or hand off to. Ids here are bridge ids
-/// (`claude`, `codex`, `opencode`, `t3-code`), not MCP harness ids (`claude-code`).
 struct HarnessStatus: Decodable, Equatable, Identifiable {
     @Default<Defaults.EmptyString> var id: String
     @Default<Defaults.EmptyString> var name: String
@@ -233,7 +221,6 @@ struct ProfileResponse: Decodable, Equatable {
     }
 }
 
-/// The hand-off targets the app offers directly, mapped to daemon bridge ids.
 enum HandoffTarget: String, CaseIterable, Identifiable {
     case claudeCode = "claude"
     case codex = "codex"
@@ -262,7 +249,6 @@ enum HandoffTarget: String, CaseIterable, Identifiable {
     }
 }
 
-/// The Library's tabs. The daemon has six capture types; the design groups them into four kinds.
 enum LibraryKind: String, CaseIterable, Identifiable {
     case all, articles, videos, images, notes
 
@@ -288,7 +274,6 @@ enum LibraryKind: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Daemon `type` values in this tab.
     var types: [String] {
         switch self {
         case .all: []
@@ -329,14 +314,10 @@ struct SyncRegisterResponse: Decodable, Equatable {
     }
 }
 
-// MARK: - Quick Capture filing guess
-
-/// `POST /api/v1/classify/preview`: where the capture being typed would land. Nothing is saved.
 struct ClassifyPreviewResponse: Decodable, Equatable {
     @Default<Defaults.InboxSpace> var space: String
     @NonBlank private var rawSpaceName: String?
     @Default<Defaults.ZeroDouble> var confidence: Double
-    /// An existing group of `space` the text names ("storytelling/hooks").
     @NonBlank var group: String?
     @Default<Defaults.EmptyArray<String>> var tags: [String]
 
@@ -349,12 +330,8 @@ struct ClassifyPreviewResponse: Decodable, Equatable {
     }
 }
 
-// MARK: - Settings
-
-/// `GET /api/v1/config/settings`. Holds no tokens or keys.
 struct SettingsResponse: Decodable, Equatable {
     let decisions: DecisionsSettings
-    /// The engine filing saves right now: "local", "gemini-decisions", "jev" or "custom".
     @Default<Defaults.LocalProvider> var activeDecisionsProvider: String
     let agentBridge: AgentBridgeSettings
     let sync: SyncSettingsSummary
@@ -373,7 +350,6 @@ struct SettingsResponse: Decodable, Equatable {
 
 struct VideoTranscriptionSettings: Decodable, Equatable {
     @Default<Defaults.False> var enabled: Bool
-    /// "auto", "cohere-mlx", or "whisper-cli".
     @NonBlankDefault<Defaults.AutoProvider> var provider: String
     @NonBlank var modelPath: String?
 
@@ -409,7 +385,6 @@ struct DetectedAsrModel: Decodable, Equatable, Identifiable {
 }
 
 struct VideoModelDownloadState: Decodable, Equatable {
-    /// "idle", "downloading", "done", or "failed".
     @NonBlankDefault<Defaults.IdleStatus> var status: String
     @NonBlank var stage: String?
     @NonBlank var error: String?
@@ -448,7 +423,6 @@ struct VideoTranscriptionStatus: Decodable, Equatable {
     }
 }
 
-/// `PATCH /api/v1/config/video-transcription`.
 struct VideoTranscriptionPatch: Encodable {
     var enabled: Bool?
     var provider: String?
@@ -456,12 +430,9 @@ struct VideoTranscriptionPatch: Encodable {
 }
 
 struct DecisionsSettings: Decodable, Equatable {
-    /// "auto", "local", "gemini-decisions", "jev" or "custom".
     @NonBlankDefault<Defaults.AutoProvider> var provider: String
-    /// Shown without credentials or query.
     @NonBlank var endpoint: String?
     @NonBlank var model: String?
-    /// The name of the environment variable holding the key, never the key.
     @NonBlank var apiKeyEnv: String?
     @Default<Defaults.LinkThreshold> var linkThreshold: Double
 
@@ -473,7 +444,6 @@ struct DecisionsSettings: Decodable, Equatable {
 }
 
 struct AgentBridgeSettings: Decodable, Equatable {
-    /// Bridge id Ask uses when none is named: "claude", "codex", "t3-code".
     @NonBlank var defaultHarness: String?
     @NonBlank var t3CodeMcpURL: String?
 
@@ -487,7 +457,6 @@ struct SyncSettingsSummary: Decodable, Equatable {
     @Default<Defaults.False> var enabled: Bool
     @NonBlank var serverURL: String?
     @NonBlank var vaultID: String?
-    /// The sync token lives in the macOS Keychain, not `engram.toml`.
     @Default<Defaults.False> var tokenInKeychain: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -498,8 +467,6 @@ struct SyncSettingsSummary: Decodable, Equatable {
     }
 }
 
-/// `PATCH /api/v1/config/decisions`. Encoded with `.convertToSnakeCase`; nil fields stay as they
-/// are and an empty string clears an optional one.
 struct DecisionsPatch: Encodable {
     var provider: String?
     var endpoint: String?
@@ -507,16 +474,12 @@ struct DecisionsPatch: Encodable {
     var apiKeyEnv: String?
 }
 
-// MARK: - Activity and auto-grouping
-
-/// One row of `GET /api/v1/activity`: local opens and agent reads of a capture.
 struct ActivityRow: Decodable, Equatable, Identifiable {
     var id: String { captureID }
     @Default<Defaults.EmptyString> var captureID: String
     @LossyInt var accessCount: Int
     @LossyInt var agentReads: Int
     @NonBlank var lastAgent: String?
-    /// Per-agent read counts (`agent_name -> reads`).
     @Default<Defaults.EmptyDict<String, Int>> var agentCounts: [String: Int]
 
     enum CodingKeys: String, CodingKey {
@@ -528,7 +491,6 @@ struct ActivityRow: Decodable, Equatable, Identifiable {
     }
 }
 
-/// `POST /api/v1/spaces/{slug}/auto-group`.
 struct AutoGroupResponse: Decodable, Equatable {
     struct Created: Decodable, Equatable {
         @Default<Defaults.EmptyString> var group: String

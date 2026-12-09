@@ -1,9 +1,3 @@
-//! Bring-your-own-subscription agent bridge.
-//!
-//! Engram never holds model API keys for Ask. It finds the harness CLIs the user already signed
-//! in to (Claude Code, Codex, OpenCode and other ACP agents), runs prompts through them, and hands
-//! captures to T3 Code threads over MCP.
-
 mod acp;
 mod ask;
 mod handoff;
@@ -32,10 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, mpsc};
 
-/// Environment variable naming the T3 Code MCP endpoint when `engram.toml` sets none.
 pub const T3_MCP_URL_ENV: &str = "ENGRAM_T3_MCP_URL";
-/// Environment variable that replaces the harness search dirs (`PATH` syntax). For tests and
-/// unusual installs; the login shell is not consulted when it is set.
 pub const SEARCH_PATH_ENV: &str = "ENGRAM_HARNESS_SEARCH_PATH";
 
 #[derive(Debug, thiserror::Error)]
@@ -59,22 +50,16 @@ pub enum BridgeError {
     Upstream(String),
 }
 
-/// How an [`AgentBridge`] is set up.
 #[derive(Debug, Clone)]
 pub struct BridgeOptions {
     pub config: AgentBridgeConfig,
-    /// Working directory for harness processes.
     pub vault_root: PathBuf,
-    /// Engram's MCP endpoint, offered to ACP agents that accept HTTP MCP servers.
     pub mcp: Option<McpEndpoint>,
-    /// Fixed harness search dirs. `None` resolves the login shell's `PATH` plus common dirs.
     pub search_dirs: Option<Vec<PathBuf>>,
-    /// T3 Code MCP URL used when `config.t3_code_mcp_url` is unset.
     pub t3_url_fallback: Option<String>,
 }
 
 impl BridgeOptions {
-    /// Options with nothing read from the environment (deterministic, for tests).
     pub fn new(config: AgentBridgeConfig, vault_root: impl Into<PathBuf>) -> Self {
         Self {
             config,
@@ -85,7 +70,6 @@ impl BridgeOptions {
         }
     }
 
-    /// [`BridgeOptions::new`] plus [`T3_MCP_URL_ENV`] and [`SEARCH_PATH_ENV`].
     pub fn from_env(config: AgentBridgeConfig, vault_root: impl Into<PathBuf>) -> Self {
         let mut opts = Self::new(config, vault_root);
         opts.t3_url_fallback = std::env::var(T3_MCP_URL_ENV)
@@ -110,7 +94,6 @@ pub struct AgentBridge {
     t3_url_fallback: Option<String>,
     dirs: RwLock<Option<Vec<PathBuf>>>,
     cache: RwLock<Option<Vec<HarnessStatus>>>,
-    /// One probe at a time, so concurrent `status()` calls share a result.
     probe_lock: Mutex<()>,
     backends: HashMap<HarnessProtocol, Arc<dyn AskBackend>>,
 }
@@ -134,7 +117,6 @@ impl AgentBridge {
         }
     }
 
-    /// Replace the driver for one protocol (tests, or a custom driver).
     pub fn with_backend(mut self, protocol: HarnessProtocol, backend: Arc<dyn AskBackend>) -> Self {
         self.backends.insert(protocol, backend);
         self
@@ -147,8 +129,6 @@ impl AgentBridge {
             .clone()
     }
 
-    /// Use new `[agent_bridge]` settings (e.g. after `engram.toml` changed). Drops the cached
-    /// probe status whenever `t3_code_mcp_url` changes so stale T3 readiness is never served.
     pub fn set_config(&self, config: AgentBridgeConfig) {
         let t3_changed = {
             let mut guard = self.config.write().unwrap_or_else(|p| p.into_inner());
@@ -156,14 +136,11 @@ impl AgentBridge {
             *guard = config;
             changed
         };
-        if t3_changed {
-            if let Ok(mut cache) = self.cache.try_write() {
-                *cache = None;
-            }
+        if t3_changed && let Ok(mut cache) = self.cache.try_write() {
+            *cache = None;
         }
     }
 
-    /// The T3 Code MCP URL: `engram.toml` first, then the environment.
     pub fn t3_url(&self) -> Option<String> {
         self.config()
             .t3_code_mcp_url
@@ -207,7 +184,6 @@ impl AgentBridge {
         statuses
     }
 
-    /// Harness statuses, probing on first use and cached afterwards.
     pub async fn status(&self) -> Vec<HarnessStatus> {
         if let Some(cached) = self.cache.read().await.clone() {
             return cached;
@@ -219,8 +195,6 @@ impl AgentBridge {
         self.probe().await
     }
 
-    /// Resolve the login-shell `PATH` again, drop the cache, and probe now. Call after the user
-    /// installs a harness or signs in.
     pub async fn recheck(&self) -> Vec<HarnessStatus> {
         let _probing = self.probe_lock.lock().await;
         *self.dirs.write().await = None;
@@ -228,8 +202,6 @@ impl AgentBridge {
         self.probe().await
     }
 
-    /// The harness to Ask with: `requested`, else `default_harness` if installed, else the first
-    /// installed and signed-in harness, else the first installed one.
     pub async fn select_ask_harness(
         &self,
         requested: Option<&str>,
@@ -329,7 +301,6 @@ impl AgentBridge {
         Ok((inv, backend))
     }
 
-    /// A short completion (names, one-line rationales) through the user's harness.
     pub async fn generate_short_text(
         &self,
         prompt: &str,
@@ -351,9 +322,6 @@ impl AgentBridge {
         text
     }
 
-    /// Hand captures to an agent. T3 Code gets a new thread over MCP; other harnesses get a
-    /// prompt and a terminal command to run (`launched: false`). `handoffs_recorded` is left at 0
-    /// for the caller to fill in after recording.
     pub async fn handoff(
         &self,
         req: &HandoffRequest,

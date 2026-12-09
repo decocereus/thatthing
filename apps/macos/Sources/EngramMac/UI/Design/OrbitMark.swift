@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// "Orbit 24b": six dots on a ring of radius 24 (in a 100 box), growing clockwise from the top
-/// (radius 3.4, rising by 0.95), around a centre dot of radius 8.5 in the accent.
 enum OrbitGeometry {
     static let ringRadius: CGFloat = 24
     static let coreRadius: CGFloat = 8.5
@@ -13,13 +11,10 @@ enum OrbitGeometry {
     }
 }
 
-/// The mark as a live view. Capture drives `rotation`, `pulses` and `coreColor` per keystroke.
 struct OrbitMark: View {
     var size: CGFloat = 30
-    /// Draw the rounded tile (24% corner) behind the dots.
     var tile: Bool = true
     var rotation: Angle = .zero
-    /// Per-dot scale, six values. 1 is rest.
     var pulses: [CGFloat] = Array(repeating: 1, count: 6)
     var coreColor: Color = Palette.accent
     var coreScale: CGFloat = 1
@@ -58,7 +53,6 @@ struct OrbitMark: View {
 }
 
 extension OrbitMark {
-    /// The one-colour menu bar glyph (a template image). `viewBox 14 14 72 72` as in the prototype.
     static func menuBarImage(size: CGFloat = 16, coreFill: NSColor? = nil) -> NSImage {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             let s = rect.width / 72
@@ -78,7 +72,6 @@ extension OrbitMark {
         return image
     }
 
-    /// The app icon: dots on a light tile with the blue core.
     static func appIconImage(size: CGFloat = 512) -> NSImage {
         NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             let inset = rect.width * 0.1

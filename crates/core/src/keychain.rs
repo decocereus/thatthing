@@ -1,14 +1,3 @@
-//! Where the sync bearer token (`sync.auth_token`) lives.
-//!
-//! On macOS the token goes into the login Keychain through `/usr/bin/security`, so it never sits
-//! in plaintext in `engram.toml`. `ENGRAM_KEYCHAIN_BACKEND` picks another store:
-//!
-//! - `none` / `disabled`: no secret store. The token stays in `engram.toml` (mode `0600`).
-//! - `file:<path>`: a `0600` JSON file, so tests run the whole store/load/delete path without
-//!   touching the real Keychain.
-//!
-//! Every other platform uses the disabled store.
-
 use anyhow::{Context, Result, bail};
 use engram_protocol::EngramConfig;
 use std::collections::BTreeMap;
@@ -18,9 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::config::expand_tilde;
 use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
 
-/// Environment variable that selects the secret store (see the module docs).
 pub const KEYCHAIN_BACKEND_ENV: &str = "ENGRAM_KEYCHAIN_BACKEND";
-/// Keychain service name for sync tokens.
 pub const SYNC_TOKEN_SERVICE: &str = "ai.engram.sync";
 
 const MAX_ACCOUNT_PART_BYTES: usize = 200;
@@ -29,25 +16,18 @@ const MAX_ACCOUNT_PART_BYTES: usize = 200;
 const MAX_TOKEN_BYTES: usize = 3072;
 const MAX_SECURITY_CMD_BYTES: usize = 4095;
 
-/// A place to keep secrets outside `engram.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretStore {
-    /// No store: `store` returns `Ok(false)`, `load` returns `Ok(None)`.
     Disabled,
-    /// A `0600` JSON object of `"<service>/<account>": "<secret>"` at this path.
     File(PathBuf),
-    /// The macOS login Keychain, through `/usr/bin/security`.
     MacKeychain,
 }
 
 impl SecretStore {
-    /// The store `ENGRAM_KEYCHAIN_BACKEND` names, else the platform default.
     pub fn from_env() -> Self {
         Self::parse(std::env::var(KEYCHAIN_BACKEND_ENV).ok().as_deref())
     }
 
-    /// Parse an `ENGRAM_KEYCHAIN_BACKEND` value. Unset or empty means the platform default. An
-    /// unrecognized value disables the store rather than guessing.
     pub fn parse(value: Option<&str>) -> Self {
         let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
             return Self::platform_default();
@@ -66,7 +46,6 @@ impl SecretStore {
         }
     }
 
-    /// The macOS Keychain on macOS, else no store.
     pub fn platform_default() -> Self {
         if cfg!(target_os = "macos") {
             Self::MacKeychain
@@ -79,8 +58,6 @@ impl SecretStore {
         !matches!(self, Self::Disabled)
     }
 
-    /// Store the sync token for `(vault_id, device_id)`, replacing any earlier one. `Ok(false)`
-    /// when this store is disabled, so the caller keeps the token in `engram.toml`.
     pub fn store_sync_token(&self, vault_id: &str, device_id: &str, token: &str) -> Result<bool> {
         match self {
             Self::Disabled => Ok(false),
@@ -101,7 +78,6 @@ impl SecretStore {
         }
     }
 
-    /// The stored sync token for `(vault_id, device_id)`, if any.
     pub fn load_sync_token(&self, vault_id: &str, device_id: &str) -> Result<Option<String>> {
         match self {
             Self::Disabled => Ok(None),
@@ -113,7 +89,6 @@ impl SecretStore {
         }
     }
 
-    /// Whether a sync token is stored for `(vault_id, device_id)`. Never reads the secret itself.
     pub fn has_sync_token(&self, vault_id: &str, device_id: &str) -> Result<bool> {
         match self {
             Self::Disabled => Ok(false),
@@ -125,7 +100,6 @@ impl SecretStore {
         }
     }
 
-    /// Remove the sync token for `(vault_id, device_id)`. Removing a missing token is not an error.
     pub fn delete_sync_token(&self, vault_id: &str, device_id: &str) -> Result<()> {
         match self {
             Self::Disabled => Ok(()),
@@ -142,8 +116,6 @@ impl SecretStore {
         }
     }
 
-    /// The bearer token for `cfg`'s sync vault: this store first, then `sync.auth_token` in
-    /// `engram.toml` (used when no secret store is available).
     pub fn resolve_sync_token(&self, cfg: &EngramConfig) -> Option<String> {
         let stored = cfg
             .sync
@@ -156,8 +128,6 @@ impl SecretStore {
     }
 }
 
-/// The Keychain account for a device in a vault: `<vault_id>:<device_id>`.
-///
 /// Both parts are passed to `security -i` inside double quotes, so control characters, quotes,
 /// backslashes, and `:` (delimiter) are rejected rather than escaped.
 pub fn sync_account(vault_id: &str, device_id: &str) -> Result<String> {
@@ -179,8 +149,6 @@ pub fn sync_account(vault_id: &str, device_id: &str) -> Result<String> {
     Ok(format!("{}:{}", vault_id.trim(), device_id.trim()))
 }
 
-/// Reject tokens that could break out of a quoted `security -i` argument or exceed macOS's
-/// 4096-byte `security -i` line buffer. Errors never repeat the token.
 fn check_token(token: &str) -> Result<()> {
     if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
         bail!("sync token is empty or too long");
@@ -220,13 +188,11 @@ fn read_file_store(path: &Path) -> Result<BTreeMap<String, String>> {
     }
 }
 
-/// Write the file store atomically with mode `0600`.
 fn write_file_store(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(map)?;
     atomic_write(path, &bytes, Some(0o600), SymlinkPolicy::Reject)
 }
 
-/// `/usr/bin/security` calls. The token only ever travels on stdin or stdout, never in argv.
 mod mac {
     use super::{MAX_SECURITY_CMD_BYTES, SYNC_TOKEN_SERVICE};
     use anyhow::{Context, Result, anyhow, bail};
@@ -245,7 +211,6 @@ mod mac {
         had_stderr: bool,
     }
 
-    /// Reaps `child` on early error so a failed `write_all` never leaks a zombie.
     struct ChildGuard(Option<Child>);
 
     impl ChildGuard {
@@ -266,8 +231,6 @@ mod mac {
         }
     }
 
-    /// Run `security` with `args`, feeding `stdin` if given, killed after 5s. Neither stdout nor
-    /// stderr is ever put in an error message.
     fn run(args: &[&str], stdin: Option<&str>) -> Result<Ran> {
         if !cfg!(target_os = "macos") {
             bail!("the macOS Keychain is not available on this platform");
@@ -482,7 +445,6 @@ mod tests {
             assert!(sync_account(vault, device).is_err(), "{vault:?} {device:?}");
         }
         assert!(sync_account(&"v".repeat(MAX_ACCOUNT_PART_BYTES + 1), "d").is_err());
-        // Multi-byte UTF-8 token exceeding byte limit (even if char count is smaller) is rejected.
         let multibyte = "é".repeat(MAX_TOKEN_BYTES / 2 + 1);
         assert!(multibyte.chars().count() < MAX_TOKEN_BYTES);
         assert!(check_token(&multibyte).is_err());
@@ -600,7 +562,6 @@ mod tests {
             Some("eng_config")
         );
         assert_eq!(store.resolve_sync_token(&sync_cfg(None, None)), None);
-        // An unreadable store still falls back to the config token.
         fs::write(tmp.path().join("keychain.json"), "not json").unwrap();
         assert_eq!(
             store.resolve_sync_token(&cfg).as_deref(),

@@ -1,10 +1,6 @@
 import Foundation
 
-/// Calls behind the Ask, Brain, Library card and agent screens.
 extension DaemonClient {
-    // MARK: - Brain
-
-    /// `root` is "brain", "space:<slug>" or "group:<slug>/<path>".
     func fetchBrainGraph(root: String = "brain", maxPoints: Int = 1500) async throws -> BrainGraph {
         try await get(
             "api/v1/brain/graph",
@@ -14,7 +10,6 @@ extension DaemonClient {
             ])
     }
 
-    /// Clusters an area's ungrouped saves into groups. `harness` names them; nil lets the daemon pick.
     func autoGroup(space slug: String, dryRun: Bool = false, harness: String? = nil) async throws -> AutoGroupResponse {
         struct Body: Encodable {
             let dryRun: Bool
@@ -28,9 +23,6 @@ extension DaemonClient {
         return response
     }
 
-    // MARK: - Captures
-
-    /// Where a capture being typed would land. Read-only; meant to run as the user types.
     func classifyPreview(
         content: String, intent: String, title: String?, sourceURL: String?, captureType: String?,
         ocrText: String? = nil
@@ -53,12 +45,10 @@ extension DaemonClient {
             ))
     }
 
-    /// Local opens and agent reads, most recent first.
     func fetchActivity(captureID: String? = nil, agent: String? = nil, limit: Int = 100) async throws -> [ActivityRow] {
         try await fetchActivityPage(captureID: captureID, agent: agent, limit: limit, cursor: nil).items
     }
 
-    /// Keyset-paginated activity feed (`X-Next-Cursor` header when more rows exist).
     func fetchActivityPage(
         captureID: String? = nil, agent: String? = nil, limit: Int = 100, cursor: String? = nil
     ) async throws -> (items: [ActivityRow], nextCursor: String?) {
@@ -76,7 +66,6 @@ extension DaemonClient {
         try await get("api/v1/captures/\(Self.pathSegment(id))/related", query: [URLQueryItem(name: "limit", value: String(limit))])
     }
 
-    /// Counts one open from the app. Returns the access and agent-read totals.
     @discardableResult
     func recordAccess(id: String) async throws -> AccessReport {
         try decode(await send("POST", "api/v1/captures/\(Self.pathSegment(id))/access"))
@@ -96,27 +85,21 @@ extension DaemonClient {
         await didMutate()
     }
 
-    // MARK: - Agents
-
     func fetchHarnessStatus(recheck: Bool = false) async throws -> [HarnessStatus] {
         recheck
             ? try decode(await send("POST", "api/v1/harnesses/recheck"))
             : try await get("api/v1/harnesses/status")
     }
 
-    /// Removes only Engram's MCP entry from one agent's config. The agent's other servers stay.
     func unregisterMcp(harness: String) async throws {
         _ = try await send("POST", "api/v1/harnesses/unregister-mcp", body: ["harness": harness])
         await fetchScan()
     }
 
-    // MARK: - Settings
-
     func fetchSettings() async throws -> SettingsResponse {
         try await get("api/v1/config/settings", timeout: 10)
     }
 
-    /// Saves the filing engine and switches the daemon to it. A bad value comes back as a 400.
     @discardableResult
     func patchDecisions(_ patch: DecisionsPatch) async throws -> SettingsResponse {
         let response: SettingsResponse = try decode(await send("PATCH", "api/v1/config/decisions", body: patch))
@@ -124,31 +107,26 @@ extension DaemonClient {
         return response
     }
 
-    /// `defaultHarness` is a bridge id ("claude", "codex", "opencode", "t3-code"); an empty string clears it.
     @discardableResult
     func patchAgentBridge(defaultHarness: String) async throws -> SettingsResponse {
         try decode(await send("PATCH", "api/v1/config/agent-bridge", body: ["default_harness": defaultHarness]))
     }
 
-    /// Sets or clears T3 Code's Streamable HTTP MCP URL (`""` clears it).
     @discardableResult
     func patchAgentBridge(t3CodeMcpURL: String) async throws -> SettingsResponse {
         try decode(await send("PATCH", "api/v1/config/agent-bridge", body: ["t3_code_mcp_url": t3CodeMcpURL]))
     }
 
-    /// Saves opt-in local video transcription settings without downloading any model.
     @discardableResult
     func patchVideoTranscription(_ patch: VideoTranscriptionPatch) async throws -> SettingsResponse {
         try decode(await send("PATCH", "api/v1/config/video-transcription", body: patch))
     }
 
-    /// Explicitly downloads Cohere Transcribe 2 (and installs mlx-audio if needed) after user consent.
     @discardableResult
     func downloadVideoTranscriptionModel() async throws -> SettingsResponse {
         try decode(await send("POST", "api/v1/config/video-transcription/download", timeout: 30))
     }
 
-    /// Cancels an active Cohere Transcribe 2 download.
     @discardableResult
     func cancelVideoTranscriptionDownload() async throws -> SettingsResponse {
         try decode(await send("POST", "api/v1/config/video-transcription/cancel-download", timeout: 15))
@@ -174,7 +152,6 @@ extension DaemonClient {
         return response
     }
 
-    /// Turns on end-to-end encrypted sync with a relay. The passphrase derives the vault key on this Mac.
     func registerSync(serverURL: String, passphrase: String, vaultID: String?) async throws -> SyncRegisterResponse {
         struct Body: Encodable {
             let serverUrl: String
@@ -207,7 +184,6 @@ extension DaemonClient {
         return response
     }
 
-    /// Streams `POST /api/v1/ask`. Closing the stream (cancelling the task) stops the harness.
     func ask(_ query: String, harness: String?, captureIDs: [String]? = nil) -> AsyncThrowingStream<AskEvent, Error> {
         struct Body: Encodable {
             let query: String

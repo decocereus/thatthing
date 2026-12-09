@@ -78,8 +78,6 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Frame
-
 private struct SettingsSidebar: View {
     @Binding var selection: SettingsPane
 
@@ -120,7 +118,6 @@ private struct PaneHeader: View {
     }
 }
 
-/// A settings row: label and optional detail on the left, a control on the right, hairline on top.
 struct SettingRow<Trailing: View>: View {
     let title: String
     var detail: String? = nil
@@ -150,14 +147,12 @@ extension SettingRow where Trailing == EmptyView {
     }
 }
 
-/// Plain value on the right of a row.
 private struct RowValue: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View { Text(text).textStyle(.body, Palette.text2).lineLimit(1).truncationMode(.middle) }
 }
 
-/// Marks a control that the backend doesn't support yet.
 private struct NotWiredNote: View {
     let text: String
     var body: some View {
@@ -168,8 +163,6 @@ private struct NotWiredNote: View {
         .padding(.top, 10)
     }
 }
-
-// MARK: - General
 
 private struct GeneralPane: View {
     @ObservedObject var app: AppModel
@@ -267,7 +260,6 @@ private struct ThemeSwatch: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    /// A tiny pill bar so the swatch reads as the app, not a colour chip.
     private var miniWindow: some View {
         VStack(spacing: 5) {
             Capsule().fill(Color.gray.opacity(0.35)).frame(width: 34, height: 6)
@@ -286,7 +278,6 @@ extension Color {
 enum LoginItem {
     static var isOn: Bool { SMAppService.mainApp.status == .enabled }
 
-    /// Returns an error message, or nil on success.
     static func set(_ on: Bool) -> String? {
         if DevSpace.isOn { return "Not changed in test runs" }
         guard Bundle.main.bundleURL.pathExtension == "app" else { return "Works in the installed app, not the dev build" }
@@ -298,8 +289,6 @@ enum LoginItem {
         }
     }
 }
-
-// MARK: - Capture
 
 private struct CapturePane: View {
     @ObservedObject var app: AppModel
@@ -342,7 +331,6 @@ enum CaptureSettings {
     }
 }
 
-/// Click, then press the new combination. Esc cancels.
 struct ShortcutRecorder: View {
     @ObservedObject var app: AppModel
     @State private var recording = false
@@ -402,8 +390,6 @@ struct ShortcutRecorder: View {
         hint = nil
     }
 }
-
-// MARK: - Agents
 
 private struct AgentsPane: View {
     @ObservedObject var app: AppModel
@@ -475,12 +461,10 @@ private struct AgentsPane: View {
         let name: String
         let detected: Bool
         let connected: Bool
-        /// T3 Code takes hand-offs but has no MCP entry to turn on or off.
         var usesMcp = true
         let detail: String
     }
 
-    /// Agents found by the scan, in catalog order, plus T3 Code from the harness check.
     private var rows: [AgentRow] {
         let scanned = client.scan?.harnesses ?? []
         let order = AgentCatalog.supported.map(\.slug)
@@ -515,8 +499,6 @@ private struct AgentsPane: View {
         return parts.joined(separator: " · ")
     }
 
-    /// Per-agent read totals from `capture_agent_reads`. Any remaining reads (such as reads from
-    /// unnamed MCP clients) stay in `unattributedReads` instead of being dropped or reassigned.
     private func loadReads() async {
         guard let activity = try? await client.fetchActivity(limit: 1000) else { return }
         var totals: [String: Int] = [:]
@@ -550,7 +532,6 @@ private struct AgentsPane: View {
         }
     }
 
-    /// Removes only Engram's entry from the agent's MCP config. Its other servers stay.
     private func disconnect(_ row: AgentRow) {
         busy = row.id
         Task {
@@ -564,7 +545,6 @@ private struct AgentsPane: View {
         }
     }
 
-    /// Probes sign-in again, so a fresh `claude auth login` or `codex login` shows at once.
     private func recheck() {
         rechecking = true
         Task {
@@ -592,8 +572,6 @@ private struct AgentsPane: View {
     }
 }
 
-/// Shared T3 Code connection row used in Settings → Agents and Onboarding Step 4.
-/// Detects `/Applications/T3 Code*.app` and lets the user paste or clear `t3_code_mcp_url`.
 struct T3CodeSetupRow: View {
     @ObservedObject var client: DaemonClient
     @Binding var harnesses: [HarnessStatus]
@@ -736,14 +714,11 @@ struct T3CodeSetupRow: View {
     }
 }
 
-/// The scan and the harness check name agents differently.
 enum HarnessID {
     static func status(forScan slug: String) -> String {
         slug == "claude-code" ? "claude" : slug
     }
 }
-
-// MARK: - Profile
 
 private struct ProfilePane: View {
     @ObservedObject var client: DaemonClient
@@ -959,8 +934,6 @@ private struct ProfilePane: View {
     }
 }
 
-// MARK: - Sync
-
 private struct SyncPane: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -1107,8 +1080,6 @@ private struct SyncPane: View {
     }
 }
 
-// MARK: - Vault
-
 private struct VaultPane: View {
     @ObservedObject var client: DaemonClient
 
@@ -1134,8 +1105,6 @@ private struct VaultPane: View {
     }
 }
 
-/// The engine that files each save. Custom asks for an endpoint and the name of the
-/// environment variable holding its key; the key itself never passes through the app.
 private struct FilingSettings: View {
     @ObservedObject var client: DaemonClient
     @State private var settings: SettingsResponse?
@@ -1249,8 +1218,6 @@ private struct FilingSettings: View {
         save(DecisionsPatch(provider: provider))
     }
 
-    /// Sends the endpoint only when it was edited: the daemon shows it without credentials, so
-    /// echoing it back unchanged could drop them.
     private func saveCustom() {
         let typed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let env = keyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1274,8 +1241,6 @@ private struct FilingSettings: View {
     }
 }
 
-/// Opt-in on-device video speech-to-text. Reuses an already-downloaded model on disk immediately,
-/// or explicitly asks the user before downloading Cohere Transcribe 2 (~2.4 GB).
 struct VideoTranscriptionSettingsView: View {
     @ObservedObject var client: DaemonClient
     @State private var settings: SettingsResponse?
@@ -1528,12 +1493,10 @@ struct VideoTranscriptionSettingsView: View {
             }
             return
         }
-        // If a reusable model & runtime are already on disk, turn on immediately with zero download.
         if status.ready {
             confirmingDownload = false
             patch(VideoTranscriptionPatch(enabled: true))
         } else {
-            // Otherwise ask the user explicitly before downloading anything.
             confirmingDownload = true
         }
     }
@@ -1592,8 +1555,6 @@ struct VideoTranscriptionSettingsView: View {
     }
 }
 
-// MARK: - Updates
-
 private struct UpdatesPane: View {
     @ObservedObject var app: AppModel
     @AppStorage("updateChannel") private var channel = "stable"
@@ -1627,8 +1588,6 @@ enum AppVersion {
         return build.map { "\(short) (\($0))" } ?? short
     }
 }
-
-// MARK: - About
 
 private struct AboutPane: View {
     @ObservedObject var client: DaemonClient

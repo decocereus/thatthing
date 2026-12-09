@@ -1,5 +1,3 @@
-//! Hand captures to an agent: a T3 Code thread over MCP, or a ready-to-run CLI command.
-
 use crate::proc::{redact, truncate_chars};
 use anyhow::{Context, Result, anyhow, bail};
 use engram_protocol::{CaptureItem, LinkTargetKind};
@@ -21,13 +19,9 @@ fn shared_mcp_client() -> Result<&'static reqwest::Client> {
     res.as_ref().map_err(|e| anyhow!("{e}"))
 }
 
-/// Body excerpt length per capture in a handoff prompt.
 pub const HANDOFF_EXCERPT_CHARS: usize = 1200;
-/// Maximum HTTP response bytes buffered from a T3 Code MCP endpoint.
 const MAX_MCP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-/// MCP protocol version Engram sends to T3 Code.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-/// Thread-creation tools T3 Code may expose, most preferred first.
 pub const THREAD_TOOLS: &[&str] = &[
     "t3_thread_create",
     "t3_thread_launch",
@@ -35,8 +29,6 @@ pub const THREAD_TOOLS: &[&str] = &[
     "create_thread",
 ];
 
-/// The task prompt for a handoff. Always starts with `# Task`, so it can never be read as a
-/// command-line flag.
 pub fn build_handoff_prompt(instruction: &str, captures: &[CaptureItem]) -> String {
     let mut out = format!(
         "# Task\n\n{}\n\n# Context from Engram\n\n",
@@ -93,13 +85,10 @@ pub fn build_handoff_prompt(instruction: &str, captures: &[CaptureItem]) -> Stri
     out
 }
 
-/// Check an MCP endpoint URL: `http`/`https`, a host, and no embedded credentials.
 pub fn validate_mcp_url(raw: &str) -> Result<Url> {
     validate_http_url(raw, "MCP URL")
 }
 
-/// Check a service URL: `http`/`https`, a host, no embedded credentials, and no query/fragment.
-/// Errors name the URL as `what` and never repeat it.
 pub fn validate_http_url(raw: &str, what: &str) -> Result<Url> {
     let url = Url::parse(raw.trim()).map_err(|e| anyhow!("invalid {what}: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -117,13 +106,10 @@ pub fn validate_http_url(raw: &str, what: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// Quote `s` for a POSIX shell: single quotes, with embedded `'` closed and escaped.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\0', "").replace('\'', r"'\''"))
 }
 
-/// A terminal command that opens `harness` with `prompt`, using `binary_path` when known so
-/// Terminal.app does not depend on `PATH` containing `~/.local/bin` or `~/.bun/bin`.
 pub fn launch_command_with_binary(
     harness: &str,
     binary_path: Option<&str>,
@@ -145,14 +131,12 @@ pub fn launch_command_with_binary(
     }
 }
 
-/// A thread T3 Code created.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadRef {
     pub thread_id: Option<String>,
     pub thread_url: Option<String>,
 }
 
-/// Minimal Streamable HTTP MCP client for T3 Code. Never follows redirects.
 pub struct T3McpClient {
     http: &'static reqwest::Client,
     timeout: Duration,
@@ -250,7 +234,6 @@ impl T3McpClient {
         Ok(reply.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// `initialize` plus the `notifications/initialized` notification.
     pub async fn initialize(&mut self) -> Result<Value> {
         let result = self
             .rpc(
@@ -295,7 +278,6 @@ impl T3McpClient {
         Ok(result)
     }
 
-    /// Create a thread that starts on `prompt`, using the best thread tool T3 Code offers.
     pub async fn create_thread(
         &mut self,
         title: &str,
@@ -354,8 +336,6 @@ async fn read_bounded_body(mut resp: reqwest::Response) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Read an SSE response incrementally from raw UTF-8 byte buffers so multi-byte characters
-/// split across TCP chunks decode intact, returning as soon as `expected_id` arrives.
 async fn read_sse_rpc_reply(
     mut resp: reqwest::Response,
     expected_id: Option<&Value>,
@@ -421,7 +401,6 @@ fn content_texts(result: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Thread id and URL from a `tools/call` result: `structuredContent`, or JSON in a text block.
 pub fn parse_thread_result(result: &Value) -> ThreadRef {
     let mut objects: Vec<Value> = Vec::new();
     if let Some(sc) = result.get("structuredContent").filter(|v| v.is_object()) {
@@ -456,7 +435,6 @@ pub fn parse_thread_result(result: &Value) -> ThreadRef {
     }
 }
 
-/// Thread title for a handoff: the instruction's first line, shortened.
 pub fn handoff_title(instruction: &str) -> String {
     let first = instruction
         .lines()

@@ -4,8 +4,6 @@ import { guessArea } from "../domain/Filing.ts";
 import { demoThoughts } from "../scripts/capture.ts";
 import { markDots } from "./mark.ts";
 
-// The live capture panel, as the page arrives: open, with the first thought
-// already typed. scripts/capture.ts takes it from there.
 const thought = demoThoughts[0]!;
 const area = guessArea(thought)!;
 ---

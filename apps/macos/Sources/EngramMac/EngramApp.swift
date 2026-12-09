@@ -41,7 +41,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var onboardingWindow: NSWindow?
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
-    /// The capture shortcut that is actually registered. ⌥⌘E when ⌥Space is taken.
     private(set) var activeCaptureShortcut = HotkeyShortcut.savedCapture
     private(set) var captureShortcutConflict = false
 
@@ -105,7 +104,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
-    /// Dev-only: lets screenshot scripts open surfaces without driving the UI.
     private func openDevHooks() {
         let env = ProcessInfo.processInfo.environment
         if env["ENGRAM_DEV_CAPTURE"] != nil {
@@ -138,9 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return true
     }
 
-    // MARK: - Capture shortcut
-
-    /// Registers the capture shortcut. Returns false when another app owns it.
     @discardableResult
     func registerCaptureShortcut(_ shortcut: HotkeyShortcut) -> Bool {
         let handler: () -> Void = { [weak self] in
@@ -177,7 +172,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         bumpGlyph(tint: NSColor(tint))
     }
 
-    /// The menu bar glyph swells once and its core takes the area's colour for the toast's life.
     private func bumpGlyph(tint: NSColor) {
         guard let button = statusItem?.button else { return }
         button.image = OrbitMark.menuBarImage(coreFill: tint)
@@ -195,17 +189,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
-    // MARK: - Capture target
-
     private func captureTarget() -> NSRunningApplication? {
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
             return front
         }
-        // From inside Engram the thought is about nothing on screen, so grab no context.
         return nil
     }
-
-    // MARK: - Windows
 
     func showMain() {
         let isNew = mainWindow == nil
@@ -301,7 +290,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return window
     }
 
-    /// A plain container with the SwiftUI root pinned to its edges, so the root is never larger than the window.
     private func pinnedHost<V: View>(_ root: V, size: NSSize) -> NSView {
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
@@ -329,8 +317,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func windowDidBecomeKey(_ notification: Notification) {
         (notification.object as? MainWindow)?.layoutTrafficLights()
     }
-
-    // MARK: - Menu bar
 
     private func setupMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -383,8 +369,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         item.target = self
         return item
     }
-
-    // MARK: - Main menu
 
     private func buildMainMenu() {
         let main = NSMenu()
@@ -468,9 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func refreshAction() { Task { await client.refreshAll() } }
 }
 
-/// A window whose traffic lights sit centred in the 42pt bar at 14pt from the edge, as in the design.
 final class MainWindow: NSWindow {
-    /// Centre line of the lights, from the top.
     var trafficLightTop: CGFloat = ShellMetrics.barHeight / 2 - 7
     private let firstButtonX: CGFloat = 14
     private let buttonPitch: CGFloat = 20

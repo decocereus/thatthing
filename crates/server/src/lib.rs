@@ -18,8 +18,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use store::{AuthContext, MetadataStore, PostgresMetadataStore, SqliteMetadataStore};
 
-/// Maximum encrypted blob size accepted on `PUT /v1/blobs/{vault_id}/{blob_key}`
-/// (40 MiB attachment cap + AEAD framing headroom).
 const MAX_BLOB_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -216,7 +214,6 @@ async fn commit(
     if !req.deleted {
         validate_blob_key(&req.blob_key).map_err(|_| StatusCode::BAD_REQUEST)?;
     }
-    // Bind device_id to the authenticated bearer token rather than trusting the client payload.
     req.device_id = auth.device_id;
     let resp = state
         .store
@@ -333,7 +330,6 @@ mod tests {
     async fn rejects_path_traversal_and_enforces_vault_isolation() {
         let (_dir, base, http) = spawn_server().await;
 
-        // `vault_id = ".."` must be rejected at registration (blocks `server.sqlite` escape).
         assert_eq!(
             register(&http, &base, "..", "dev1").await.0,
             StatusCode::BAD_REQUEST
@@ -349,7 +345,6 @@ mod tests {
         let (_, reg_b) = register(&http, &base, "vault-b", "dev-b").await;
         let reg_b = reg_b.unwrap();
 
-        // Traversal in blob_key or vault_id path is rejected both at the backend and over HTTP.
         let blobs = BlobBackend::local(_dir.path().join("blobs")).unwrap();
         assert!(blobs.local_blob_path("..", "server.sqlite").is_err());
         assert!(
@@ -371,7 +366,6 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
         }
 
-        // Cross-vault blob access returns 403; missing auth returns 401.
         let unauth = http
             .get(format!("{base}/v1/blobs/vault-a/abc.enc"))
             .send()
@@ -395,7 +389,6 @@ mod tests {
         let (_, reg) = register(&http, &base, "vault-big", "real-dev").await;
         let tok = reg.unwrap().auth_token;
 
-        // >2 MiB blob succeeds (previously blocked by Axum's 2 MiB default limit).
         let big = vec![0xABu8; 3 * 1024 * 1024];
         let put = http
             .put(format!("{base}/v1/blobs/vault-big/bigblob.enc"))
@@ -415,7 +408,6 @@ mod tests {
         assert_eq!(get.status(), StatusCode::OK);
         assert_eq!(get.bytes().await.unwrap().len(), big.len());
 
-        // Commit overrides spoofed device_id with the token's authenticated device_id.
         let parsed: PushCommitResponse = http
             .post(format!("{base}/v1/sync/commit"))
             .bearer_auth(&tok)
@@ -440,7 +432,6 @@ mod tests {
             other => panic!("expected Committed, got {other:?}"),
         }
 
-        // Traversal rel_path in commit is rejected with 400.
         let bad = http
             .post(format!("{base}/v1/sync/commit"))
             .bearer_auth(&tok)

@@ -7,14 +7,9 @@ import HeroShot from "../components/HeroShot.astro";
 import Icon from "../components/Icon.astro";
 import Mark from "../components/Mark.astro";
 
-// The marketing page, in page order. Three parts move (HeroShot, CaptureDemo,
-// BrainGrowth) and bring their own small scripts. Everything else is static.
-//
 // Sentences with chips in them are written on one line each: a line break in
 // the markup would put a space before the punctuation.
 
-// Where the page's links go. The site is one page for now, so the ones to
-// pages that don't exist yet all point at the top.
 const links = {
   download: "#download",
   how: "#how",
@@ -27,7 +22,6 @@ const links = {
 };
 
 const agents = ["Claude Code", "Codex", "Cursor", "T3 Code", "Windsurf", "OpenCode"];
-// A dot stands for an agent. They grow down the list, like the mark's.
 const dotSize = (index: number) => {
   const size = Math.round(7 + index * 2.2);
   return `width:${size}px;height:${size}px`;
@@ -75,9 +69,6 @@ const privacy = [
       content="Engram catches thoughts, links and screenshots the second you have them, then hands them to whichever agent you open next."
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <!-- Sections fade in as they scroll into view. The class goes on before
-         first paint, so the page never flashes, and a browser without
-         scripts shows everything. -->
     <script is:inline>
       if (
         "IntersectionObserver" in window &&
@@ -88,7 +79,6 @@ const privacy = [
     </script>
   </head>
   <body>
-    <!-- `d` is the app's base class. The page shares its reset and controls. -->
     <div class="d ws">
       <nav class="x-nav" aria-label="Main">
         <a class="bn" href="#top">

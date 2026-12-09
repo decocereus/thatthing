@@ -17,7 +17,6 @@ struct DaemonError: LocalizedError, Equatable {
     }
 }
 
-/// The filters the daemon's list and search endpoints accept.
 struct CaptureQuery: Equatable {
     var text: String = ""
     var type: String?
@@ -33,7 +32,6 @@ final class DaemonClient: ObservableObject {
     @Published private(set) var scan: ScanReport?
     @Published private(set) var isConnected: Bool = false
     @Published private(set) var lastError: String?
-    /// Increments whenever captures or spaces change, here or from an agent. Views reload on it.
     @Published private(set) var revision: Int = 0
 
     private var daemonProcess: Process?
@@ -46,16 +44,11 @@ final class DaemonClient: ObservableObject {
     private var lastEventRevision: UInt64?
     private var lastFallbackRefresh = ContinuousClock.now
 
-    /// Waits between reconnect attempts; the last one repeats.
     private static let reconnectDelays: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(5)]
-    /// How long to let a burst of events settle before reloading once.
     private static let eventCoalescing: Duration = .milliseconds(60)
-    /// While the event stream is down, how often to check status for changes.
     private static let fallbackRefreshInterval: Duration = .seconds(60)
-    /// The daemon pings every 20s, so a stream silent this long is dead.
     private static let eventStreamIdleTimeout: TimeInterval = 90
 
-    /// Its own session so the long-lived stream never shares limits or timeouts with API calls.
     private static let eventSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = eventStreamIdleTimeout
@@ -84,8 +77,6 @@ final class DaemonClient: ObservableObject {
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?&#%"))
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
-
-    // MARK: - Daemon lifecycle
 
     func ensureDaemonRunning() async {
         defer { startEventStream() }
@@ -149,8 +140,6 @@ final class DaemonClient: ObservableObject {
         daemonLogSink = nil
     }
 
-    /// Looks in the app bundle, then a dev checkout's `target/` above the executable
-    /// or working directory, then the usual install locations.
     static func locateEngramBinary() -> URL? {
         let fm = FileManager.default
         var candidates: [URL] = []
@@ -190,10 +179,6 @@ final class DaemonClient: ObservableObject {
         return healthy
     }
 
-    // MARK: - Live events
-
-    /// Follows the daemon's event stream so changes from agents, the CLI, background
-    /// enrichment, sync, and other editors show up right away. Reconnects on its own.
     private func startEventStream() {
         guard eventStreamTask == nil else { return }
         eventStreamTask = Task { [weak self] in
@@ -211,7 +196,6 @@ final class DaemonClient: ObservableObject {
         }
     }
 
-    /// Reads `GET /api/v1/events` until it ends or fails. Returns whether it got as far as `connected`.
     private func readEventStream() async -> Bool {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/events"))
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -220,8 +204,6 @@ final class DaemonClient: ObservableObject {
         do {
             let (bytes, response) = try await Self.eventSession.bytes(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
-            // Every event carries its kind inside the JSON `data:` line, so the
-            // `event:` lines and keep-alive comments can be skipped.
             for try await line in bytes.lines {
                 guard line.hasPrefix("data:") else { continue }
                 let json = Data(line.dropFirst("data:".count).utf8)
@@ -230,14 +212,11 @@ final class DaemonClient: ObservableObject {
                 handle(event)
             }
         } catch {
-            // Cancelled, refused, or dropped: the caller reconnects.
         }
         return wentLive
     }
 
     private func handle(_ event: DaemonEvent) {
-        // Every change reloads the views once per burst. That includes `agent_read`, so the
-        // Brain lights a dot in the accent colour as soon as an agent opens it over MCP.
         guard event.kind == "connected" else {
             lastEventRevision = max(lastEventRevision ?? 0, event.revision)
             scheduleRefresh()
@@ -248,14 +227,12 @@ final class DaemonClient: ObservableObject {
         lastFallbackRefresh = .now
         let isReconnect = hasEverConnectedStream
         hasEverConnectedStream = true
-        // Always refresh after a reconnect (handles daemon restarts at rev 0) or revision drift.
         if isReconnect || lastEventRevision != event.revision {
             lastEventRevision = event.revision
             scheduleRefresh()
         }
     }
 
-    /// Reloads once per burst of events without overlapping in-flight status fetches.
     private func scheduleRefresh() {
         needsRefresh = true
         guard refreshTask == nil else { return }
@@ -277,7 +254,6 @@ final class DaemonClient: ObservableObject {
         if wentLive { lastFallbackRefresh = .now }
     }
 
-    /// While the event stream is down, still notice changes about once a minute.
     private func fallbackRefreshIfDue() async {
         guard ContinuousClock.now - lastFallbackRefresh >= Self.fallbackRefreshInterval else { return }
         lastFallbackRefresh = .now
@@ -300,8 +276,6 @@ final class DaemonClient: ObservableObject {
             revision += 1
         }
     }
-
-    // MARK: - Status and agents
 
     func refreshAll() async {
         async let status: Void = fetchStatus()
@@ -327,19 +301,15 @@ final class DaemonClient: ObservableObject {
         }
     }
 
-    /// Registers Engram's MCP server with one agent, or with every detected one for `"all"`.
     func registerMcp(harness: String) async throws {
         _ = try await send("POST", "api/v1/harnesses/register-mcp", body: ["harness": harness])
         await fetchScan()
     }
 
-    // MARK: - Captures
-
     func fetchCaptures(_ query: CaptureQuery) async throws -> [SearchHit] {
         try await fetchCapturesPage(query, cursor: nil).items
     }
 
-    /// Keyset-paginated capture listing (`X-Next-Cursor` header when more rows exist).
     func fetchCapturesPage(_ query: CaptureQuery, cursor: String? = nil) async throws -> CapturePage {
         let text = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
         var items = [URLQueryItem(name: "limit", value: String(query.limit))]
@@ -371,8 +341,6 @@ final class DaemonClient: ObservableObject {
         return item
     }
 
-    /// Sends a screenshot's OCR text once `recognition` finishes, for a capture saved before it did.
-    /// Waits at most `timeout`, then stops recognition. Not tied to the HUD, so closing it doesn't cancel this.
     func attachOCRText(toCapture id: String, from recognition: Task<String?, Never>, timeout: Duration = .seconds(5)) {
         let token = UUID()
         ocrAttachTasks[token] = Task { [weak self] in
@@ -406,27 +374,21 @@ final class DaemonClient: ObservableObject {
         try await decode(send("POST", "api/v1/preview", body: ["url": url], timeout: 20))
     }
 
-    /// `attachment_path` is vault-relative (`attachments/01J.png`); the daemon serves it by filename.
     func attachmentURL(for attachmentPath: String?) -> URL? {
         guard let name = attachmentPath?.split(separator: "/").last, !name.isEmpty else { return nil }
         return baseURL.appendingPathComponent("api/v1/attachments").appendingPathComponent(String(name))
     }
 
-    /// The best image for a capture: its own attachment first, then the remote thumbnail.
-    /// A YouTube capture saved without a thumbnail gets the one YouTube serves for its video ID.
     func imageURL(for capture: any CaptureDescribing) -> URL? {
         attachmentURL(for: capture.attachmentPath)
             ?? capture.thumbnailURL.flatMap { URL(string: $0) }
             ?? Self.youTubeThumbnail(for: capture.sourceURL, quality: "mqdefault")
     }
 
-    /// `quality` is one of YouTube's file names: `mqdefault` (320 wide, 16:9), `hqdefault`, `maxresdefault`.
     static func youTubeThumbnail(for sourceURL: String?, quality: String) -> URL? {
         guard let id = PageExtractor.youTubeVideoID(sourceURL) else { return nil }
         return URL(string: "https://i.ytimg.com/vi/\(id)/\(quality).jpg")
     }
-
-    // MARK: - Sync
 
     func triggerSync(passphrase: String?) async throws -> SyncCycleReport {
         let report: SyncCycleReport = try await decode(
@@ -436,10 +398,6 @@ final class DaemonClient: ObservableObject {
         return report
     }
 
-    // MARK: - Transport
-
-    /// When the SSE stream is live, coalesce with the imminent daemon event into one status fetch
-    /// and one view reload instead of reloading twice per mutation.
     func didMutate() async {
         if eventStreamTask != nil && isConnected {
             scheduleRefresh()
@@ -523,7 +481,6 @@ final class DaemonClient: ObservableObject {
         return (data, http)
     }
 
-    /// Daemon errors arrive as `{"code": "...", "error": "..."}` or plain text.
     static func parseError(in data: Data) -> (code: String?, message: String) {
         if let envelope = try? Self.decoder.decode(ApiErrorBody.self, from: data),
             envelope.error != nil || envelope.code != nil

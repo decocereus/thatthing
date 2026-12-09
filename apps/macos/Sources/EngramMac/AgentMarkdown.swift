@@ -1,9 +1,6 @@
 import Foundation
 
-/// Builds the Markdown that "Copy for Agent" puts on the clipboard, shaped so it can be
-/// pasted into any chat and understood without further context.
 enum AgentMarkdown {
-    /// A short block for a search result: title, intent, source, and the matching snippet.
     static func block(for hit: SearchHit) -> String {
         var lines = header(for: hit)
         let excerpt = hit.snippet.isEmpty ? (hit.summary ?? "") : hit.snippet

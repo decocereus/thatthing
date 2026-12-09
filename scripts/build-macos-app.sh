@@ -19,7 +19,6 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/apps/macos/.build/release/EngramMac" "$APP_DIR/Contents/MacOS/EngramMac"
 cp "$ROOT_DIR/target/release/engram" "$APP_DIR/Contents/Resources/engram"
 chmod +x "$APP_DIR/Contents/MacOS/EngramMac" "$APP_DIR/Contents/Resources/engram"
-# Bundled typefaces (Geist, Bricolage Grotesque; SIL OFL). Typeface.swift registers them at launch.
 cp -R "$ROOT_DIR/apps/macos/Sources/EngramMac/Resources/Fonts" "$APP_DIR/Contents/Resources/Fonts"
 
 cat >"$APP_DIR/Contents/Info.plist" <<'PLIST'

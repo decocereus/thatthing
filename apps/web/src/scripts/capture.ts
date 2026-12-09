@@ -2,26 +2,19 @@ import { areas, looseIdeas } from "../domain/Areas.ts";
 import { guessArea } from "../domain/Filing.ts";
 import { onceVisible, prefersReducedMotion } from "./motion.ts";
 
-/** The thoughts the demo types, in turn. Each files under a different area. */
 export const demoThoughts = [
   "what if the credits run backwards",
   "new hook for the reel",
   "client wants the poster in red",
 ];
 
-// How long the demo, or a save, waits before its next move, in milliseconds.
 const pauses = {
-  // Empty panel, before the first letter.
   type: 520,
   letter: 52,
-  // The finished thought, before it is saved.
   save: 800,
-  // The save flying into the mark: .42s of flight, then the mark's gulp.
   close: 680,
   hideToast: 2100,
-  // Closed, before the demo opens with the next thought.
   loop: 3900,
-  // Closed after someone's own save, before it opens for another.
   reopen: 1600,
 };
 
@@ -32,14 +25,6 @@ const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className: strin
   return node;
 };
 
-/**
- * The capture panel, live. It types a thought, guesses where it goes, and
- * saves it into the mark, on a loop. Click into it and it is yours: type
- * anything, Enter saves, Escape closes.
- *
- * The page arrives with a finished thought in the open panel, which is also
- * what a browser with less motion keeps showing.
- */
 export const initCapture = (root: HTMLElement): void => {
   const find = <T extends Element>(selector: string) => root.querySelector<T>(selector)!;
   const panel = find<HTMLElement>(".panel");
@@ -56,27 +41,18 @@ export const initCapture = (root: HTMLElement): void => {
   const state = {
     isOpen: true,
     text: input.value,
-    // The demo is typing `text` a letter at a time.
     isTyping: false,
-    // The area a save is flying into, until the panel closes.
     savingTo: undefined as number | undefined,
-    // The demo runs the panel until someone uses it themselves.
     isDemo: true,
     demoIndex: 0,
-    // Goes up whenever the pending pauses stop mattering.
     run: 0,
-    // Letters typed and saves made. They turn the mark's ring.
     keys: 0,
     saves: 0,
-    // Each area's count, which a save adds one to.
     counts: areas.map((area) => area.saves),
   };
-  // What the footer and the end of the mirrored text show now, so a render
-  // only swaps them, and replays their animation, when they change.
   let shownLabel = label.textContent ?? "";
   let shownTail = "caret";
 
-  // Runs `next` after `ms`, unless the run it was planned in was cancelled.
   const later = (ms: number, next: () => void) => {
     const run = state.run;
     setTimeout(() => {
@@ -103,8 +79,6 @@ export const initCapture = (root: HTMLElement): void => {
       dot.classList.toggle("pl", !saving && state.keys > 0 && state.keys % 6 === index),
     );
 
-    // The input shows its own text only once a person is typing in it.
-    // Until then, and while a save flies off, a copy stands in for it.
     const mirrored = state.isDemo || saving;
     if (input.value !== state.text) input.value = state.text;
     input.classList.toggle("gh", mirrored);
@@ -135,14 +109,12 @@ export const initCapture = (root: HTMLElement): void => {
     dot.style.background = `var(--a${area})`;
     const text = element("span", "", "Saved to ");
     text.append(element("b", "", areas[area]?.name));
-    // The count ticks up as the toast lands.
     const number = element("span", "roll num");
     const was = element("span", "was", String(count - 1));
     was.setAttribute("aria-hidden", "true");
     number.append(was, element("span", "now", String(count)));
     toast.replaceChildren(dot, text, number);
     toast.classList.add("on");
-    // A toast is hidden by the save that showed it, not by an earlier one.
     const saves = state.saves;
     setTimeout(() => {
       if (saves === state.saves) toast.classList.remove("on");
@@ -183,7 +155,6 @@ export const initCapture = (root: HTMLElement): void => {
     later(pauses.type, startTyping);
   };
 
-  // A save in flight always lands, whoever started it.
   const close = () => {
     const area = state.savingTo ?? looseIdeas;
     state.isOpen = false;
@@ -205,14 +176,11 @@ export const initCapture = (root: HTMLElement): void => {
     setTimeout(close, pauses.close);
   }
 
-  // Someone uses the panel themselves, so the demo lets go of it.
   const takeOver = () => {
     if (!state.isDemo) return;
     state.isDemo = false;
-    // A save already on its way finishes, then the panel reopens for them.
     if (state.savingTo === undefined) {
       state.run++;
-      // A half-typed demo thought goes. A finished one is theirs to edit.
       if (state.isTyping) state.text = "";
       state.isTyping = false;
     }

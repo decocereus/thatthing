@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// A block of an agent's answer. Agents write Markdown; the answer view lays out each block
-/// with its own type, spacing and indent instead of flattening everything into one run of text.
 enum AnswerBlock: Equatable {
     case heading(level: Int, text: String)
     case paragraph(String)
@@ -14,13 +12,11 @@ enum AnswerBlock: Equatable {
 
 struct AnswerListItem: Equatable {
     let level: Int
-    /// "1." for ordered items, nil for bullets.
     let number: String?
     var text: String
 }
 
 enum AnswerParser {
-    /// Splits Markdown into blocks. An unclosed code fence (mid-stream) runs to the end.
     static func blocks(_ source: String) -> [AnswerBlock] {
         var out: [AnswerBlock] = []
         var paragraph: [String] = []
@@ -61,7 +57,6 @@ enum AnswerParser {
                     out.append(.code(language: open.language, text: open.lines.joined(separator: "\n")))
                     code = nil
                 } else {
-                    // Preserve raw tabs and leading whitespace verbatim inside fenced code.
                     code?.lines.append(raw)
                 }
                 i += 1
@@ -127,7 +122,6 @@ enum AnswerParser {
                 i += 1
                 continue
             }
-            // An indented line under a list item continues that item.
             if !items.isEmpty, line.hasPrefix("  ") {
                 items[items.count - 1].text += "\n" + trimmed
                 i += 1
@@ -142,8 +136,6 @@ enum AnswerParser {
         return out
     }
 
-    /// Splits a Markdown table row on unescaped `|`, with or without leading/trailing pipes,
-    /// turning `\|` inside a cell into a literal `|`.
     private static func parseTableRow(_ trimmed: String) -> [String]? {
         var cells: [String] = []
         var current = ""
@@ -188,8 +180,6 @@ enum AnswerParser {
     }
 }
 
-/// Inline Markdown (bold, italic, code, links) plus `[n]` citations as raised, clickable badges.
-/// A citation is a link to `engram-cite://n`; the answer view opens that save.
 enum AnswerInline {
     enum Family { case geist, bricolage }
     static let citeScheme = "engram-cite"
@@ -232,7 +222,6 @@ enum AnswerInline {
         return a
     }
 
-    /// `[3]` becomes `[ 3 ](engram-cite://3)`, outside inline code and not when it is already a link.
     private static func linkCitations(_ text: String) -> String {
         guard text.contains("[") else { return text }
         return text.split(separator: "`", omittingEmptySubsequences: false).enumerated().map { index, part in
@@ -244,7 +233,6 @@ enum AnswerInline {
     }
 }
 
-/// The answer laid out block by block, in primary text at a reading size.
 struct AnswerMarkdown: View, Equatable {
     let text: String
     static let size: CGFloat = 15
@@ -355,7 +343,6 @@ private struct ListRow: View {
     }
 }
 
-/// A fenced code block: language and Copy on a hairline header, code that scrolls sideways.
 private struct CodeBlock: View {
     let language: String?
     let code: String
@@ -406,7 +393,6 @@ private struct CodeBlock: View {
     }
 }
 
-/// A Markdown table: bold header, hairlines between rows, cells that wrap.
 private struct AnswerTable: View {
     let rows: [[String]]
 

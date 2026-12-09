@@ -2,14 +2,11 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// Where an attachment came from. Auto-grabbed context is cleared on dismiss unless the user
-/// actually authored a draft (typed a note or manually added another attachment).
 enum AttachmentOrigin: Equatable {
     case autoContext
     case user
 }
 
-/// A link or image riding along with the thought. The daemon takes one of each per capture.
 struct CaptureLinkCard: Equatable {
     var url: String
     var initialTitle: String? = nil
@@ -33,7 +30,6 @@ struct CaptureImageCard: Equatable {
     }
 }
 
-/// One draft in the capture panel. It outlives the panel: Esc hides the panel and keeps it.
 @MainActor
 final class CaptureModel: ObservableObject {
     enum View: Equatable {
@@ -50,7 +46,6 @@ final class CaptureModel: ObservableObject {
     @Published var view: View = .compose
     @Published var isSaving = false
     @Published var error: String?
-    /// Footer label on the right: "Filing under …", "Draft kept", "Saved to …".
     @Published var fileLabel: FileLabel = .unknown
     @Published var handoffChoice: HandoffTarget?
     @Published var handoffResult: String?
@@ -62,15 +57,11 @@ final class CaptureModel: ObservableObject {
     private var ocrTask: Task<String?, Never>?
     private var labelTask: Task<Void, Never>?
     private var classifyTask: Task<Void, Never>?
-    /// The daemon's guess for `classifiedInput`. Kept until the next answer so the label never flickers.
     private var classified: ClassifyPreviewResponse?
     private var classifiedInput: ClassifyInput?
     private(set) var highlightOrigin: AttachmentOrigin = .user
-    /// Set when the user explicitly removes an auto-attached item during a draft so reopening the
-    /// same draft doesn't re-attach context they dismissed.
     private var dismissedAutoContext = false
 
-    /// What the live guess is computed from. Requests go out only when it changes.
     private struct ClassifyInput: Equatable {
         var content: String
         var intent: String
@@ -87,9 +78,7 @@ final class CaptureModel: ObservableObject {
         }
     }
 
-    /// How long typing must pause before the daemon is asked again.
     private static let classifyDebounce: Duration = .milliseconds(120)
-    /// The daemon reads at most 16 KB of a preview, so there is no point sending more.
     private static let classifyMaxChars = 16_000
 
     init(client: DaemonClient) {
@@ -99,7 +88,6 @@ final class CaptureModel: ObservableObject {
     enum FileLabel: Equatable {
         case unknown
         case draftKept
-        /// `group` is an existing group of the area that the text names ("storytelling/hooks").
         case guess(slug: String, group: String?)
         case saved(slug: String)
 
@@ -117,8 +105,6 @@ final class CaptureModel: ObservableObject {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || link != nil || image != nil || highlight != nil
     }
 
-    /// True when the user actually authored part of this draft (typed text or explicitly added an
-    /// attachment), as opposed to context that was only auto-attached on panel open.
     var hasUserDraft: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || link?.origin == .user
@@ -128,11 +114,6 @@ final class CaptureModel: ObservableObject {
 
     var isEmpty: Bool { !hasContent }
 
-    // MARK: - Context
-
-    /// Prepares the draft when opening the capture panel. Stale auto-attached context from an
-    /// untouched previous opening is cleared before applying fresh context from the active app.
-    /// Returns true when a user-authored draft was preserved across openings.
     @discardableResult
     func prepareForOpen(with context: GrabbedContext?) -> Bool {
         if !hasUserDraft {
@@ -145,7 +126,6 @@ final class CaptureModel: ObservableObject {
         return hadDraft
     }
 
-    /// Adds what was grabbed from the frontmost app (`.autoContext`) or dropped by the user (`.user`).
     func apply(_ context: GrabbedContext, origin: AttachmentOrigin = .autoContext) {
         if origin == .autoContext, dismissedAutoContext {
             return
@@ -174,17 +154,13 @@ final class CaptureModel: ObservableObject {
         }
     }
 
-    // MARK: - Typing
-
     private func textChanged(old: String) {
         if text.count > old.count { mark.keystroke() }
-        // A URL followed by whitespace becomes a card, as in the prototype.
         if let range = text.range(of: #"(https?://\S+)\s$"#, options: .regularExpression) {
             let url = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
             text.removeSubrange(range)
             attachLink(url, title: nil)
         } else if link == nil || link?.origin == .autoContext, image == nil, text.count - old.count > 8, Self.isLoneURL(text) {
-            // A pasted link on its own.
             let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
             text = ""
             attachLink(url, title: nil)
@@ -198,8 +174,6 @@ final class CaptureModel: ObservableObject {
         return URL(string: t)?.host?.contains(".") == true
     }
 
-    /// Updates "Filing under …" right away from what is known, then asks the daemon once typing
-    /// pauses. A daemon answer replaces the local guess until the draft changes again.
     func refile() {
         guard view == .compose, !isSaving else { return }
         scheduleClassify()
@@ -213,8 +187,6 @@ final class CaptureModel: ObservableObject {
         if next != fileLabel { fileLabel = next }
     }
 
-    /// Asks `POST /api/classify/preview` about the current draft, debounced. Any earlier request
-    /// is cancelled. If the daemon can't be reached the local guess stays.
     private func scheduleClassify() {
         let input = classifyInput()
         guard input != classifiedInput || classified == nil else { return }
@@ -238,14 +210,11 @@ final class CaptureModel: ObservableObject {
         }
     }
 
-    /// The draft as the daemon will see it, without the image bytes.
     private func classifyInput() -> ClassifyInput {
         let thought = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let quote = highlight.map { "\n\n" + $0 } ?? ""
         let input: ClassifyInput
         if let image {
-            // Send the exact same `content`, `title`, and `ocrText` fields as `payload()` so the
-            // daemon runs identical OCR cleaning (20k char cap + heading strip) on preview and save.
             input = ClassifyInput(
                 content: thought.isEmpty ? "Screenshot" : thought, intent: thought,
                 title: Self.ocrTitle(from: image.ocrText),
@@ -269,22 +238,17 @@ final class CaptureModel: ObservableObject {
         return capped
     }
 
-    /// First readable line of OCR text, skipping blank lines and the `## Text in Image` heading
-    /// so preview and save match the daemon's `clean_ocr_text`.
     private static func ocrTitle(from raw: String?) -> String? {
         raw?.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty && $0 != "## Text in Image" }
     }
 
-    /// The daemon's group for the guessed area, if it found one the draft names.
     private func guessGroup() -> String? {
         guard let classified, classified.space != "inbox", classified.space == guessSpace() else { return nil }
         return classified.group
     }
 
-    /// The daemon's live guess when it has one. Otherwise the link preview's area, then the
-    /// typed words matched against area names and descriptions (works with the daemon down).
     func guessSpace() -> String? {
         if let classified {
             if classified.space != "inbox" { return classified.space }
@@ -317,8 +281,6 @@ final class CaptureModel: ObservableObject {
             }
         }
     }
-
-    // MARK: - Attachments
 
     func attachLink(
         _ url: String,
@@ -373,8 +335,6 @@ final class CaptureModel: ObservableObject {
         refile()
     }
 
-    /// Transfers ownership of an in-flight OCR task to the caller so saving before OCR completes
-    /// can attach the recognized text after the capture is created.
     func detachOCRTask() -> Task<String?, Never>? {
         guard image != nil, image?.ocrDone == false, let task = ocrTask else { return nil }
         ocrTask = nil
@@ -473,10 +433,6 @@ final class CaptureModel: ObservableObject {
         isSaving = false
     }
 
-    // MARK: - Save
-
-    /// Builds the request. The typed thought is the note; with a link or image it is also the
-    /// "why you saved it". Page text read from the browser is kept so paywalled pages survive.
     func payload() -> CaptureRequestPayload {
         let thought = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let image {
@@ -525,8 +481,6 @@ final class CaptureModel: ObservableObject {
     }
 }
 
-/// Drives the mark: a dot pulses and the ring turns per keystroke; on save it swallows a dot.
-/// Times are read by a TimelineView, so nothing re-renders while idle.
 @MainActor
 final class MarkAnimator: ObservableObject {
     @Published private(set) var rotationTarget: Double = 0
@@ -585,21 +539,18 @@ final class MarkAnimator: ObservableObject {
         }
     }
 
-    /// Ring angle: ease-out-expo over 500ms toward the target.
     func rotation(at t: Date) -> Double {
         let p = min(1, max(0, t.timeIntervalSince(rotationStart) / 0.5))
         let e = p >= 1 ? 1 : 1 - pow(2, -10 * p)
         return rotationFrom + (rotationTarget - rotationFrom) * e
     }
 
-    /// Dot scale: 1 → 1.55 → 1 over 260ms.
     func pulse(_ i: Int, at t: Date) -> CGFloat {
         let dt = t.timeIntervalSince(pulseStarts[i])
         guard dt >= 0, dt < 0.26 else { return 1 }
         return 1 + 0.55 * CGFloat(sin(.pi * dt / 0.26))
     }
 
-    /// Whole-mark scale on save: 1 → 1.14 → 1 over 300ms.
     func markScale(at t: Date) -> CGFloat {
         let dt = t.timeIntervalSince(gulpStart)
         guard dt >= 0, dt < 0.3 else { return 1 }

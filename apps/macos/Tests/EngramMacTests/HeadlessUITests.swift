@@ -60,8 +60,6 @@ final class HeadlessUITests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - Defensive Codable wrappers
-
     func testDefensiveDecodingHandlesMissingNullBlankFloatAndMistypedFields() throws {
         let noisyStatus = """
             {
@@ -121,8 +119,6 @@ final class HeadlessUITests: XCTestCase {
         XCTAssertTrue(harness.isEngramConnected)
         XCTAssertEqual(AgentCatalog.info(forBridgeID: "claude")?.slug, "claude-code")
     }
-
-    // MARK: - Mock-daemon URLProtocol tests (/api/v1, X-Next-Cursor, ApiErrorBody)
 
     @MainActor
     func testDaemonClientPaginationStructuredErrorsAndV1Paths() async throws {
@@ -195,8 +191,6 @@ final class HeadlessUITests: XCTestCase {
 
         XCTAssertTrue(seenPaths.allSatisfy { $0.hasPrefix("/api/v1/") }, "expected /api/v1/* calls, got \(seenPaths)")
     }
-
-    // MARK: - Headless SwiftUI view layout verification (no WindowServer Spaces / CGS SPIs)
 
     @MainActor
     private func verifyHeadlessLayout<V: View>(_ view: V, size: NSSize = NSSize(width: 960, height: 640)) {

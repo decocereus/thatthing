@@ -1,5 +1,3 @@
-//! Capture CRUD, search, enrichment, analysis, preview, and attachment routes.
-
 use super::{SearchParams, cursor_error, paginated_response, resolve_capture_on};
 use crate::state::{ApiError, ApiResult, DaemonState, SEARCH_EMBED_TIMEOUT};
 use axum::{

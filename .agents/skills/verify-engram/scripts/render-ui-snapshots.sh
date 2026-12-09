@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Renders 2x Retina offscreen PNG snapshots of key EngramMac SwiftUI surfaces
-# without opening any visible windows, switching Desktop Spaces, or touching ~/Engram.
-#
-# Usage:
-#   render-ui-snapshots.sh <output-dir> [--rebuild]
-
 if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
     echo "Usage: render-ui-snapshots.sh <output-dir> [--rebuild]" >&2
     exit 2

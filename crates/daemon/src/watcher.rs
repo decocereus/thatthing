@@ -1,5 +1,3 @@
-//! Live filesystem watcher for `<vault>/captures/` and `<vault>/profile.md`.
-
 use crate::state::DaemonState;
 use anyhow::Result;
 use engram_core::{VaultPaths, capture_write_lock, parse_capture_markdown};
@@ -8,7 +6,6 @@ use engram_protocol::DaemonEventKind;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// What reconciling a changed path did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PathChange {
     Ignored,
@@ -17,8 +14,6 @@ pub(crate) enum PathChange {
     Removed(Vec<String>),
 }
 
-/// Watch `<vault>/captures/` (and `<vault>/profile.md`), reconcile external edits through
-/// `state.store`'s pooled SQLite writer, then emit SSE events and queue embeddings.
 pub(crate) fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Result<()> {
     use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
 
@@ -100,9 +95,6 @@ pub(crate) fn sync_capture_batch_on(
         .unwrap_or_default()
 }
 
-/// Reconcile a debounced batch of filesystem paths. Existing paths are processed BEFORE missing
-/// paths so a rename (`old.md` -> `new.md`) updates `rel_path` in place instead of deleting the
-/// capture row and wiping its embeddings and activity (`RenamePreservesTelemetry`).
 pub(crate) fn sync_capture_batch(
     paths: &VaultPaths,
     idx: &BrainIndex,

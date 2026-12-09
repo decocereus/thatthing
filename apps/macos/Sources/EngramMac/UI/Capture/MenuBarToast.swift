@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// The small confirmation under the menu bar glyph after a save: "● Saved to Spring Film 143".
 @MainActor
 final class MenuBarToast {
     private var panel: NSPanel?
@@ -31,7 +30,6 @@ final class MenuBarToast {
             NSRect(x: right - size.width, y: visible.maxY - size.height - 2, width: size.width, height: size.height), display: false)
         panel.orderFrontRegardless()
         state.shown = true
-        // The count rolls up by one shortly after the toast lands.
         Task {
             try? await Task.sleep(for: .milliseconds(260))
             if let count { withAnimation(.timingCurve(0.19, 1, 0.22, 1, duration: 0.22)) { state.count = count } }

@@ -1,8 +1,5 @@
 import SwiftUI
 
-/// The Ask conversation: earlier exchanges from this session above the latest one, each with
-/// the question bubble, who answered, the answer laid out as Markdown with clickable `[n]`
-/// sources, and the sources as ruled rows. The latest turn ends with the hand-off row.
 struct AnswerView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
@@ -71,7 +68,6 @@ struct AnswerView: View {
     }
 }
 
-/// What one exchange shows, for the live turn and the ones above it.
 private struct Turn {
     let question: String
     let answer: String
@@ -174,7 +170,6 @@ private struct TurnView: View {
     }
 }
 
-/// "Answered by Claude Code", or a pulsing dot with what is happening while the answer streams.
 private struct Attribution: View {
     let turn: Turn
 
@@ -254,7 +249,6 @@ private struct SourceRow: View {
     }
 }
 
-/// "Start a thread with this" (.hand).
 private struct HandoffRow: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
@@ -285,7 +279,6 @@ private struct HandoffRow: View {
         .ringed(Palette.panel, radius: Radius.card)
     }
 
-    /// "the 1 save" or "the N saves", capped at the 20 the hand-off sends.
     private var savesPhrase: String {
         let n = min(model.sources.count, 20)
         return n == 1 ? "the 1 save" : "the \(n) saves"

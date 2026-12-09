@@ -6,7 +6,6 @@ enum ExtractionSource: String, Sendable {
     case appleScriptJS, accessibility, none
 }
 
-/// What the HUD read from the page or document open in the target app.
 struct ExtractedPageContext: Sendable, Equatable {
     var bodyMarkdown: String?
     var wordCount: Int = 0
@@ -14,20 +13,16 @@ struct ExtractedPageContext: Sendable, Equatable {
     var author: String?
     var thumbnailURL: String?
     var selectedText: String?
-    /// `video`, `tweet`, `article`, or `link`.
     var captureTypeHint: String?
     var source: ExtractionSource = .none
 
     static let empty = ExtractedPageContext()
 
-    /// Enough text to save in place of a server-side fetch.
     var hasRichBody: Bool {
         wordCount >= 40 || (bodyMarkdown?.count ?? 0) >= 200
     }
 }
 
-/// Reads the live page from the target app without a browser extension.
-///
 /// Tier A runs a script in the active tab through Apple Events. Browsers ship with that off
 /// ("Allow JavaScript from Apple Events"), so Tier B walks the Accessibility tree instead,
 /// which needs no browser setting.
@@ -44,7 +39,6 @@ enum PageExtractor {
         }
     }
 
-    /// Blocks for up to a couple of seconds. Call off the main thread.
     static func extractBlocking(pid: pid_t, bundleID: String?, url: String?) -> ExtractedPageContext {
         let webURL = url.flatMap(normalizedWebURL)
         if let bundleID, let webURL, let page = JavaScriptTier.run(bundleID: bundleID, url: webURL) {
@@ -56,7 +50,6 @@ enum PageExtractor {
         return .empty
     }
 
-    /// Caps the body, counts words, and fills in what the URL alone can tell.
     static func finalize(_ raw: ExtractedPageContext, url: String?) -> ExtractedPageContext {
         var page = raw
         if var body = page.bodyMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty {
@@ -89,8 +82,6 @@ enum PageExtractor {
         }
         return page
     }
-
-    // MARK: - URL helpers
 
     static func normalizedWebURL(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -132,7 +123,6 @@ enum PageExtractor {
         return host == "x.com" || host == "twitter.com"
     }
 
-    /// The account in `x.com/<handle>/status/...` or `x.com/<handle>/article/...`.
     static func xHandle(_ url: String?) -> String? {
         guard isXURL(url), let url, let comps = URLComponents(string: url) else { return nil }
         let path = comps.path.split(separator: "/").map(String.init)
@@ -140,7 +130,6 @@ enum PageExtractor {
         return path[0]
     }
 
-    /// Whether two web URLs point to the same page (ignoring scheme, `www.`, trailing slash, and fragment).
     static func samePageURL(_ lhs: String, _ rhs: String) -> Bool {
         guard let a = pageKey(lhs), let b = pageKey(rhs) else { return false }
         return a == b
@@ -155,16 +144,12 @@ enum PageExtractor {
         return "\(h)\(path)\(query)"
     }
 
-    // MARK: - Text helpers
-
-    /// Words that contain at least one letter or digit, so `#` and `-` markers don't count.
     static func wordCount(_ text: String) -> Int {
         text.split(whereSeparator: \.isWhitespace)
             .filter { $0.contains { $0.isLetter || $0.isNumber } }
             .count
     }
 
-    /// An AppleScript string literal, quotes included.
     static func appleScriptStringLiteral(_ text: String) -> String {
         let escaped =
             text
@@ -179,20 +164,15 @@ enum PageExtractor {
     }
 }
 
-// MARK: - Tier A: JavaScript in the active tab
-
 private enum JavaScriptTier {
     enum Dialect {
-        /// Chromium-based: `execute <tab> javascript "..."`.
         case chromium
-        /// Safari and Orion: `do JavaScript "..." in <document>`.
         case webKit
         case unsupported
     }
 
     private static let lock = NSLock()
     private static var dialects: [String: Dialect] = [:]
-    /// Browsers that refused recently, so the next capture skips straight to Tier B.
     private static var refusedUntil: [String: Date] = [:]
     private static let refusalBackoff: TimeInterval = 120
     private static let timeout: TimeInterval = 2.5
@@ -237,7 +217,6 @@ private enum JavaScriptTier {
             let payload = try? JSONDecoder().decode(Payload.self, from: data)
         else { return nil }
 
-        // The user may have switched tabs since the HUD opened. Don't save another page's text.
         if let href = payload.href, !PageExtractor.samePageURL(href, url) {
             return nil
         }
@@ -267,7 +246,6 @@ private enum JavaScriptTier {
     }
 
     /// Runs AppleScript in a child `osascript`, since `NSAppleScript` is main-thread only.
-    /// Returns stdout, or nil on a non-zero exit or timeout.
     private static func runOSAScript(_ source: String) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -300,7 +278,6 @@ private enum JavaScriptTier {
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Self-contained; returns `JSON.stringify` of the fields `Payload` decodes.
     private static let script = #"""
         (function(){
         var d=document,loc=location,host=loc.hostname.replace(/^(www|m|mobile)\./,'');
@@ -360,8 +337,6 @@ private enum JavaScriptTier {
         """#
 }
 
-// MARK: - Tier B: Accessibility tree
-
 private enum AccessibilityTier {
     static let nodeBudget = 2_800
     static let walkDeadline: TimeInterval = 0.3
@@ -413,7 +388,6 @@ private enum AccessibilityTier {
     }
 
     private static func extractWeb(webArea: AXUIElement, windowTitle: String?, url: String?) -> ExtractedPageContext? {
-        // Skip a web area showing another page than the one captured.
         if let url, let areaURL = AX.urlString(webArea, "AXURL"),
             areaURL.hasPrefix("http"), !PageExtractor.samePageURL(areaURL, url)
         {
@@ -467,7 +441,6 @@ private enum AccessibilityTier {
         )
     }
 
-    /// Notes, TextEdit, Xcode: a text area holds the whole document. Otherwise walk the main scroll area.
     private static func extractNative(targets: ContentTargets, windowTitle: String?) -> ExtractedPageContext? {
         if let text = targets.textAreaValue, PageExtractor.wordCount(text) >= 5 {
             return ExtractedPageContext(bodyMarkdown: text, title: windowTitle, source: .accessibility)
@@ -482,7 +455,6 @@ private enum AccessibilityTier {
     }
 }
 
-/// The content-bearing elements of a window: its largest web area, text area, and scroll area.
 private struct ContentTargets {
     var webArea: AXUIElement?
     var webAreaIsEmpty = true
@@ -535,7 +507,6 @@ private struct ContentTargets {
     }
 }
 
-/// One AX element's attributes, fetched in a single IPC round trip.
 private struct AXNode {
     var role = ""
     var subrole = ""
@@ -583,7 +554,6 @@ private struct AXNode {
         "AXLandmarkContentInfo", "AXLandmarkSearch",
     ]
 
-    /// Navigation, toolbars, and controls: never page content.
     static func isChrome(_ node: AXNode) -> Bool {
         skippedRoles.contains(node.role) || skippedSubroles.contains(node.subrole)
     }
@@ -601,7 +571,6 @@ private struct AXNode {
     }
 }
 
-/// Builds reading-order Markdown from an AX subtree within a node budget and a deadline.
 private final class MarkdownWalker {
     private var budget: Int
     private let deadline: UInt64
@@ -617,7 +586,6 @@ private final class MarkdownWalker {
         self.xHandle = xHandle?.lowercased()
     }
 
-    /// Blocks separated by blank lines; consecutive list items stay a tight list.
     var markdown: String {
         var out = ""
         for (index, line) in lines.enumerated() {
@@ -629,7 +597,6 @@ private final class MarkdownWalker {
         return out
     }
 
-    /// Clears the output but keeps spending the same budget and deadline.
     func reset() {
         lines = []
         headingCount = 0
@@ -639,14 +606,12 @@ private final class MarkdownWalker {
         budget <= 0 || DispatchTime.now().uptimeNanoseconds >= deadline
     }
 
-    /// nil once the budget or deadline runs out, which unwinds every caller.
     private func fetch(_ element: AXUIElement) -> AXNode? {
         guard !isExhausted else { return nil }
         budget -= 1
         return AXNode.fetch(element)
     }
 
-    /// The first main landmark or article, breadth first.
     func findPreferredRoot(in root: AXUIElement) -> AXUIElement? {
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var index = 0
@@ -709,7 +674,6 @@ private final class MarkdownWalker {
         emit(inline.take())
     }
 
-    /// On an X status page, keeps only the posts by the account in the URL.
     private func walkPost(_ node: AXNode) {
         let before = lines.count
         walkChildren(of: node)
@@ -752,7 +716,6 @@ private final class MarkdownWalker {
         emit(deepText(of: node, depth: 0), prefix: "- ")
     }
 
-    /// A link's text when it holds only text, nil when it wraps headings or blocks.
     private func inlineText(of node: AXNode, depth: Int) -> String? {
         var run = InlineRun()
         for child in node.children {
@@ -773,7 +736,6 @@ private final class MarkdownWalker {
         return text.isEmpty ? PageExtractor.nonEmpty(node.title ?? node.detail) : text
     }
 
-    /// All text under a node on one line, for headings and list items.
     private func deepText(of node: AXNode, depth: Int) -> String {
         var run = InlineRun()
         collectText(node, depth: depth, into: &run)
@@ -826,7 +788,6 @@ private final class MarkdownWalker {
         if Self.noise.contains(lower) { return true }
         guard isX else { return false }
         if Self.xNoise.contains(lower) { return true }
-        // Engagement counts (`1.2K`, `340`), relative times (`2h`), and labels like `12 Likes`.
         if lower.range(of: #"^[\d.,]+[kmb]?$"#, options: .regularExpression) != nil { return true }
         if lower.range(of: #"^\d+[smhd]$"#, options: .regularExpression) != nil { return true }
         if lower.range(
@@ -860,7 +821,6 @@ private struct InlineRun {
     }
 }
 
-/// Single-attribute AX reads.
 private enum AX {
     static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         var ref: CFTypeRef?

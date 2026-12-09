@@ -37,8 +37,6 @@ async fn start_daemon(vault: &Path, http: &reqwest::Client) -> (DaemonGuard, Str
     start_daemon_with_env(vault, http, &[]).await
 }
 
-/// Start a daemon on a free port and wait for `GET /api/health`. Real Decisions API keys are
-/// never forwarded and the secret store defaults to `none` unless overridden in `env`.
 async fn start_daemon_with_env(
     vault: &Path,
     http: &reqwest::Client,
@@ -65,16 +63,15 @@ async fn start_daemon_with_env(
     let guard = DaemonGuard { child };
 
     for _ in 0..50 {
-        if let Ok(resp) = http.get(format!("{base}/api/health")).send().await {
-            if resp.status().is_success()
-                && resp
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .is_some_and(|b| b["ok"] == true)
-            {
-                return (guard, base);
-            }
+        if let Ok(resp) = http.get(format!("{base}/api/health")).send().await
+            && resp.status().is_success()
+            && resp
+                .json::<Value>()
+                .await
+                .ok()
+                .is_some_and(|b| b["ok"] == true)
+        {
+            return (guard, base);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -149,7 +146,6 @@ async fn live_daemon_e2e_http_and_mcp() {
     let http = http_client(10);
     let (_guard, base) = start_daemon(vault.path(), &http).await;
 
-    // Status & scan
     let status = get_ok(&http, format!("{base}/api/status")).await;
     assert_eq!(
         (&status["capture_count"], &status["pinned_count"]),
@@ -175,7 +171,6 @@ async fn live_daemon_e2e_http_and_mcp() {
             && opencode["mcps"].is_array()
     );
 
-    // Spaces CRUD
     let created_spaces = post_ok(
         &http,
         format!("{base}/api/spaces"),
@@ -206,7 +201,6 @@ async fn live_daemon_e2e_http_and_mcp() {
             .any(|s| s["slug"] == "typography-lab")
     );
 
-    // Preview & article capture + URL dedup
     let preview = post_ok(
         &http,
         format!("{base}/api/preview"),
@@ -254,7 +248,6 @@ async fn live_daemon_e2e_http_and_mcp() {
     .await;
     assert_eq!(dup_preview["already_saved_id"], article_id.as_str());
 
-    // Base64 PNG screenshot + attachment serving
     let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let shot = post_ok(
         &http,
@@ -299,7 +292,6 @@ async fn live_daemon_e2e_http_and_mcp() {
         &[0x89, b'P', b'N', b'G']
     );
 
-    // GET, PATCH, archive/restore, typo search
     assert_eq!(
         get_ok(&http, format!("{base}/api/captures/{article_id}")).await["frontmatter"]["id"],
         article_id.as_str()
@@ -363,7 +355,6 @@ async fn live_daemon_e2e_http_and_mcp() {
         (&json!(article_id), &json!(true))
     );
 
-    // Streamable HTTP MCP: initialize, tools/list, brain_search, brain_recent
     let init_resp = http
         .post(format!("{base}/mcp"))
         .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }))
@@ -413,7 +404,6 @@ async fn live_daemon_e2e_http_and_mcp() {
         (2, Some(article_id.as_str()))
     );
 
-    // Delete & verify cleanup
     for id in [&article_id, &shot_id] {
         let del = delete_ok(&http, format!("{base}/api/captures/{id}")).await;
         assert_eq!((&del["deleted"], &del["id"]), (&json!(true), &json!(id)));
@@ -512,7 +502,6 @@ async fn live_daemon_async_capture_saves_instantly_and_enriches_in_background() 
             .all(|h| h["enrichment_status"] == "pending")
     );
 
-    // Edit while enrichment is in flight; mid-flight user edits must survive.
     let patched = patch_ok(&http, format!("{base}/api/captures/{edited_id}"), json!({
         "title": "My pacing reference", "intent": "cite in the pacing essay", "pinned": true, "tags": ["essay"]
     })).await;
@@ -601,7 +590,6 @@ async fn live_daemon_async_capture_saves_instantly_and_enriches_in_background() 
         )
     );
 
-    // Sync capture waits for enrichment and omits enrichment_status.
     let started = Instant::now();
     let sync_saved = post_ok(
         &http,
@@ -770,7 +758,6 @@ async fn live_daemon_streams_vault_changes_over_sse() {
         .await;
     events.drain_until_quiet(QUIET).await;
 
-    // External file edits/deletes reach SSE through the watcher.
     let file = vault.path().join("captures/01OUTSIDE-note.md");
     std::fs::write(&file, "---\nid: 01OUTSIDE\ntype: note\ntitle: Written elsewhere\ncaptured_at: 2025-01-01T00:00:00Z\nspace: inbox\nintent: from another process\n---\n\nnotes about kerning").unwrap();
     events
@@ -867,7 +854,6 @@ async fn live_daemon_semantic_hybrid_search_over_http_and_mcp() {
         assert_eq!(mcp["results"], json!([]));
     }
 
-    // Editing refreshes the capture's vector in the background.
     patch_ok(
         &http,
         format!("{base}/api/captures/{}", ids[3]),
@@ -1049,7 +1035,6 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
         (200, &json!("authenticated"))
     );
 
-    // Ask (sources + linked neighbor + streamed delta) and T3 Code handoff
     let neighbor = post_ok(
         &http,
         format!("{base}/api/capture"),
@@ -1105,7 +1090,6 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
         "t3code://thread/thr_live"
     );
 
-    // In-app sync onboarding against a real sync server + Keychain token isolation
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sync_base = format!("http://{}", listener.local_addr().unwrap());
     let server_state =
@@ -1207,7 +1191,6 @@ async fn live_stdio_mcp_emits_agent_read_and_space_sse_events() {
         .expect_next("connected", None, Duration::from_secs(5))
         .await;
 
-    // Stdio MCP discovers daemon via <vault>/.engram/daemon.url and notifies it on reads and space CRUD.
     run_stdio_mcp(vault.path(), &[
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1.0"}}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "brain_get", "arguments": {"id": id}}}),

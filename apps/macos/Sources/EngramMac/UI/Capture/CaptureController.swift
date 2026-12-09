@@ -2,13 +2,11 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-/// A borderless panel that takes keys without activating Engram, so the app you were in stays in front.
 final class CapturePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
 
-/// Opens, drives and closes the capture panel. The draft (CaptureModel) outlives each opening.
 @MainActor
 final class CaptureController {
     private let app: AppModel
@@ -22,7 +20,6 @@ final class CaptureController {
     private var isSuspended = false
     private var saveGeneration = 0
 
-    /// Shows the menu bar confirmation. Set by the app delegate.
     var confirm: (_ message: String, _ area: String?, _ count: Int?, _ tint: Color) -> Void = { _, _, _, _ in }
 
     init(app: AppModel) {
@@ -71,8 +68,6 @@ final class CaptureController {
         ensureKeyFocus(panel)
     }
 
-    /// Esc or click-away: the panel leaves. User-authored drafts stay; untouched auto-attached
-    /// context is cleared so the next opening reflects whatever app or tab you are on then.
     func hide(restoreApp: Bool = true) {
         guard let panel, presentation.shown else { return }
         presentation.shown = false
@@ -94,8 +89,6 @@ final class CaptureController {
         }
     }
 
-    // MARK: - Save
-
     func save(ask: Bool) {
         guard model.view == .compose, !model.isSaving else { return }
         guard model.hasContent else {
@@ -111,12 +104,9 @@ final class CaptureController {
         let tint = Palette.area(guess)
         if let guess { model.fileLabel = .saved(slug: guess) }
 
-        // If screenshot OCR is still running when the user hits Enter, detach the recognition task
-        // so `clearDraft()` doesn't cancel it and attach the text via PATCH once the capture saves.
         let pendingOCR = model.detachOCRTask()
         let request = Task { try await client.submitCapture(model.payload()) }
 
-        // Gather: wipe the text and fly a dot from where it ends into the mark.
         let from = flyOrigin()
         let to = CGPoint(x: 16 + CaptureMetrics.markSize / 2, y: 14 + CaptureMetrics.markSize / 2)
         let duration = 0.3 + min(0.18, abs(from.x - to.x) * 0.5 / 1000)
@@ -160,7 +150,6 @@ final class CaptureController {
         }
     }
 
-    /// Where the typed text ends, in panel coordinates: the dot starts there.
     private func flyOrigin() -> CGPoint {
         let fieldWidth = CaptureMetrics.width - CaptureMetrics.textInset - 16
         if !model.text.isEmpty {
@@ -171,8 +160,6 @@ final class CaptureController {
         }
         return CGPoint(x: CaptureMetrics.textInset + 22, y: 14 + 30 + 13 + 22)
     }
-
-    // MARK: - Hand-off after save
 
     func choose(_ target: HandoffTarget) {
         guard case .ask(_, let id) = model.view, model.handoffChoice == nil else { return }
@@ -203,8 +190,6 @@ final class CaptureController {
             }
         }
     }
-
-    // MARK: - Window
 
     private func makePanel() -> CapturePanel {
         let panel = CapturePanel(
@@ -238,7 +223,6 @@ final class CaptureController {
         return NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
     }
 
-    /// Centred, with the panel's top about a fifth of the way down the screen.
     private func frame(on screen: NSScreen?) -> NSRect {
         let size = NSSize(width: CaptureMetrics.width + CaptureMetrics.margin * 2, height: 440)
         guard let visible = screen?.visibleFrame else { return NSRect(origin: .zero, size: size) }
@@ -256,8 +240,6 @@ final class CaptureController {
             panel.makeKeyAndOrderFront(nil)
         }
     }
-
-    // MARK: - Keys
 
     private func installMonitors(for panel: CapturePanel) {
         removeMonitors()
@@ -309,7 +291,6 @@ final class CaptureController {
             model.removeLastAttachment()
             return true
         case kVK_ANSI_V where flags == .command:
-            // Explicit user paste (⌘V): attach a clipboard image when no text is on the pasteboard.
             // swiftlint:disable:next no_direct_pasteboard_in_ui
             if NSPasteboard.general.string(forType: .string) == nil, let png = ContextGrabber.clipboardImagePNG() {
                 model.attachImage(png, source: "Pasted image")
@@ -324,9 +305,6 @@ final class CaptureController {
         }
     }
 
-    // MARK: - Screenshot
-
-    /// ⌘⇧S: hides the panel, runs the system's region capture, and attaches the result.
     private func takeScreenshot() {
         guard let panel else { return }
         isSuspended = true

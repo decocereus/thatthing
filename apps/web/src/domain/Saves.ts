@@ -1,14 +1,9 @@
-// The sample saves in the app window. The same few thoughts turn up across
-// the page, so it reads as one person's brain.
-
-/** What a save is. Each kind has an icon of the same name. */
 type SaveKind = "note" | "voice" | "article";
 
 interface RecentSave {
   readonly kind: SaveKind;
   readonly title: string;
   readonly area: string;
-  // What happened to it since, and whether an agent did it.
   readonly status: string;
   readonly byAgent: boolean;
   readonly time: string;
@@ -69,7 +64,6 @@ interface Article {
   readonly area: string;
 }
 
-/** The first one is open in the detail pane. */
 export const articles: ReadonlyArray<Article> = [
   {
     title: "Storytelling in thirty seconds",

@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Brain: a partial-3D point cloud. No free rotation: the view only drifts a little and
-/// leans with the pointer. Click or pinch an area to go in; Esc steps back one level.
 struct BrainView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -69,8 +67,6 @@ struct BrainView: View {
         .onChange(of: client.revision) { scene.reload() }
     }
 
-    // MARK: - Drawing
-
     private func draw(_ ctx: inout GraphicsContext, size: CGSize, now: Date) {
         guard let g = scene.graph else { return }
         let proj = scene.step(size: size, at: now)
@@ -78,7 +74,6 @@ struct BrainView: View {
         let captures = scene.captures
         let areas = scene.areas
         let n = max(8, g.totalCaptures)
-        // Dots are big while the brain is young and shrink as it fills in.
         let growth = min(1, log(Double(n) / 8) / log(2000.0 / 8))
         let baseR = max(1.3, 4.4 - growth * 3.2)
         let hoverArea = scene.hoveredArea
@@ -90,8 +85,6 @@ struct BrainView: View {
         for node in g.nodes {
             placed[node.id] = proj.project(node.x, node.y, node.z)
         }
-        // Include cross-area anchors in `placed` (clamped to the canvas edge) so zoomed-in
-        // cross-area edges actually render to their edge anchor instead of being skipped.
         let anchorInset: CGFloat = 40
         var anchorPositions: [(CrossAreaAnchor, CGPoint)] = []
         anchorPositions.reserveCapacity(g.crossAreaAnchors.count)
@@ -105,12 +98,10 @@ struct BrainView: View {
             placed["space:\(anchor.space)"] = (clamped, p.1, p.2)
         }
 
-        // Links: thin hairlines; across areas a little stronger.
         let nodeArea = scene.nodeArea
         for edge in g.edges {
             guard let a = placed[edge.source], let b = placed[edge.target] else { continue }
             let betweenAreas = edge.source.hasPrefix("space:") && edge.target.hasPrefix("space:")
-            // At rest only area-to-area links show. Links between saves appear for what is hovered.
             let touchesHover =
                 scene.hoveredNode.map { $0 == edge.source || $0 == edge.target } ?? false
                 || hoverArea.map { nodeArea[edge.source] == $0 || nodeArea[edge.target] == $0 } ?? false
@@ -124,7 +115,6 @@ struct BrainView: View {
             ctx.stroke(path, with: .color(Palette.text.opacity(opacity * alpha)), lineWidth: 1)
         }
 
-        // Group outlines inside an area.
         for group in areas where group.kind == "group" {
             guard let p = placed[group.id] else { continue }
             let r = CGFloat(proj.radius * proj.camZoom) * CGFloat(0.12 + 0.18 * sqrt(min(1, Double(group.itemCount) / 60))) * p.1
@@ -134,7 +124,6 @@ struct BrainView: View {
                 with: .color(Palette.text.opacity((on ? 0.3 : 0.16) * alpha)), lineWidth: 1)
         }
 
-        // Dots, far to near.
         let sorted = captures.sorted { (placed[$0.id]?.2 ?? 0) > (placed[$1.id]?.2 ?? 0) }
         for node in sorted {
             guard let p = placed[node.id] else { continue }
@@ -159,7 +148,6 @@ struct BrainView: View {
                     Path(ellipseIn: CGRect(x: p.0.x - rr, y: p.0.y - rr, width: rr * 2, height: rr * 2)),
                     with: .color(Palette.accent.opacity(0.45 * alpha)), lineWidth: 1)
             }
-            // A new save lands with a ripple in its area's colour.
             if since < 0.9, !Motion.reduceMotion {
                 let q = since / 0.76
                 let rr = 7 + 35 * CGFloat(1 - pow(1 - q, 3))
@@ -170,7 +158,6 @@ struct BrainView: View {
             points[node.id] = (p.0, r)
         }
 
-        // Area and group labels: "Video Editing  6".
         var labels: [String: CGRect] = [:]
         for area in areas {
             guard let p = placed[area.id] else { continue }
@@ -198,7 +185,6 @@ struct BrainView: View {
             labels[area.id] = rect
         }
 
-        // Areas linked from outside, pinned to the edge they lie toward.
         for (anchor, clamped) in anchorPositions {
             let text = ctx.resolve(Text("\(anchor.label) \u{2197}").font(Typeface.geist(11.5, weight: 500)).foregroundColor(Palette.text3))
             var a = ctx
@@ -208,8 +194,6 @@ struct BrainView: View {
 
         scene.store(projected: points, labels: labels)
     }
-
-    // MARK: - Overlays
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
@@ -251,7 +235,6 @@ struct BrainView: View {
         .padding(.top, 13)
     }
 
-    /// The area shown, when it is one auto-grouping works on (any area but Inbox).
     private var organizableSpace: String? {
         guard let root = scene.graph?.root, root.hasPrefix("space:") else { return nil }
         let slug = String(root.dropFirst("space:".count))
@@ -275,7 +258,6 @@ struct BrainView: View {
                     let saves = "\(result.capturesAssigned) \(result.capturesAssigned == 1 ? "save" : "saves")"
                     app.show("Organized \(saves) into \(groups) \(groups == 1 ? "group" : "groups")", dot: Palette.ok)
                 }
-                // `autoGroup` bumps `client.revision`, which reloads the graph.
             } catch {
                 app.show("Couldn't organize. \(error.localizedDescription)")
             }
@@ -312,7 +294,6 @@ struct BrainView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The card for the hovered dot or area (.pop).
     private func popover(in size: CGSize) -> AnyView? {
         if let id = scene.hoveredNode, let node = scene.nodesByID[id], let p = scene.projected[id] {
             return AnyView(NodeCard(node: node, app: app).position(cardPosition(near: p.point, in: size, width: 220, height: 110)))
@@ -331,8 +312,6 @@ struct BrainView: View {
         let y = min(size.height - height / 2 - 40, max(height / 2 + 40, p.y + height / 2 + 8))
         return CGPoint(x: x, y: y)
     }
-
-    // MARK: - Input
 
     private func click(at p: CGPoint) {
         let hit = scene.hit(p)

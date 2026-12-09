@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// The design's line icons: 16-unit SVG paths stroked at 1.4 with round caps,
-/// copied from `P` in docs/design/explorations/kit/kit.js.
 enum Icon: String {
     case note, article, video, image, up, link, edit, chev, plus, settings, library, grip, right, left, check, close, arrowUpRight, globe
 
@@ -47,7 +45,6 @@ struct IconView: View {
     }
 }
 
-/// A tiny SVG path parser: M L H V C A Z, absolute and relative. Arcs are flattened.
 struct SVGPathShape: Shape {
     let d: String
     var viewBox: CGFloat = 16

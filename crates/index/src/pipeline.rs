@@ -1,6 +1,3 @@
-//! Shared capture pipeline (enrich → classify → write → index) used by the CLI,
-//! the daemon HTTP API and the MCP server.
-
 use crate::classifier::{Classification, ClassifyInput, LocalClassifier};
 use crate::decisions::{
     DecisionCandidateNeighbor, DecisionEngine, DecisionImage, DecisionInput, DecisionOutcome,
@@ -26,7 +23,6 @@ use engram_protocol::{
 use std::fmt;
 use std::time::Duration;
 
-/// Typed errors for space creation and deletion so HTTP and MCP layers share one implementation.
 #[derive(Debug)]
 pub enum SpaceError {
     Invalid(String),
@@ -52,7 +48,6 @@ impl From<anyhow::Error> for SpaceError {
     }
 }
 
-/// Create a new space in `engram.toml` under `config.lock`.
 pub fn create_space(
     paths: &VaultPaths,
     name: &str,
@@ -90,9 +85,6 @@ pub fn create_space(
     Ok((created, cfg.spaces))
 }
 
-/// Delete a space from `engram.toml` (saving config BEFORE scanning/moving captures so concurrent
-/// enrichment/Decisions workers cannot file new items into the deleted space) and reassign its
-/// captures to `inbox` with `group = None`, updating SQLite incrementally.
 pub fn delete_space(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -109,8 +101,6 @@ pub fn delete_space(
     let existed = cfg.spaces.iter().any(|s| s.slug == slug);
     if existed {
         cfg.spaces.retain(|s| s.slug != slug);
-        // Persist removal first so any concurrent enrichment reloading engram.toml under its
-        // capture lock sees `slug` is gone before we sweep existing captures.
         save_config(paths, &cfg)?;
     }
 
@@ -139,12 +129,10 @@ pub fn delete_space(
     Ok((moved_ids, cfg.spaces))
 }
 
-/// `enrichment_status` values.
 pub const ENRICHMENT_PENDING: &str = "pending";
 pub const ENRICHMENT_DONE: &str = "done";
 pub const ENRICHMENT_FAILED: &str = "failed";
 
-/// Upper bound on one background enrichment (YouTube makes several requests).
 const BACKGROUND_ENRICH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct CaptureOutcome {
@@ -152,7 +140,6 @@ pub struct CaptureOutcome {
     pub runner_up_space: Option<String>,
 }
 
-/// The link a capture request points at: `source_url`, else the first URL in `content`.
 fn request_url(req: &CaptureRequest) -> Option<String> {
     req.source_url
         .clone()
@@ -160,7 +147,6 @@ fn request_url(req: &CaptureRequest) -> Option<String> {
         .or_else(|| extract_url_from_content(&req.content))
 }
 
-/// The URL that saving `req` would enrich, or `None` when no network enrichment applies.
 pub fn enrichment_target(req: &CaptureRequest) -> Option<String> {
     if req.skip_enrich {
         return None;
@@ -170,7 +156,6 @@ pub fn enrichment_target(req: &CaptureRequest) -> Option<String> {
     (!matches!(ctype, CaptureType::Screenshot)).then_some(url)
 }
 
-/// Text the classifier reads: the content plus any cleaned OCR text from an attached image.
 pub fn classification_content(req: &CaptureRequest) -> String {
     match req.ocr_text.as_deref().and_then(clean_ocr_text) {
         Some(ocr) => format!("{}\n\n{ocr}", req.content),
@@ -178,7 +163,6 @@ pub fn classification_content(req: &CaptureRequest) -> String {
     }
 }
 
-/// Capture type implied by the request before any network enrichment.
 pub fn initial_capture_type(req: &CaptureRequest, url: Option<&str>) -> CaptureType {
     if let Some(t) = &req.capture_type {
         return t.clone();
@@ -210,24 +194,21 @@ fn is_noisy_title(title: &str, url: &str) -> bool {
         || t.ends_with(" on X")
 }
 
-/// Merge enrichment results into a not-yet-saved capture request.
 pub fn apply_enrichment_to_request(req: &mut CaptureRequest, url: &str, enriched: EnrichedContent) {
     if req
         .source_url
         .as_deref()
         .is_none_or(|s| s.trim().is_empty())
     {
-        // Keep the link even if the body is replaced below.
         req.source_url = Some(url.to_string());
     }
-    if let Some(t) = enriched.title {
-        if req
+    if let Some(t) = enriched.title
+        && req
             .title
             .as_deref()
             .is_none_or(|existing| is_noisy_title(existing, url))
-        {
-            req.title = Some(t);
-        }
+    {
+        req.title = Some(t);
     }
     if req.author.is_none() {
         req.author = enriched.author;
@@ -254,8 +235,6 @@ pub fn apply_enrichment_to_request(req: &mut CaptureRequest, url: &str, enriched
     }
 }
 
-/// Run the full capture pipeline and index the result.
-///
 /// Opens its own index connection after the network work so the future stays `Send`.
 pub async fn capture_with_enrichment(
     paths: &VaultPaths,
@@ -322,11 +301,6 @@ async fn prepare_capture_with_enrichment(
     (req, space, runner_up_space, auto_tags, confidence)
 }
 
-/// Save a capture without any network work: local classification, write, index.
-///
-/// When the request has a link to enrich, the capture is saved with
-/// `enrichment_status: pending` and the caller is expected to run
-/// [`enrich_capture_by_id`] for it in the background.
 pub fn capture_without_enrichment(
     paths: &VaultPaths,
     cfg: &EngramConfig,
@@ -413,9 +387,6 @@ fn finish_capture_write(
     })
 }
 
-/// If the caller did not specify a group and the resolved space already has a group whose name
-/// appears in the capture's intent, title, or content, file directly into that group so save
-/// matches `/api/classify/preview`.
 fn resolve_auto_group(idx: &BrainIndex, req: &mut CaptureRequest, space: &str) {
     if req.group.as_deref().is_some_and(|g| !g.trim().is_empty()) || space == "inbox" {
         return;
@@ -437,23 +408,20 @@ fn resolve_auto_group(idx: &BrainIndex, req: &mut CaptureRequest, space: &str) {
     }
 }
 
-/// O(1) lookup via the SQLite `rel_path` index, falling back to disk scan on miss.
 pub(crate) fn read_capture_indexed(
     paths: &VaultPaths,
     index: &BrainIndex,
     id: &str,
 ) -> Result<Option<CaptureItem>> {
-    if let Some(rel) = index.rel_path_for_id(id)? {
-        if let Some(item) = read_capture_at(paths, &rel)? {
-            if item.frontmatter.id == id {
-                return Ok(Some(item));
-            }
-        }
+    if let Some(rel) = index.rel_path_for_id(id)?
+        && let Some(item) = read_capture_at(paths, &rel)?
+        && item.frontmatter.id == id
+    {
+        return Ok(Some(item));
     }
     read_capture_by_id(paths, id)
 }
 
-/// Validated, target-resolved capture edit ready to apply under a capture write lock.
 #[derive(Debug, Clone)]
 pub struct ValidatedCapturePatch {
     pub title: Option<String>,
@@ -465,15 +433,12 @@ pub struct ValidatedCapturePatch {
     pub pinned: Option<bool>,
     pub body: Option<String>,
     pub ocr_text: Option<String>,
-    /// `None` = leave unchanged; `Some(None)` = clear; `Some(Some(v))` = set normalized path.
     pub group: Option<Option<String>>,
     pub media_category: Option<Option<String>>,
     pub links: Option<Vec<CaptureLink>>,
     pub links_mode: LinksMode,
 }
 
-/// Validate a typed [`CapturePatchRequest`] and resolve capture link targets (including unique
-/// prefixes) against `index`. Shared by HTTP `PATCH /api/captures/{id}` and MCP `brain_update`.
 pub fn validate_capture_patch(
     index: &BrainIndex,
     source_id: &str,
@@ -593,7 +558,6 @@ pub fn validate_capture_patch(
     })
 }
 
-/// Apply a [`ValidatedCapturePatch`] to `item`. Returns `(changed, ocr_merged)`.
 pub fn apply_capture_patch(
     item: &mut CaptureItem,
     patch: &ValidatedCapturePatch,
@@ -645,23 +609,18 @@ pub fn apply_capture_patch(
         refresh_derived_metadata(item, Some(&previous));
     }
     let mut ocr_merged = false;
-    if let Some(ocr) = &patch.ocr_text {
-        if !ocr.trim().is_empty() {
-            if let Some(merged) = merge_ocr_text(&item.body, &item.frontmatter.intent, ocr) {
-                let previous = std::mem::replace(&mut item.body, merged);
-                refresh_derived_metadata(item, Some(&previous));
-                ocr_merged = previous != item.body;
-            }
-        }
+    if let Some(ocr) = &patch.ocr_text
+        && !ocr.trim().is_empty()
+        && let Some(merged) = merge_ocr_text(&item.body, &item.frontmatter.intent, ocr)
+    {
+        let previous = std::mem::replace(&mut item.body, merged);
+        refresh_derived_metadata(item, Some(&previous));
+        ocr_merged = previous != item.body;
     }
     let changed = before_fm != item.frontmatter || before_body != item.body;
     (changed, ocr_merged)
 }
 
-/// Read-modify-write one capture under its cross-process write lock, then re-index it.
-///
-/// `edit` gets the capture as it is on disk now and returns whether to save it.
-/// Returns `None` when no capture matches `id` (or it was deleted meanwhile).
 pub fn update_capture<F>(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -677,8 +636,6 @@ where
     }
 }
 
-/// [`update_capture`] for a capture already loaded (e.g. from `list_captures`): skips the
-/// ID lookup, still re-reads its file under the cross-process lock before `edit` runs.
 pub fn update_loaded_capture<F>(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -701,11 +658,8 @@ where
     Ok(Some(item))
 }
 
-/// Most `auto` links one capture gets from a single auto-link pass.
 pub const MAX_AUTO_LINKS: usize = 4;
 
-/// Check and clean a link before saving it on `source_id`: a capture target must be an indexed
-/// capture other than `source_id` (a unique id prefix is expanded to the full id).
 pub fn resolve_link_target(
     index: &BrainIndex,
     source_id: &str,
@@ -724,8 +678,6 @@ pub fn resolve_link_target(
     Ok(link)
 }
 
-/// Add or update one link on capture `source_id` (precedence as in [`merge_links`]).
-/// Returns the capture and whether its links changed, or `None` when it no longer exists.
 pub fn link_capture(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -744,11 +696,6 @@ pub fn link_capture(
     Ok(item.map(|i| (i, changed)))
 }
 
-/// Remove the link between capture `source_id` and `target` (`kind` `None` matches either kind).
-/// Resolves unique capture-ID prefixes and removes matching links from BOTH ends if a bidirectional
-/// pair (`A -> B` and `B -> A`) exists.
-/// Returns the source capture and the ids of captures whose links changed (empty when no link
-/// matched), or `None` when the source capture no longer exists.
 pub fn unlink_capture(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -796,9 +743,6 @@ pub fn unlink_capture(
     Ok(Some((item, changed)))
 }
 
-/// Tier 1 offline auto-linking: merge up to [`MAX_AUTO_LINKS`] embedding neighbors of
-/// `capture_id` into its links as `auto` links. `user` and `agent` links are never touched.
-/// Returns the capture only when its links changed.
 pub fn apply_auto_links(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -821,9 +765,6 @@ pub fn apply_auto_links(
     Ok(item.filter(|_| changed))
 }
 
-/// Permanently delete a capture's files and SQLite index row under the same cross-process
-/// write lock so concurrent background enrichment, watcher events, or stdio MCP calls cannot
-/// resurrect the deleted row.
 pub fn delete_capture_locked(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -840,12 +781,6 @@ pub fn delete_capture_locked(
     Ok(Some(removed))
 }
 
-/// Enrich an already-saved capture from its `source_url` and merge the result back.
-///
-/// The network call runs without any lock. The merge re-reads the capture from disk
-/// under its cross-process write lock, so edits, archives, space pins, and space deletions
-/// made while the fetch was in flight are all respected.
-/// Returns `None` if the capture no longer exists or was archived.
 pub async fn enrich_capture_by_id(
     paths: &VaultPaths,
     cfg: &EngramConfig,
@@ -932,15 +867,6 @@ pub(crate) async fn enrich_capture_on(
     Ok(item.filter(|i| i.frontmatter.status != "archived"))
 }
 
-/// Run the Decisions engine on a saved capture and merge what it decided.
-///
-/// The engine call runs without any lock or open index; the merge re-reads the capture under
-/// its write lock. A failed engine call falls back to [`LocalDecisionsEngine`]. Merge rules:
-/// the space only leaves `inbox` for captures the user did not file (`confidence < 1`); group
-/// and media category are only set when empty; tags are only added; `auto` links never replace
-/// `agent` or `user` links. `semantic` is the embedding model and similarity floor used to find
-/// neighbor captures. Returns `None` when the capture is gone or archived, else the capture and
-/// whether it changed.
 pub async fn analyze_capture_by_id(
     paths: &VaultPaths,
     cfg: &EngramConfig,
@@ -994,8 +920,6 @@ pub(crate) async fn analyze_capture_on(
             if item.frontmatter.status == "archived" {
                 return Ok(false);
             }
-            // Reload spaces inside the capture write lock so a concurrent `delete_space` (which
-            // saves `engram.toml` before scanning captures) strictly orders with this check.
             let fresh_spaces = load_config(paths)
                 .map(|c| c.spaces)
                 .unwrap_or_else(|_| cfg.spaces.clone());
@@ -1008,8 +932,6 @@ pub(crate) async fn analyze_capture_on(
         .map(|i| (i, changed)))
 }
 
-/// What the Decisions engine sees for `item`: its text, the spaces and existing groups, up to
-/// [`MAX_NEIGHBOR_QUESTIONS`] embedding neighbors, and (for remote engines) its image.
 fn decision_input(
     paths: &VaultPaths,
     cfg: &EngramConfig,
@@ -1055,7 +977,6 @@ fn decision_input(
     })
 }
 
-/// The capture's image attachment as base64, when it is a non-symlink vault image of at most 4 MB.
 fn load_decision_image(paths: &VaultPaths, item: &CaptureItem) -> Option<DecisionImage> {
     use base64::Engine;
     use std::io::Read;
@@ -1103,8 +1024,6 @@ fn load_decision_image(paths: &VaultPaths, item: &CaptureItem) -> Option<Decisio
     })
 }
 
-/// Merge a Decisions outcome into `item` without overriding anything the user (or an agent)
-/// chose. Returns whether `item` changed.
 fn merge_decision(
     item: &mut CaptureItem,
     outcome: &DecisionOutcome,
@@ -1195,7 +1114,6 @@ fn has_enriched_content(e: &EnrichedContent) -> bool {
         || e.duration_secs.is_some()
 }
 
-/// Whether `item`'s title is the one `write_capture` derived (no title was supplied).
 fn title_was_derived(item: &CaptureItem) -> bool {
     derive_title(
         None,
@@ -1205,13 +1123,6 @@ fn title_was_derived(item: &CaptureItem) -> bool {
     ) == item.frontmatter.title
 }
 
-/// Merge enrichment fetched for `initial` into `current`, the capture as it is on disk now.
-///
-/// Fields the user changed between the two (title, type) keep the user's value. Intent,
-/// tags, pinned and status are never touched; notes in the body are kept by
-/// [`apply_enrichment_to_item`]. The space leaves `inbox` only if it is still `inbox`,
-/// has not been explicitly pinned by the user (`confidence < 1.0`), and the chosen space
-/// still exists in `spaces`.
 fn merge_enrichment(
     initial: &CaptureItem,
     current: &mut CaptureItem,
@@ -1262,7 +1173,6 @@ fn merge_enrichment(
     fm.enrichment_status = Some(status.to_string());
 }
 
-/// Existing active capture of the same link, if any.
 pub fn find_duplicate(index: &BrainIndex, req: &CaptureRequest) -> Result<Option<SearchHit>> {
     match request_url(req) {
         Some(u) => Ok(index
@@ -1272,26 +1182,24 @@ pub fn find_duplicate(index: &BrainIndex, req: &CaptureRequest) -> Result<Option
     }
 }
 
-/// Merge fresh enrichment into an already-saved capture without losing user text.
-/// Returns true when anything changed.
 pub fn apply_enrichment_to_item(item: &mut CaptureItem, enriched: EnrichedContent) -> bool {
     let before_fm = item.frontmatter.clone();
     let before_body = item.body.clone();
     let fm = &mut item.frontmatter;
     let url = fm.source_url.clone().unwrap_or_default();
 
-    if let Some(t) = enriched.title.filter(|t| !t.trim().is_empty()) {
-        if is_noisy_title(&fm.title, &url) {
-            fm.title = t;
-        }
+    if let Some(t) = enriched.title.filter(|t| !t.trim().is_empty())
+        && is_noisy_title(&fm.title, &url)
+    {
+        fm.title = t;
     }
     if fm.author.is_none() {
         fm.author = enriched.author;
     }
-    if let Some(st) = enriched.suggested_type {
-        if matches!(fm.capture_type, CaptureType::Link) || fm.capture_type == st {
-            fm.capture_type = st;
-        }
+    if let Some(st) = enriched.suggested_type
+        && (matches!(fm.capture_type, CaptureType::Link) || fm.capture_type == st)
+    {
+        fm.capture_type = st;
     }
     if enriched.thumbnail_url.is_some() {
         fm.thumbnail_url = enriched.thumbnail_url;
@@ -1308,13 +1216,11 @@ pub fn apply_enrichment_to_item(item: &mut CaptureItem, enriched: EnrichedConten
         let body = item.body.trim();
         let replaceable = body.is_empty() || body == url.trim() || rich.contains(body);
         if body.contains(rich.trim()) {
-            // Already enriched with exactly this content.
         } else if replaceable {
             item.body = rich;
         } else if body.chars().count() < 280 {
             item.body = format!("{body}\n\n{rich}");
         } else {
-            // Only add genuinely new sections (e.g. a transcript that wasn't available before).
             let new_sections: Vec<&str> = rich
                 .split("\n## ")
                 .skip(1)
@@ -1390,7 +1296,6 @@ mod tests {
             item.frontmatter.thumbnail_url.as_deref(),
             Some("https://img/t.jpg")
         );
-        // Idempotent: a second pass adds nothing new to the body.
         let body = item.body.clone();
         apply_enrichment_to_item(&mut item, enriched());
         assert_eq!(item.body, body);
@@ -1461,7 +1366,6 @@ mod tests {
             Some(ENRICHMENT_PENDING)
         );
 
-        // Nothing to fetch: no pending state.
         let note = CaptureRequest {
             content: "just a thought".into(),
             intent: "idea".into(),
@@ -1508,7 +1412,6 @@ mod tests {
         assert!(current.body.contains("Long article text"));
         assert_eq!(fm.enrichment_status.as_deref(), Some(ENRICHMENT_DONE));
 
-        // Explicitly pinned in inbox (confidence == 1.0) or deleted target space must NOT move.
         let mut pinned = initial.clone();
         pinned.frontmatter.confidence = 1.0;
         merge_enrichment(
@@ -1607,7 +1510,6 @@ mod tests {
         );
         assert_eq!(current.frontmatter.title, "read later");
 
-        // A failed manual retry doesn't downgrade an earlier success.
         current.frontmatter.enrichment_status = Some(ENRICHMENT_DONE.into());
         let snapshot = current.clone();
         merge_enrichment(
@@ -1628,7 +1530,6 @@ mod tests {
     async fn background_enrichment_stops_cleanly_for_deleted_and_archived_captures() {
         let (_tmp, paths, cfg) = vault();
         let req = CaptureRequest {
-            // Port 9 (discard) refuses connections, so this fails fast without real network.
             content: "http://127.0.0.1:9/article".into(),
             intent: "read later".into(),
             ..Default::default()
@@ -1649,7 +1550,6 @@ mod tests {
             .remove(0);
         assert_eq!(hit.enrichment_status.as_deref(), Some(ENRICHMENT_FAILED));
 
-        // Archived capture is not mutated by enrichment.
         update_capture(&paths, &index, &item.frontmatter.id, |c| {
             c.frontmatter.status = "archived".into();
             c.frontmatter.enrichment_status = Some(ENRICHMENT_PENDING.into());
@@ -1695,7 +1595,6 @@ mod tests {
             ..Default::default()
         };
         let item = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
-        // Edit the file directly on disk before calling update_loaded_capture.
         let mut modified = item.clone();
         modified.frontmatter.title = "Edited externally".into();
         save_capture_item(&paths, &modified).unwrap();
@@ -1785,7 +1684,6 @@ mod tests {
         assert_eq!(outcome.item.frontmatter.space, "video-editing");
     }
 
-    /// Decisions engine returning a fixed outcome (or an error) and recording its input.
     struct FixedEngine {
         outcome: Option<DecisionOutcome>,
         seen: std::sync::Mutex<Vec<DecisionInput>>,
@@ -1904,7 +1802,6 @@ mod tests {
             fm.tags,
             vec!["inspiration".to_string(), "pricing".to_string()]
         );
-        // Engine links are always saved as `auto`.
         assert_eq!(fm.links.len(), 2);
         assert!(fm.links.iter().all(|l| l.source == LinkSource::Auto));
         let image = engine.seen.lock().unwrap()[0]
@@ -1918,7 +1815,6 @@ mod tests {
         let on_disk = read_capture_by_id(&paths, &fm.id).unwrap().unwrap();
         assert_eq!(on_disk.frontmatter.space, "reading");
 
-        // Same outcome again: nothing new.
         let (_, changed) = analyze_capture_by_id(&paths, &cfg, &engine, None, &shot.frontmatter.id)
             .await
             .unwrap()
@@ -2016,7 +1912,6 @@ mod tests {
             (LinkSource::Agent, Some("agent reason"))
         );
 
-        // A capture the user filed in inbox explicitly stays there.
         let pinned_inbox = save(
             &paths,
             &cfg,
@@ -2074,7 +1969,6 @@ mod tests {
             ("inbox", None)
         );
 
-        // A failing engine falls back to local rules instead of erroring.
         let local_routed = save(
             &paths,
             &cfg,
@@ -2225,7 +2119,6 @@ mod tests {
                 true
             }
             async fn analyze(&self, _input: &DecisionInput) -> Result<DecisionOutcome> {
-                // Simulate a user deleting `reading` and archiving the neighbor while the HTTP call is in flight.
                 let mut updated = self.cfg.clone();
                 updated.spaces.retain(|s| s.slug != "reading");
                 engram_core::save_config(&self.paths, &updated)?;
@@ -2282,10 +2175,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // `reading` was deleted mid-flight -> stays in inbox, group dropped.
         assert_eq!(got.frontmatter.space, "inbox");
         assert_eq!(got.frontmatter.group, None);
-        // Only the valid `agency` space link survives; archived neighbor, NaN, and low-weight links are dropped.
         let targets: Vec<&str> = got
             .frontmatter
             .links

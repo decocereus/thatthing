@@ -1,13 +1,7 @@
 import { onceVisible, prefersReducedMotion } from "./motion.ts";
 
-// How long each stage holds before the next one fills in.
 const pause = 1500;
 
-/**
- * The brain filling in. The page arrives with the whole cloud. The first
- * time it scrolls into view it empties to week one and grows back, one stage
- * at a time, until someone picks a stage themselves.
- */
 export const initBrainGrowth = (root: HTMLElement): void => {
   const cloud = root.querySelector<HTMLElement>(".b-cloud")!;
   const captions = [...root.querySelectorAll<HTMLButtonElement>(".b-caps button")];

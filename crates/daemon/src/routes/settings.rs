@@ -1,5 +1,3 @@
-//! Quick Capture's live area guess and the Settings API (`/api/config/*`).
-
 use crate::state::{ApiError, ApiResult, DaemonState, lock_vault_config};
 use axum::{Json, extract::State, http::StatusCode};
 use engram_core::{extract_url_from_content, load_or_init_config, save_config};
@@ -11,10 +9,6 @@ use engram_protocol::{
     VideoTranscriptionSettingsPatch,
 };
 
-// ----------------------------------------------------------------------------
-// POST /api/classify/preview
-// ----------------------------------------------------------------------------
-
 fn space_name(cfg: &EngramConfig, slug: &str) -> String {
     cfg.spaces
         .iter()
@@ -23,7 +17,6 @@ fn space_name(cfg: &EngramConfig, slug: &str) -> String {
         .unwrap_or_else(|| slug.to_string())
 }
 
-/// Cap preview input bytes so huge pastes stay fast on every keystroke.
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 fn preview_slice(s: &str, max_bytes: usize) -> &str {
@@ -37,8 +30,6 @@ fn preview_slice(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// `POST /api/classify/preview`: where the capture being typed would land, from the offline
-/// classifier and the space's existing groups. No network, and nothing is written.
 pub(crate) async fn api_classify_preview(
     State(st): State<DaemonState>,
     Json(req): Json<ClassifyPreviewRequest>,
@@ -115,8 +106,6 @@ pub(crate) async fn api_classify_preview(
         engram_index::match_existing_group(&groups, &text)
     };
 
-    // Match `write_capture`: tags come from `intent` hashtags (never `#include` in pasted content),
-    // while `LocalClassifier` recognizes explicit `#space` routing in either `intent` or `content`.
     let (_, intent_tags) = engram_core::split_intent_hashtags(intent);
     let (_, all_hashtags) = engram_core::split_intent_hashtags(&text);
     let explicit_space_tag = all_hashtags.iter().any(|t| t == &cls.space);
@@ -144,10 +133,6 @@ pub(crate) async fn api_classify_preview(
     }))
 }
 
-// ----------------------------------------------------------------------------
-// GET /api/config/settings, PATCH /api/config/decisions, PATCH /api/config/agent-bridge
-// ----------------------------------------------------------------------------
-
 const DECISIONS_PROVIDERS: &[&str] = &[
     "",
     "auto",
@@ -168,12 +153,10 @@ fn bad_request(msg: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, msg)
 }
 
-/// `Some(None)` / `Some(Some(""))` clear a field; `Some(Some(v))` sets the trimmed value.
 fn patched_text(value: Option<Option<String>>) -> Option<Option<String>> {
     value.map(|v| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-/// An endpoint safe to show: credentials, query and fragment removed. `None` if it is not a URL.
 fn displayable_endpoint(raw: &str) -> Option<String> {
     let mut url = url::Url::parse(raw.trim()).ok()?;
     let _ = url.set_username("");
@@ -200,8 +183,6 @@ fn check_threshold(what: &str, value: f32) -> Result<f32, ApiError> {
     }
 }
 
-/// Apply a Decisions patch to a copy of `current`, or say what is wrong with it. Error messages
-/// never repeat the submitted values, which may be pasted secrets.
 fn apply_decisions_patch(
     current: &DecisionsConfig,
     patch: DecisionsSettingsPatch,
@@ -261,7 +242,6 @@ fn apply_decisions_patch(
     Ok(next)
 }
 
-/// Apply an agent-bridge patch to a copy of `current`, or say what is wrong with it.
 fn apply_agent_bridge_patch(
     current: &AgentBridgeConfig,
     patch: AgentBridgeSettingsPatch,
@@ -303,7 +283,6 @@ fn apply_agent_bridge_patch(
     Ok(next)
 }
 
-/// Apply a video transcription patch to a copy of `current`, or say what is wrong with it.
 fn apply_video_transcription_patch(
     current: &VideoTranscriptionConfig,
     patch: VideoTranscriptionSettingsPatch,
@@ -341,7 +320,6 @@ fn apply_video_transcription_patch(
     Ok(next)
 }
 
-/// Settings as the app shows them. Holds no tokens or keys.
 async fn settings_response(st: &DaemonState, cfg: &EngramConfig) -> SettingsResponse {
     let token_in_keychain = match cfg.sync.vault_id.clone() {
         Some(vault) => {
@@ -388,14 +366,11 @@ async fn settings_response(st: &DaemonState, cfg: &EngramConfig) -> SettingsResp
     }
 }
 
-/// `GET /api/config/settings`.
 pub(crate) async fn api_get_settings(State(st): State<DaemonState>) -> ApiResult<SettingsResponse> {
     let cfg = st.store.load_config()?;
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `PATCH /api/config/decisions`: validate, save `engram.toml`, and switch the running Decisions
-/// engine at once.
 pub(crate) async fn api_patch_decisions(
     State(st): State<DaemonState>,
     Json(patch): Json<DecisionsSettingsPatch>,
@@ -412,8 +387,6 @@ pub(crate) async fn api_patch_decisions(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `PATCH /api/config/agent-bridge`: validate, save `engram.toml`, and hand the new settings to
-/// the running agent bridge.
 pub(crate) async fn api_patch_agent_bridge(
     State(st): State<DaemonState>,
     Json(patch): Json<AgentBridgeSettingsPatch>,
@@ -430,8 +403,6 @@ pub(crate) async fn api_patch_agent_bridge(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `PATCH /api/config/video-transcription`: toggle or configure opt-in local video speech-to-text.
-/// Never downloads any model automatically.
 pub(crate) async fn api_patch_video_transcription(
     State(st): State<DaemonState>,
     Json(patch): Json<VideoTranscriptionSettingsPatch>,
@@ -447,16 +418,11 @@ pub(crate) async fn api_patch_video_transcription(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `POST /api/config/video-transcription/download`: explicitly triggered only after user
-/// confirmation in Settings. Reuses Cohere Transcribe 2 if already present on disk, otherwise
-/// installs `mlx-audio>=0.6.10` if needed and downloads `mlx-community/cohere-transcribe-2.0-8bit`
-/// into the shared HuggingFace cache, then enables local video transcription.
 pub(crate) async fn api_download_video_model(
     State(st): State<DaemonState>,
 ) -> ApiResult<SettingsResponse> {
     let cfg = st.store.load_config()?;
 
-    // If Cohere runtime + model are already on disk, enable immediately without spawning a download.
     let probe_cfg = cfg.video_transcription.clone();
     let probe_tools = st.video_tools.clone();
     let probe = tokio::task::spawn_blocking(move || {
@@ -547,7 +513,6 @@ pub(crate) async fn api_download_video_model(
     Ok(Json(settings_response(&st, &cfg).await))
 }
 
-/// `POST /api/config/video-transcription/cancel-download`: cancel an active model download.
 pub(crate) async fn api_cancel_video_model_download(
     State(st): State<DaemonState>,
 ) -> ApiResult<SettingsResponse> {
@@ -1120,7 +1085,6 @@ mod tests {
         );
         let app = crate::build_app(state);
 
-        // Initial GET reports detected Cohere model on disk and opt-in disabled by default.
         let (code, got) = send_json(&app, "GET", "/api/config/settings", None).await;
         assert_eq!(code, StatusCode::OK, "{got}");
         assert_eq!(got["video_transcription"]["enabled"], false);
@@ -1135,7 +1099,6 @@ mod tests {
             "cohere-mlx"
         );
 
-        // PATCH validates & saves provider + enabled.
         let (code, updated) = send_json(
             &app,
             "PATCH",
@@ -1147,7 +1110,6 @@ mod tests {
         assert_eq!(updated["video_transcription"]["enabled"], true);
         assert_eq!(updated["video_transcription"]["provider"], "cohere-mlx");
 
-        // Invalid provider rejected with 400.
         let (code, _, _) = send(
             &app,
             "PATCH",
@@ -1157,7 +1119,6 @@ mod tests {
         .await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
-        // Calling download when model is already cached reuses immediately and enables without re-downloading.
         let (code, _) = send_json(
             &app,
             "PATCH",

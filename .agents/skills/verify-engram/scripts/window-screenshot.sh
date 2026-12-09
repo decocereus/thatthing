@@ -1,16 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Capture a live macOS window screenshot for a specific EngramMac PID using CGWindowListCopyWindowInfo
-# and `screencapture -l <wid> -o`.
-#
-# Usage:
-#   window-screenshot.sh <pid> <output.png> [--floating | --main]
-#
-# Modes:
-#   --main      (default) Capture the largest standard-layer (layer 0) window owned by <pid>
-#   --floating  Capture the floating HUD panel (layer > 0) owned by <pid>
-
 if [[ $# -lt 2 ]]; then
     echo "Usage: window-screenshot.sh <pid> <output.png> [--main | --floating]" >&2
     exit 2

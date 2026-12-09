@@ -25,8 +25,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-/// Daemon state with offline Decisions whatever API keys the environment holds, no secret
-/// store (the real Keychain is never touched), and an agent bridge that finds no harness.
 pub(crate) fn test_state(vault_root: PathBuf, key: Option<VaultKey>) -> DaemonState {
     let mut bridge = BridgeOptions::new(Default::default(), &vault_root);
     bridge.search_dirs = Some(Vec::new());
@@ -43,7 +41,6 @@ fn test_app() -> (TempDir, Router, VaultPaths) {
     (tmp, app, paths)
 }
 
-/// [`test_app`] plus the daemon state behind it.
 pub(crate) fn test_app_with_state() -> (TempDir, Router, VaultPaths, DaemonState) {
     let tmp = TempDir::new().unwrap();
     let cfg = init_vault(tmp.path()).unwrap();
@@ -2659,7 +2656,6 @@ fn watcher_batch_rename_preserves_embeddings_and_activity() {
 async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp() {
     let (_tmp, app, paths, _state) = test_app_with_state();
 
-    // 1. /api/v1/* mirrors /api/* identically.
     let (st, v1_health) = send_json(&app, "GET", "/api/v1/health", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v1_health, serde_json::json!({"ok": true}));
@@ -2684,7 +2680,6 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
         assert_eq!(st, StatusCode::OK);
     }
 
-    // 2. Cursor pagination on /api/v1/captures (both header mode and paginated envelope mode).
     let (st, bytes, headers) =
         send_with_headers(&app, "GET", "/api/v1/captures?limit=2", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -2708,14 +2703,12 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
     assert_eq!(page2["items"].as_array().unwrap().len(), 1);
     assert!(page2["next_cursor"].is_null());
 
-    // Invalid cursor returns structured 400 with code == "invalid_cursor".
     let (st, bad_cur) =
         send_json(&app, "GET", "/api/v1/captures?cursor=!!!not-valid!!!", None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_cur}");
     assert_eq!(bad_cur["code"], "invalid_cursor");
     assert!(bad_cur["error"].is_string());
 
-    // 3. Cursor pagination on /api/v1/activity.
     let (st, act1) = send_json(&app, "GET", "/api/v1/activity?limit=2&paginated=true", None).await;
     assert_eq!(st, StatusCode::OK, "{act1}");
     assert_eq!(act1["items"].as_array().unwrap().len(), 2);
@@ -2731,7 +2724,6 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
     assert_eq!(act2["items"].as_array().unwrap().len(), 1);
     assert!(act2["next_cursor"].is_null());
 
-    // 4. Bearer-only /mcp auth: query-string ?token= must be rejected with 401 when token is configured.
     let mut cfg = engram_core::load_config(&paths).unwrap();
     cfg.mcp_http_token = Some("eng_mcp_secret_token".into());
     save_config(&paths, &cfg).unwrap();

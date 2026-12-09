@@ -6,14 +6,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Longest the login shell may take to print its `PATH`.
 pub const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(2);
 
 const PATH_START_SENTINEL: &str = "__ENGRAM_PATH_START__";
 const PATH_END_SENTINEL: &str = "__ENGRAM_PATH_END__";
 
-/// Dirs every spawned harness gets at the end of its `PATH`, so `#!/usr/bin/env` and basic
-/// tools work even when the search dirs are narrowed (tests). They never hold harness CLIs.
 const SYSTEM_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /// Extract the colon-delimited `PATH` printed between our sentinels, ignoring login banners
@@ -25,8 +22,6 @@ fn extract_sentinel_path(stdout: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// The login shell's `PATH`, or `None` when `$SHELL` is unset, not an absolute path to an
-/// executable file, fails, or takes longer than `timeout`.
 pub async fn login_shell_path(timeout: Duration) -> Option<String> {
     let shell = PathBuf::from(std::env::var_os("SHELL")?);
     if !shell.is_absolute() || !is_executable_file(&shell) {
@@ -44,7 +39,6 @@ pub async fn login_shell_path(timeout: Duration) -> Option<String> {
     extract_sentinel_path(&out.stdout)
 }
 
-/// User tool dirs where harness CLIs are commonly installed.
 pub fn well_known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = home {
@@ -60,8 +54,6 @@ pub fn well_known_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Login-shell entries first, then [`well_known_dirs`], then the current `PATH`. Empty and
-/// repeated entries are dropped; the first occurrence keeps its place.
 pub fn merge_search_dirs(
     login_path: Option<&str>,
     current_path: Option<&str>,
@@ -84,8 +76,6 @@ pub fn merge_search_dirs(
     out
 }
 
-/// Resolve the dirs harness CLIs are searched in, asking the login shell (bounded by
-/// [`LOGIN_SHELL_TIMEOUT`]) and falling back to the current `PATH`.
 pub async fn resolve_search_dirs() -> Vec<PathBuf> {
     let login = login_shell_path(LOGIN_SHELL_TIMEOUT).await;
     let current = std::env::var("PATH").ok();
@@ -96,7 +86,6 @@ pub async fn resolve_search_dirs() -> Vec<PathBuf> {
     )
 }
 
-/// The first executable regular file called `name` in `dirs`.
 pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     if name.is_empty() || name.contains('/') {
         return None;
@@ -106,7 +95,6 @@ pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         .find(|p| is_executable_file(p))
 }
 
-/// `PATH` for a spawned harness: the search dirs plus the system dirs.
 pub fn child_path_env(dirs: &[PathBuf]) -> OsString {
     let mut all: Vec<PathBuf> = dirs.to_vec();
     for sys in SYSTEM_DIRS {

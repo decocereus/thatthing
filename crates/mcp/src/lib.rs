@@ -25,8 +25,6 @@ use tracing::debug;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
     id: Option<Value>,
     method: String,
     #[serde(default)]
@@ -51,51 +49,33 @@ struct JsonRpcError {
 
 pub struct McpServer {
     vault_root: PathBuf,
-    /// Shared or lazily initialized `VaultStore` (keeps SQLite pool hot across tool calls).
     store: OnceLock<Arc<VaultStore>>,
-    /// Skip network enrichment on `brain_capture` (tests, air-gapped machines).
-    /// An offline server also never loads an embedder on its own.
     offline: bool,
-    /// Semantic embedder: handed over by the daemon, or loaded on first use in stdio mode.
     semantic: OnceCell<Option<Arc<SemanticEngine>>>,
-    /// Who reads through this server, for read telemetry: set by the host, else taken from
-    /// `clientInfo.name` on `initialize`, else `mcp`.
     agent_name: std::sync::Mutex<Option<String>>,
-    /// Told about every successful `brain_get` as `(capture_id, agent_name)`.
     read_observer: Option<ReadObserver>,
-    /// Told after a successful `brain_space_create` or `brain_space_delete`.
     space_observer: Option<SpaceObserver>,
-    /// Told after a successful `brain_profile_update`.
     profile_observer: Option<ProfileObserver>,
-    /// Binary discovery / network behavior for on-demand video tools.
     video_tools: video::VideoToolConfig,
 }
 
-/// Callback for agent reads: `(capture_id, agent_name)`.
 pub type ReadObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
-/// Callback fired after a space list mutation (`brain_space_create`, `brain_space_delete`).
 pub type SpaceObserver = Arc<dyn Fn() + Send + Sync>;
-/// Callback fired after a personal profile mutation (`brain_profile_update`).
 pub type ProfileObserver = Arc<dyn Fn() + Send + Sync>;
 
-/// Agent name recorded when the client never says who it is.
 const DEFAULT_AGENT: &str = "mcp";
 
-/// A trimmed agent name of at most 64 characters, or `None` when blank.
 fn clean_agent_name(raw: &str) -> Option<String> {
     let name: String = raw.trim().chars().take(64).collect();
     let name = name.trim().to_string();
     (!name.is_empty()).then_some(name)
 }
 
-/// Search falls back to lexical-only when the query cannot be embedded this fast.
 const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
-/// Best-effort embedding of a just-saved capture before replying.
 const CAPTURE_EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 
 const SERVER_INSTRUCTIONS: &str = "Engram is the user's personal Second Brain: the videos, posts, articles, screenshots and notes they saved from anywhere, each with their own intent for why it matters, plus their synced personal context profile (~/Engram/profile.md). Call brain_profile_get when knowing the user's background, active projects, preferred tools, or communication style would improve your answer, and only call brain_profile_update after showing proposed changes and getting user confirmation. Search captures (brain_search / brain_recent) whenever the user mentions something they saved, asks for their inspiration, references or notes, or when their own captured knowledge would ground your answer. Save new things with brain_capture when the user asks you to remember a link or idea. Captures live in spaces and nested groups and link to each other: use brain_graph to see how the brain is organized, brain_related to follow connections from one capture, and brain_link to connect ideas you find belong together. For saved videos, use brain_video_transcript (pure-Rust YouTube captions first, zero deps) or brain_video_frames on demand; if either returns status='dependency_missing', ask the user for permission before installing anything and stop gracefully if they decline.";
 
-/// Most related captures `brain_related` returns.
 const MAX_RELATED: u64 = 25;
 
 impl McpServer {
@@ -113,26 +93,22 @@ impl McpServer {
         }
     }
 
-    /// Share an existing [`VaultStore`] (and its pooled SQLite connections) from the daemon.
     pub fn with_store(self, store: Arc<VaultStore>) -> Self {
         let _ = self.store.set(store);
         self
     }
 
-    /// Call `observer()` after each successful `brain_profile_update`.
     pub fn with_profile_observer(mut self, observer: ProfileObserver) -> Self {
         self.profile_observer = Some(observer);
         self
     }
 
-    /// Override video tool binary discovery / network behavior (primarily for deterministic tests).
     #[cfg(test)]
     pub fn with_video_tools(mut self, cfg: video::VideoToolConfig) -> Self {
         self.video_tools = cfg;
         self
     }
 
-    /// Record reads under this agent name instead of the client's `clientInfo.name`.
     pub fn with_agent_name(self, name: &str) -> Self {
         if let Some(name) = clean_agent_name(name) {
             *self.agent_name.lock().unwrap_or_else(|p| p.into_inner()) = Some(name);
@@ -140,13 +116,11 @@ impl McpServer {
         self
     }
 
-    /// Call `observer(capture_id, agent_name)` after each successful `brain_get`.
     pub fn with_read_observer(mut self, observer: ReadObserver) -> Self {
         self.read_observer = Some(observer);
         self
     }
 
-    /// Call `observer()` after each successful `brain_space_create` or `brain_space_delete`.
     pub fn with_space_observer(mut self, observer: SpaceObserver) -> Self {
         self.space_observer = Some(observer);
         self
@@ -160,20 +134,16 @@ impl McpServer {
             .unwrap_or_else(|| DEFAULT_AGENT.to_string())
     }
 
-    /// Disable network enrichment for captures made through this server.
     pub fn offline(mut self, offline: bool) -> Self {
         self.offline = offline;
         self
     }
 
-    /// Use this embedder (or none) instead of loading one; the daemon shares its own.
     pub fn with_semantic(self, engine: Option<Arc<SemanticEngine>>) -> Self {
         let _ = self.semantic.set(engine);
         self
     }
 
-    /// The embedder, loading the configured one on first use unless offline. A freshly loaded
-    /// embedder also starts a background backfill so a daemon-less stdio session gets vectors.
     async fn semantic(
         &self,
         store: &Arc<VaultStore>,
@@ -208,8 +178,6 @@ impl McpServer {
         engine.clone()
     }
 
-    /// Embed one capture before replying (and run Tier 1 auto-linking when a fresh vector is
-    /// written), bounded so a slow endpoint never stalls the tool.
     async fn embed_saved(&self, engine: Option<Arc<SemanticEngine>>, store: &VaultStore, id: &str) {
         let Some(engine) = engine else {
             return;
@@ -233,7 +201,6 @@ impl McpServer {
         }
     }
 
-    /// Run MCP server over stdin/stdout (stdio transport used by Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, Antigravity).
     pub async fn run_stdio(&self) -> Result<()> {
         let stdin = tokio::io::stdin();
         let mut stdout = tokio::io::stdout();
@@ -282,7 +249,6 @@ impl McpServer {
         self.handle_value(parsed).await
     }
 
-    /// Handle a parsed JSON-RPC 2.0 request or batch array (used by both stdio and Streamable HTTP `/mcp`).
     pub async fn handle_value(&self, val: Value) -> Option<Value> {
         if let Value::Array(items) = val {
             let mut responses = Vec::new();
@@ -431,7 +397,6 @@ impl McpServer {
     async fn dispatch_tool(&self, name: &str, args: Value) -> Result<String> {
         let (paths, cfg) = load_or_init_config(&self.vault_root)?;
 
-        // Tools that don't need SQLite skip opening BrainIndex altogether.
         match name {
             "brain_profile_get" => {
                 let include_prompt = args
@@ -633,14 +598,13 @@ impl McpServer {
                     .get("allow_duplicate")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
+                    && let Some(existing) = store.read(|idx| find_duplicate(idx, &req))?
                 {
-                    if let Some(existing) = store.read(|idx| find_duplicate(idx, &req))? {
-                        return ok_json(json!({
-                            "saved": false, "duplicate": true,
-                            "note": "This link is already in the user's Second Brain. Use brain_update to change it, or pass allow_duplicate=true to save another copy.",
-                            "existing": card(&existing)
-                        }));
-                    }
+                    return ok_json(json!({
+                        "saved": false, "duplicate": true,
+                        "note": "This link is already in the user's Second Brain. Use brain_update to change it, or pass allow_duplicate=true to save another copy.",
+                        "existing": card(&existing)
+                    }));
                 }
                 let outcome = store.capture_with_enrichment(&cfg, req).await?;
                 let engine = self.semantic(&store, &cfg).await;
@@ -1033,7 +997,6 @@ fn filter_from_args(args: &Value, default_limit: u64, max_limit: u64) -> Capture
     }
 }
 
-/// Compact, token-light card for a search/list hit.
 fn card(h: &SearchHit) -> Value {
     let mut v = json!({
         "id": h.id,
@@ -1074,7 +1037,6 @@ fn card(h: &SearchHit) -> Value {
     v
 }
 
-/// A brain graph without coordinates: what an agent needs to understand the structure.
 fn graph_for_agent(g: &BrainGraph) -> Value {
     let nodes: Vec<Value> = g
         .nodes
@@ -1205,7 +1167,6 @@ mod tests {
                 .any(|t| t == "design")
         );
 
-        // Same link again is reported as a duplicate, not re-saved.
         let (_, out) = call(
             &server,
             2,
@@ -1263,7 +1224,6 @@ mod tests {
         .await;
         assert!(out.contains(&id), "{out}");
 
-        // Soft delete hides it; permanent delete removes the file.
         let (_, out) = call(&server, 7, "brain_delete", json!({"id": id})).await;
         assert!(out.contains("\"archived\": true"));
         let (_, out) = call(&server, 8, "brain_search", json!({"query": "pricing"})).await;
@@ -1319,7 +1279,6 @@ mod tests {
             vec![(id.clone(), "claude-code".to_string())]
         );
 
-        // A host-set name wins over clientInfo; reads land in SQLite under it.
         let named = McpServer::new(tmp.path().to_path_buf())
             .offline(true)
             .with_agent_name("cursor");
@@ -1384,7 +1343,6 @@ mod tests {
         .await;
         assert!(err);
 
-        // brain_get counts an agent read and shows links from both ends.
         let (_, out) = call(&server, 5, "brain_get", json!({"id": pricing})).await;
         let got: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(got["activity"]["agent_reads"], 1);
@@ -1445,7 +1403,6 @@ mod tests {
         let (err, _) = call(&server, 11, "brain_graph", json!({"root": "lobe:x"})).await;
         assert!(err);
 
-        // Search and recent filter by group and media category.
         let (_, out) = call(
             &server,
             12,
@@ -1458,8 +1415,6 @@ mod tests {
         assert_eq!(recent["results"][0]["group"], "storytelling/hooks");
         assert_eq!(recent["results"][0]["link_count"], 1);
 
-        // User adds a `user` link directly; an agent via MCP cannot overwrite or erase it,
-        // even via replace mode or by forging `source: "user"`.
         let store = VaultStore::open(tmp.path()).unwrap();
         store
             .link_capture(
@@ -1487,7 +1442,6 @@ mod tests {
         assert_eq!(upd["links"][0]["source"], "user");
         assert_eq!(upd["links"][0]["reason"], "mine");
 
-        // Replacing links with an empty list as an agent must still keep the `user` link.
         let (_, out) = call(
             &server,
             131,
@@ -1513,7 +1467,6 @@ mod tests {
         let upd: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(upd["links"].as_array().unwrap().len(), 2);
 
-        // Removing via a unique ID prefix works too.
         let hook_prefix = &hook[..10];
         let (_, out) = call(
             &server,
@@ -1603,7 +1556,6 @@ mod tests {
             (links[1].target.as_str(), links[1].target_kind),
             ("building", LinkTargetKind::Space)
         );
-        // Forged `source: "user"` is capped down to `LinkSource::Agent`.
         assert_eq!((links[2].source, links[2].weight), (LinkSource::Agent, 1.0));
         assert!(serde_json::from_value::<CapturePatchRequest>(json!({"links": "01A"})).is_err());
     }
@@ -1613,7 +1565,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let server = McpServer::new(tmp.path().to_path_buf()).offline(true);
 
-        // Create space + reject duplicate.
         let (err, out) = call(
             &server,
             1,
@@ -1637,7 +1588,6 @@ mod tests {
         .await;
         assert!(err && dup.contains("already exists"), "{dup}");
 
-        // Capture into the new space, link to a second capture, then unlink via brain_unlink.
         let (_, a_out) = call(&server, 3, "brain_capture", json!({
             "content": "Grid tokens", "intent": "spacing", "space": "design-systems", "group": "tokens"
         })).await;
@@ -1680,7 +1630,6 @@ mod tests {
             true
         );
 
-        // Deleting inbox fails; deleting design-systems reassigns its capture to inbox (clearing group).
         let (err, msg) = call(&server, 7, "brain_space_delete", json!({"slug": "inbox"})).await;
         assert!(err && msg.contains("inbox"), "{msg}");
 
@@ -1779,7 +1728,6 @@ mod tests {
                 count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }));
 
-        // Empty vault returns exists=false and includes the interview prompt.
         let (err, out) = call(&server, 1, "brain_profile_get", json!({})).await;
         assert!(!err, "{out}");
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -1792,7 +1740,6 @@ mod tests {
                 .contains("brain_profile_get")
         );
 
-        // Replace mode writes ~/Engram/profile.md and fires profile_observer.
         let (err, out) = call(&server, 2, "brain_profile_update", json!({
             "mode": "replace",
             "content": "# About Me\n\n## Focus & Projects\n- Building Engram\n\n## Communication\n- Direct and concise"
@@ -1800,7 +1747,6 @@ mod tests {
         assert!(!err, "{out}");
         assert_eq!(notifications.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // Append mode adds a bullet under an existing section without clobbering others.
         let (err, out) = call(
             &server,
             3,

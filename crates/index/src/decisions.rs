@@ -1,14 +1,3 @@
-//! Decisions engine: one structured call per capture that picks its space, an existing
-//! sub-group, an image category, behavioral tags, and links to other areas and captures.
-//!
-//! Engines share one question set:
-//! - [`RemoteDecisionsEngine`]: Gemini Decisions (`gemini-decision-1`, multimodal,
-//!   `x-goog-api-key`), TypeSafe Jev (`state` + `questions`, bearer auth), or custom endpoints.
-//! - [`LocalDecisionsEngine`]: offline keyword rules, used directly or as the fallback when a
-//!   remote call fails.
-//!
-//! [`build_decision_engine`] picks one from `[decisions]` in `engram.toml`.
-
 use crate::classifier::{ClassifyInput, LocalClassifier};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -30,11 +19,8 @@ pub const JEV_DECISIONS_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 pub const JEV_DECISIONS_MODEL: &str = "typesafe/jev-router";
 pub const JEV_KEY_ENV: &str = "TYPESAFE_API_KEY";
 
-/// Largest image attachment sent inline to a multimodal engine.
 pub const MAX_DECISION_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
-/// Most neighbor captures asked about in one call.
 pub const MAX_NEIGHBOR_QUESTIONS: usize = 6;
-/// Most options in one `choice` question.
 const MAX_CHOICE_OPTIONS: usize = 255;
 const MAX_SPACE_LINKS: usize = 3;
 const MAX_CAPTURE_LINKS: usize = 4;
@@ -42,7 +28,6 @@ const CONTENT_CHARS: usize = 4_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Closed set of image categories. `other` is never stored (see [`DecisionOutcome::media_category`]).
 pub const IMAGE_CATEGORIES: &[(&str, &str)] = &[
     (
         "ui-design",
@@ -71,7 +56,6 @@ pub const IMAGE_CATEGORIES: &[(&str, &str)] = &[
     ("other", "Anything else, or not clearly one of the above."),
 ];
 
-/// Behavioral `noul` questions and the tag each one adds.
 const BEHAVIOR_QUESTIONS: &[(&str, &str, &str)] = &[
     (
         "is_inspiration",
@@ -93,7 +77,6 @@ const BEHAVIOR_QUESTIONS: &[(&str, &str, &str)] = &[
 const SPACE_LINK_PREFIX: &str = "connect_space:";
 const CAPTURE_LINK_PREFIX: &str = "connect_cap:";
 
-/// An existing capture the new one may connect to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionCandidateNeighbor {
     pub id: String,
@@ -101,11 +84,9 @@ pub struct DecisionCandidateNeighbor {
     pub space: String,
     pub intent: String,
     pub summary: Option<String>,
-    /// Cosine similarity of the two embeddings (`0` when unknown).
     pub similarity: f32,
 }
 
-/// An image attachment sent inline to multimodal engines.
 #[derive(Clone, PartialEq)]
 pub struct DecisionImage {
     pub mime_type: String,
@@ -121,7 +102,6 @@ impl std::fmt::Debug for DecisionImage {
     }
 }
 
-/// Everything an engine sees about one capture.
 #[derive(Debug, Clone)]
 pub struct DecisionInput {
     pub capture_id: String,
@@ -132,34 +112,23 @@ pub struct DecisionInput {
     pub source_url: Option<String>,
     pub capture_type: CaptureType,
     pub current_space: String,
-    /// True when the capture is still eligible to move out of `inbox` (`current_space == "inbox"`
-    /// and not explicitly pinned by the user).
     pub can_route_space: bool,
     pub spaces: Vec<SpaceDef>,
-    /// Existing active groups per space slug.
     pub existing_groups: BTreeMap<String, Vec<String>>,
     pub neighbor_candidates: Vec<DecisionCandidateNeighbor>,
     pub image: Option<DecisionImage>,
 }
 
-/// What an engine decided. Every field already passed the engine's thresholds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecisionOutcome {
     pub provider: String,
-    /// Space slug and confidence. Never `inbox`.
     pub space: Option<(String, f32)>,
-    /// `"<space>/<group path>"` of an existing group, and confidence. The space part is the
-    /// chosen space (or the capture's current one when no space was chosen).
     pub group: Option<(String, f32)>,
-    /// One of [`IMAGE_CATEGORIES`] other than `other`, and confidence.
     pub media_category: Option<(String, f32)>,
-    /// Behavioral tags: `inspiration`, `reference`, `actionable`.
     pub tags: Vec<String>,
-    /// `auto` links to other spaces and captures.
     pub links: Vec<CaptureLink>,
 }
 
-/// Split a [`DecisionOutcome::group`] value into `(space, group path)`.
 pub fn split_group_choice(qualified: &str) -> Option<(&str, &str)> {
     qualified
         .split_once('/')
@@ -168,14 +137,11 @@ pub fn split_group_choice(qualified: &str) -> Option<(&str, &str)> {
 
 #[async_trait]
 pub trait DecisionEngine: Send + Sync {
-    /// `gemini-decisions`, `jev`, `custom` or `local`.
     fn provider_name(&self) -> &str;
-    /// Whether `analyze` calls the network (and so benefits from an inline image).
     fn is_remote(&self) -> bool;
     async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome>;
 }
 
-/// Thresholds every engine applies before it reports a decision.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecisionThresholds {
     pub confidence: f32,
@@ -204,13 +170,8 @@ impl Default for DecisionThresholds {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Questions
-// ----------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 enum QuestionKind {
-    /// `(value, description)` options.
     Choice(Vec<(String, String)>),
     Noul,
 }
@@ -226,7 +187,6 @@ fn non_inbox_spaces(input: &DecisionInput) -> impl Iterator<Item = &SpaceDef> {
     input.spaces.iter().filter(|s| s.slug != "inbox")
 }
 
-/// Neighbors that may be asked about: not the capture itself, at most [`MAX_NEIGHBOR_QUESTIONS`].
 fn askable_neighbors(input: &DecisionInput) -> impl Iterator<Item = &DecisionCandidateNeighbor> {
     input
         .neighbor_candidates
@@ -235,8 +195,6 @@ fn askable_neighbors(input: &DecisionInput) -> impl Iterator<Item = &DecisionCan
         .take(MAX_NEIGHBOR_QUESTIONS)
 }
 
-/// `"<space>/<group>"` options, current space first, capped so `none` still fits.
-/// When the capture cannot move (`!can_route_space`), options are scoped to `current_space`.
 fn group_options(input: &DecisionInput) -> Vec<(String, String)> {
     let space_names: BTreeMap<&str, &str> = non_inbox_spaces(input)
         .map(|s| (s.slug.as_str(), s.name.as_str()))
@@ -334,7 +292,6 @@ fn build_questions(input: &DecisionInput, ask_image_category: bool) -> Vec<Quest
     questions
 }
 
-/// Plain-text description of the capture shared by every question.
 fn input_text(input: &DecisionInput) -> String {
     let mut out = String::from("A saved item in the user's personal knowledge base.\n");
     out.push_str(&format!("Title: {}\n", input.title));
@@ -355,11 +312,6 @@ fn input_text(input: &DecisionInput) -> String {
     out
 }
 
-// ----------------------------------------------------------------------------
-// Answers
-// ----------------------------------------------------------------------------
-
-/// A probability in `[0, 1]`, or `None` for non-numbers and non-finite values.
 fn probability(v: &Value) -> Option<f32> {
     let f = v.as_f64()?;
     f.is_finite().then(|| f.clamp(0.0, 1.0) as f32)
@@ -370,8 +322,6 @@ fn first<'a>(entry: &'a Value, keys: &[&str]) -> Option<&'a Value> {
         .find_map(|k| entry.get(*k).filter(|v| !v.is_null()))
 }
 
-/// The answer for question `id` from a map (`{"space": {...}}`) or an array
-/// (`[{"id": "space", ...}]`) of answers.
 fn answer_entry<'a>(answers: &'a Value, id: &str) -> Option<&'a Value> {
     match answers {
         Value::Object(map) => map.get(id),
@@ -384,8 +334,6 @@ fn answer_entry<'a>(answers: &'a Value, id: &str) -> Option<&'a Value> {
     }
 }
 
-/// `(choice, confidence)`. Confidence comes from `confidence`/`probability`/`score`, else the
-/// chosen option's entry in `probabilities`, else 0.
 fn choice_answer(answers: &Value, id: &str) -> Option<(String, f32)> {
     let entry = answer_entry(answers, id)?;
     let value = entry
@@ -404,7 +352,6 @@ fn choice_answer(answers: &Value, id: &str) -> Option<(String, f32)> {
     (!value.is_empty()).then_some((value, confidence))
 }
 
-/// Probability that the answer to `noul` question `id` is yes.
 fn noul_answer(answers: &Value, id: &str) -> Option<f32> {
     let entry = answer_entry(answers, id)?;
     let from_scalar = |v: &Value| -> Option<f32> {
@@ -426,7 +373,6 @@ fn noul_answer(answers: &Value, id: &str) -> Option<f32> {
         .or_else(|| first(entry, &["value", "answer"]).and_then(from_scalar))
 }
 
-/// The answers object inside a response body.
 fn answers_of(body: &Value) -> &Value {
     first(body, &["answers", "results", "decisions"]).unwrap_or(body)
 }
@@ -532,16 +478,9 @@ fn outcome_from_answers(
     }
 }
 
-// ----------------------------------------------------------------------------
-// Remote engines
-// ----------------------------------------------------------------------------
-
-/// Request and response shape of a remote engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionsWire {
-    /// `{model, input, questions: {id: {type, prompt, criteria}}}`, `x-goog-api-key` auth.
     Gemini,
-    /// `{model, state, questions: [{id, type, prompt, options}]}`, bearer auth.
     Jev,
 }
 
@@ -594,8 +533,6 @@ fn jev_payload(model: &str, input: &DecisionInput, questions: &[Question]) -> Va
     json!({ "model": model, "state": state, "questions": qs })
 }
 
-/// Remote Decisions engine supporting Gemini Decisions, TypeSafe Jev, and custom endpoints.
-/// Holds the API key; never `Debug`-printed.
 pub struct RemoteDecisionsEngine {
     name: String,
     wire: DecisionsWire,
@@ -683,7 +620,6 @@ impl RemoteDecisionsEngine {
             DecisionsWire::Gemini => {
                 input.image.is_some() || input.capture_type == CaptureType::Screenshot
             }
-            // Text only: categorize screenshots from their OCR text.
             DecisionsWire::Jev => input.capture_type == CaptureType::Screenshot,
         }
     }
@@ -750,7 +686,6 @@ impl DecisionEngine for RemoteDecisionsEngine {
     }
 }
 
-/// A remote engine that answers with [`LocalDecisionsEngine`] when the remote call fails.
 pub struct FallbackDecisionEngine {
     primary: Arc<dyn DecisionEngine>,
     local: LocalDecisionsEngine,
@@ -785,12 +720,6 @@ impl DecisionEngine for FallbackDecisionEngine {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Local engine
-// ----------------------------------------------------------------------------
-
-/// Offline decisions: keyword routing from [`LocalClassifier`], OCR keyword rules for image
-/// categories, and embedding neighbors above the link threshold (with Tier 1's link reasons).
 #[derive(Debug, Clone)]
 pub struct LocalDecisionsEngine {
     thresholds: DecisionThresholds,
@@ -822,7 +751,6 @@ impl LocalDecisionsEngine {
             .as_ref()
             .map(|(s, _)| s.as_str())
             .unwrap_or(input.current_space.as_str());
-        // Like the enrichment path, local keyword tags only go on captures being routed out of inbox.
         let tags = cls
             .tags
             .into_iter()
@@ -851,7 +779,6 @@ impl LocalDecisionsEngine {
         let links = neighbors
             .into_iter()
             .take(MAX_CAPTURE_LINKS)
-            // Same reasons as Tier 1 auto-linking, so the two never rewrite each other's links.
             .map(|n| CaptureLink {
                 target: n.id.clone(),
                 target_kind: LinkTargetKind::Capture,
@@ -888,7 +815,6 @@ impl DecisionEngine for LocalDecisionsEngine {
     }
 }
 
-/// Keyword clues per image category, matched against lowercased OCR text.
 const IMAGE_CLUES: &[(&str, &[&str])] = &[
     (
         "code",
@@ -985,8 +911,6 @@ const IMAGE_CLUES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The image category OCR text points to clearly (at least 3 clues, more than any other),
-/// with a confidence that grows with the number of clues.
 fn guess_image_category(text: &str) -> Option<(&'static str, f32)> {
     let lower = text.to_lowercase();
     let mut scores: Vec<(&'static str, usize)> = IMAGE_CLUES
@@ -999,12 +923,6 @@ fn guess_image_category(text: &str) -> Option<(&'static str, f32)> {
     (hits >= 3 && hits > runner_up).then(|| (best, (0.6 + 0.08 * hits as f32).min(0.9)))
 }
 
-// ----------------------------------------------------------------------------
-// Factory
-// ----------------------------------------------------------------------------
-
-/// Check that `raw` is an absolute `http`/`https` URL with a host, no embedded credentials,
-/// and no query string (so API keys never travel in URLs).
 pub fn validate_endpoint(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw.trim())
         .map_err(|_| anyhow!("Decisions endpoint is not a valid URL"))?;
@@ -1033,7 +951,6 @@ fn clean_opt(s: &Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The engine `[decisions]` resolves to, before any network or key check.
 #[derive(Debug, Clone, PartialEq)]
 enum Resolved {
     Local,
@@ -1136,15 +1053,10 @@ fn resolve(cfg: &EngramConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved
     }
 }
 
-/// Build the Decisions engine `[decisions]` asks for, reading API keys from the environment.
-///
-/// Remote engines are wrapped so a failed call (network, timeout, 5xx) answers with local rules.
-/// A missing key or an invalid endpoint falls back to [`LocalDecisionsEngine`] with a warning.
 pub fn build_decision_engine(cfg: &EngramConfig) -> Arc<dyn DecisionEngine> {
     build_decision_engine_with_env(cfg, &|name| std::env::var(name).ok())
 }
 
-/// [`build_decision_engine`] with an injectable environment lookup (for tests).
 pub fn build_decision_engine_with_env(
     cfg: &EngramConfig,
     env: &dyn Fn(&str) -> Option<String>,
@@ -1216,7 +1128,6 @@ mod tests {
         (mock.status, axum::Json(mock.reply.clone()))
     }
 
-    /// A local Decisions endpoint that records requests and returns `reply` with `status`.
     async fn mock_server(
         path: &str,
         status: StatusCode,
@@ -1382,7 +1293,6 @@ mod tests {
             .iter()
             .map(|l| (l.target.as_str(), l.target_kind))
             .collect();
-        // The chosen space itself, sub-threshold spaces and captures are not linked.
         assert_eq!(
             targets,
             vec![
@@ -1484,7 +1394,6 @@ mod tests {
         assert_eq!(out.tags, vec!["actionable".to_string()]);
         assert_eq!(out.links.len(), 2);
 
-        // Map-shaped answers parse the same way.
         let map =
             json!({ "space": { "value": "building", "confidence": 0.9 }, "is_actionable": 0.95 });
         let parsed =
@@ -1522,7 +1431,6 @@ mod tests {
         assert_eq!(out.provider, "local");
         assert_eq!(out.space, Some(("video-editing".into(), 1.0)));
         assert!(out.tags.contains(&"inspiration".to_string()));
-        // Only the embedding neighbor above the link threshold, never the capture itself.
         assert_eq!(
             out.links
                 .iter()
@@ -1535,7 +1443,6 @@ mod tests {
             Some("similar idea in reading")
         );
 
-        // Unreachable port (9 = discard) fails fast and falls back too.
         let dead = RemoteDecisionsEngine::jev(
             "http://127.0.0.1:9/v1",
             "m",
@@ -1664,7 +1571,6 @@ mod tests {
         );
         assert!(build_decision_engine_with_env(&cfg, &gemini_only).is_remote());
 
-        // Explicit providers without their key fall back to local; custom needs no key.
         cfg.decisions.provider = "gemini-decisions".into();
         assert_eq!(
             build_decision_engine_with_env(&cfg, &none).provider_name(),
@@ -1825,8 +1731,6 @@ mod tests {
             _ => panic!("expected choice"),
         }
 
-        // Even if a server returns a bogus space answer, effective_space stays `building`,
-        // preserving `building/agents` and the cross-area link to `reading`.
         let answers = json!({
             "space": { "choice": "reading", "confidence": 0.99 },
             "group": { "choice": "building/agents", "confidence": 0.91 },
@@ -1886,7 +1790,6 @@ mod tests {
             }
         );
 
-        // Case-insensitive custom wire detection.
         cfg.decisions.api_key_env = None;
         cfg.decisions.provider = "custom".into();
         cfg.decisions.endpoint = Some("https://proxy.example/v1/DECISIONS".into());
@@ -1907,7 +1810,6 @@ mod tests {
         inp.intent = "article in #reading".into();
         let out = engine.analyze_sync(&inp);
         assert_eq!(out.space.as_ref().map(|s| s.0.as_str()), Some("reading"));
-        // 01NEAR is in `reading`, which is now the capture's effective space.
         assert_eq!(out.links[0].target, "01NEAR");
         assert_eq!(out.links[0].reason.as_deref(), Some("similar capture"));
     }

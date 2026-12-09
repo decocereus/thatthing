@@ -1,5 +1,3 @@
-/* The live capture panel. It sits on the page with no frame around it: the
-   panel, a toast above its right edge, and a pill that brings it back. */
 .cap {
   position: relative;
   width: min(480px, calc(100% - 24px));
@@ -44,7 +42,6 @@
   padding: 14px 16px 13px;
 }
 
-/* the mark: six dots around a ring that turns as you type, one core */
 .cap .mk {
   width: 30px;
   height: 30px;
@@ -78,7 +75,6 @@
 .cap .rd.pl {
   animation: cap-pulse 0.26s ease-out;
 }
-/* the save lands: the mark swells, its dots ripple and the core takes the area's colour */
 .cap .sav .mk {
   animation: cap-gulp 0.3s ease-out 0.42s;
 }
@@ -118,7 +114,6 @@
   color: var(--tx3);
   opacity: 1;
 }
-/* while the demo types or a save flies off, a copy of the text stands in for the input */
 .cap input.gh {
   color: transparent;
   caret-color: transparent;
@@ -311,7 +306,6 @@
     opacity: 0.5;
   }
 }
-/* from the end of the text to the middle of the mark, 26px left of the field */
 @keyframes cap-flyx {
   from {
     left: 100%;

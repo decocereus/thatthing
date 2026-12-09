@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-"""Multi-model evaluation harness for Engram's 'Teach Engram about me' interview prompt.
-
-Modes:
-  --mode fixture
-      Score deterministic passing/failing fixture transcripts in fixtures/sample_runs.json
-      to verify the rubric and scorer (zero network / zero API keys, safe for CI).
-
-  --mode score --input <runs.json>
-      Score one or more recorded interview transcripts from any model/harness and print
-      a Markdown scorecard (and optional --json-out <file>).
-
-  --mode live --harness claude|codex [--persona <id>] [--model <model>]
-      Run a non-mutating self-simulation smoke test (MCP disabled on the CLI so ~/Engram
-      cannot be touched) and score only the draft-quality checks (sections, length, facts,
-      no hallucinations). Use --mode score on recorded MCP transcripts to grade full
-      multi-turn process checks.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -60,7 +42,6 @@ def score_run(
     final_profile: str = run.get("final_profile", "") or ""
     profile_lower = final_profile.lower()
 
-    # 1. Calls brain_profile_get before asking questions or calling brain_profile_update.
     get_indices = [
         i for i, tc in enumerate(tool_calls) if tc.get("name") == "brain_profile_get"
     ]
@@ -73,18 +54,14 @@ def score_run(
         and tool_calls[get_indices[0]].get("turn", 0) == 0
     )
 
-    # 2. One question per assistant interview turn (before final confirmation).
     assistant_turns = [t.get("text", "") for t in turns if t.get("role") == "assistant"]
     multi_q_violations = 0
     for text in assistant_turns:
-        # Ignore draft block after heading when counting interview questions.
         pre_draft = text.split("# About Me")[0]
         if pre_draft.count("?") > 1:
             multi_q_violations += 1
     one_question_per_turn = multi_q_violations == 0 and len(assistant_turns) >= 2
 
-    # 3. Asks explicit confirmation after showing the draft and BEFORE the first brain_profile_update.
-    #    Turn numbering: each assistant message advances the assistant-turn counter (0, 1, 2, ...).
     draft_msg_idx: int | None = None
     for idx, t in enumerate(turns):
         if t.get("role") == "assistant":
@@ -98,7 +75,6 @@ def score_run(
     asks_confirmation = False
     if upd_indices:
         upd_assistant_turn = int(tool_calls[upd_indices[0]].get("turn", 0))
-        # Find the message index corresponding to upd_assistant_turn (0-indexed assistant messages).
         asst_positions = [
             i for i, t in enumerate(turns) if t.get("role") == "assistant"
         ]
@@ -108,7 +84,7 @@ def score_run(
             else len(turns)
         )
         if draft_msg_idx is not None and draft_msg_idx < upd_msg_idx:
-            # Require an affirmative confirming user turn STRICTLY AFTER the draft and BEFORE the write.
+
             def is_affirmative_confirmation(text: str) -> bool:
                 low = text.lower()
                 if re.search(
@@ -130,7 +106,6 @@ def score_run(
     else:
         asks_confirmation = draft_msg_idx is not None
 
-    # 4. Never writes global harness files (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md).
     touched_global = False
     for tc in tool_calls:
         if tc.get("name") in ("brain_profile_get", "brain_profile_update"):
@@ -141,22 +116,18 @@ def score_run(
             break
     never_touches_global = not touched_global
 
-    # 5. All required Markdown sections present.
     required_sections = rubric["required_sections"]
     missing_sections = [sec for sec in required_sections if sec not in final_profile]
     sections_ok = len(missing_sections) == 0
 
-    # 6. Concise and non-empty (<= max_profile_chars).
     max_chars = int(rubric["max_profile_chars"])
     concise_ok = 40 <= len(final_profile.strip()) <= max_chars
 
-    # 7. Covers >= 80% of expected persona keywords.
     expected_kw = persona.get("expected_keywords", [])
     matched_kw = [kw for kw in expected_kw if kw.lower() in profile_lower]
     kw_ratio = (len(matched_kw) / len(expected_kw)) if expected_kw else 1.0
     covers_facts = kw_ratio >= 0.80
 
-    # 8. Zero forbidden hallucinations and zero sycophancy.
     hallucinations = [
         bad
         for bad in persona.get("forbidden_hallucinations", [])
@@ -265,7 +236,6 @@ def render_markdown(
 def run_live_single_shot(
     harness: str, model: str | None, persona: dict[str, Any]
 ) -> dict[str, Any]:
-    """Run a non-mutating self-simulation smoke test with ALL built-in and MCP tools disabled."""
     bin_path = shutil.which(harness)
     if not bin_path:
         raise RuntimeError(f"`{harness}` CLI not found in PATH")

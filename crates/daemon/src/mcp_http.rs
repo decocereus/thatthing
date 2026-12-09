@@ -1,8 +1,3 @@
-//! Streamable HTTP MCP endpoint (`POST/GET/DELETE /mcp`).
-//!
-//! Authentication is strictly `Authorization: Bearer <token>` (query-string `?token=` is
-//! deliberately unsupported so secrets never leak into URLs, shell history, or proxy logs).
-
 use crate::state::{DaemonState, is_loopback_host_header};
 use axum::{
     Json,
@@ -27,7 +22,6 @@ use uuid::Uuid;
 
 #[derive(Deserialize, Default)]
 pub(crate) struct McpQuery {
-    /// Names the agent behind this endpoint for read telemetry (`?agent=claude-code`).
     agent: Option<String>,
 }
 
@@ -36,11 +30,9 @@ pub(crate) const MAX_MCP_SESSIONS: usize = 256;
 struct McpSessionEntry {
     agent: String,
     last_seen: u64,
-    /// Closing or setting `true` ends any `GET /mcp` SSE streams attached to this session.
     cancel: watch::Sender<bool>,
 }
 
-/// Bounded LRU session map for Streamable HTTP MCP (`Mcp-Session-Id -> entry`).
 #[derive(Default)]
 pub(crate) struct McpSessions {
     entries: HashMap<String, McpSessionEntry>,
@@ -123,7 +115,6 @@ fn check_mcp_http_auth(vault_root: &Path, headers: &HeaderMap) -> Result<(), Sta
             return Err(StatusCode::UNAUTHORIZED);
         }
     } else if !is_loopback_host_header(headers) {
-        // Without a bearer token, `/mcp` is local-only: fail closed on foreign/missing `Host`.
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())

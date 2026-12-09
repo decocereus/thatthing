@@ -1,6 +1,3 @@
-//! Engram local daemon: HTTP API (`/api/*` & `/api/v1/*`), SSE event bus, Streamable HTTP MCP
-//! (`/mcp`), filesystem watcher, background enrichment/decisions/auto-grouping, and sync loop.
-
 pub mod auto_group;
 pub mod mcp_http;
 pub mod routes;
@@ -35,8 +32,6 @@ pub use state::{ApiError, ApiResult, DaemonState, EventBus, VaultStoreIndexSink}
 
 const DAEMON_URL_FILE: &str = "daemon.url";
 
-/// Writes `<vault>/.engram/daemon.url` while the daemon is listening and removes it on drop
-/// (if another daemon has not overwritten it).
 pub struct DaemonUrlFile {
     path: PathBuf,
     value: String,
@@ -67,8 +62,6 @@ impl Drop for DaemonUrlFile {
     }
 }
 
-/// Loopback daemon URL for a stdio `engram mcp` process, from `ENGRAM_DAEMON_URL` or the vault's
-/// `.engram/daemon.url`. Returns `None` when no daemon is recorded for this vault.
 pub fn resolve_stdio_daemon_url(vault_root: &Path) -> Option<String> {
     let raw = std::env::var("ENGRAM_DAEMON_URL")
         .ok()
@@ -97,7 +90,6 @@ pub fn resolve_stdio_daemon_url(vault_root: &Path) -> Option<String> {
     Some(raw.trim_end_matches('/').to_string())
 }
 
-/// Build the vault status summary shared by `GET /api/status` and `engram status`.
 pub fn build_status(cfg: &EngramConfig, idx: &BrainIndex, sync: &SyncEngine) -> DaemonStatus {
     DaemonStatus {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -115,7 +107,6 @@ pub fn build_status(cfg: &EngramConfig, idx: &BrainIndex, sync: &SyncEngine) -> 
     }
 }
 
-/// Register Engram's MCP server in one harness, or every installed one for `all`.
 pub fn connect_harnesses(
     home: &Path,
     harness: &str,
@@ -249,7 +240,6 @@ fn local_api_routes() -> Router<DaemonState> {
         .route("/activity", get(routes::brain::api_activity))
 }
 
-/// Build the full Axum router with dual-mounted `/api/*` and `/api/v1/*` local routes plus `/mcp`.
 pub fn build_app(state: DaemonState) -> Router {
     let api = local_api_routes()
         .nest("/v1", local_api_routes())
@@ -288,7 +278,6 @@ async fn shutdown_signal() {
     }
 }
 
-/// Run the local Engram daemon until `SIGINT` or `SIGTERM`.
 pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>) -> Result<()> {
     let (paths, cfg) = load_or_init_config(&vault_root)?;
     let _daemon_lock = FileLock::try_acquire(&paths.local_state_dir.join("daemon.lock"))?
@@ -327,7 +316,6 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
         DaemonState::with_store(vault_root.clone(), store, initial_key).with_agent_bridge(bridge);
     state.init_semantic();
 
-    // Finish enrichments a previous daemon run left pending (skipping archived items).
     for item in list_captures(&paths)? {
         if item.frontmatter.status != "archived"
             && item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING)
@@ -336,7 +324,6 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
         }
     }
 
-    // Keep the SQLite index live when captures are edited outside Engram (Obsidian, editors, sync).
     match watcher::spawn_capture_watcher(paths.clone(), state.clone()) {
         Ok(_) => tracing::info!(
             "watching {} for external edits",
@@ -345,7 +332,6 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
         Err(e) => tracing::warn!("capture watcher disabled: {e:#}"),
     }
 
-    // Background periodic sync loop when sync + passphrase are enabled, honoring `poll_interval_secs`.
     let bg_state = state.clone();
     let mut bg_shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {

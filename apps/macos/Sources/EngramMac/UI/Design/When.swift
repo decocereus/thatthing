@@ -1,6 +1,5 @@
 import Foundation
 
-/// Times the way the design writes them: "1:04 am", "Yesterday", "Sunday", "2 Dec".
 enum When {
     private static let clock: DateFormatter = {
         let f = DateFormatter()
@@ -43,7 +42,6 @@ enum When {
         return cal.isDate(date, equalTo: now, toGranularity: .year) ? dayMonth.string(from: date) : dayMonthYear.string(from: date)
     }
 
-    /// "Yesterday, 6:40 pm", "today 9:14".
     static func long(_ raw: String, now: Date = Date()) -> String {
         guard let date = Format.date(raw) else { return raw }
         let cal = Calendar.current

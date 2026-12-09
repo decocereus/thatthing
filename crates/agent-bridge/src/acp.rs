@@ -1,9 +1,3 @@
-//! Agent Client Protocol client: newline-delimited JSON-RPC 2.0 over an agent's stdio.
-//!
-//! Engram is the client. It sends `initialize`, `session/new` and `session/prompt`, streams
-//! `session/update` text chunks as [`AskEvent::Delta`], and grants the agent no file or terminal
-//! access. The child is killed when the ask finishes, times out, or the receiver goes away.
-
 use crate::ask::AskFailure;
 use crate::proc::{
     AbortOnDrop, MAX_ASK_ANSWER_BYTES, MAX_JSONL_LINE_BYTES, ManagedChild, capture_stderr_tail,
@@ -20,12 +14,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
-/// ACP protocol version Engram speaks.
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
-/// JSON-RPC error code ACP agents use for "authentication required".
 const ACP_AUTH_REQUIRED: i64 = -32000;
 
-/// How to start an ACP agent.
 #[derive(Debug, Clone, Copy)]
 pub struct AcpLaunch<'a> {
     pub binary: &'a Path,
@@ -34,11 +25,9 @@ pub struct AcpLaunch<'a> {
     pub path_env: &'a OsString,
 }
 
-/// Engram's MCP endpoint, offered to agents that accept HTTP MCP servers.
 #[derive(Clone)]
 pub struct McpEndpoint {
     pub url: String,
-    /// Bearer token for the endpoint when one is configured. Sent only to the agent.
     pub bearer: Option<String>,
 }
 
@@ -53,14 +42,9 @@ impl std::fmt::Debug for McpEndpoint {
 
 #[derive(Debug)]
 pub enum AcpError {
-    Rpc {
-        code: i64,
-        message: String,
-    },
-    /// The agent exited or closed stdout. Holds the end of its stderr.
+    Rpc { code: i64, message: String },
     Closed(String),
     Io(String),
-    /// The ask's receiver was dropped.
     Cancelled,
 }
 
@@ -101,14 +85,12 @@ impl From<AcpError> for AskFailure {
     }
 }
 
-/// Where text chunks of a `session/prompt` go.
 struct Stream<'a> {
     tx: &'a mpsc::Sender<AskEvent>,
     text: &'a mut String,
 }
 
 pub struct AcpConnection {
-    // Held so the agent's process group is killed when the connection is dropped.
     _child: ManagedChild,
     _stderr_guard: Option<AbortOnDrop>,
     stdin: ChildStdin,
@@ -163,8 +145,6 @@ impl AcpConnection {
         AcpError::Closed(last_lines(&read_tail(&self.stderr), 3, 300).unwrap_or_default())
     }
 
-    /// Send a request and read messages until its response, answering agent requests and
-    /// streaming `session/update` text chunks into `stream` on the way.
     async fn request(
         &mut self,
         method: &str,
@@ -244,8 +224,6 @@ impl AcpConnection {
     }
 }
 
-/// Text of an `agent_message_chunk` update (`params.update.content.text`, `params.update.delta`
-/// or `params.content.text`). Other update kinds (thoughts, tool calls, plans) give `None`.
 pub fn message_chunk(params: &Value) -> Option<String> {
     let update = params.get("update");
     if let Some(kind) = update
@@ -270,8 +248,6 @@ pub fn message_chunk(params: &Value) -> Option<String> {
     text.as_str().filter(|t| !t.is_empty()).map(str::to_string)
 }
 
-/// Read-only Engram MCP tools that Ask sessions may invoke without user approval.
-/// Mutating tools (`brain_delete`, `brain_update`, `brain_capture`, `brain_link`) are excluded.
 const READ_ONLY_ENGRAM_TOOLS: &[&str] = &[
     "brain_search",
     "brain_recent",
@@ -299,7 +275,6 @@ fn is_read_only_engram_tool_name(raw: &str, require_prefix: bool) -> bool {
 }
 
 fn is_read_only_engram_tool(tool: &Value) -> bool {
-    // Prefer canonical machine tool identifiers; fall back to `title` only when explicitly prefixed.
     let explicit = ["name", "toolName"]
         .iter()
         .filter_map(|k| tool.get(*k).and_then(Value::as_str))
@@ -313,10 +288,6 @@ fn is_read_only_engram_tool(tool: &Value) -> bool {
     }
 }
 
-/// Answer a request the agent sends to Engram. Ask is strictly read-only and vault-scoped:
-/// only `think` or exact read-only Engram MCP tools are allowed once. Arbitrary filesystem
-/// `read`/`search`, mutating kinds (`execute`, `edit`, `delete`, `move`, `fetch`), and mutating
-/// Engram tools (`brain_delete`, `brain_update`, `brain_capture`, `brain_link`) are always rejected.
 fn agent_request_reply(method: &str, params: &Value) -> Result<Value, (i64, String)> {
     if method != "session/request_permission" {
         return Err((-32601, format!("{method} is not supported by Engram")));
@@ -350,7 +321,6 @@ fn agent_request_reply(method: &str, params: &Value) -> Result<Value, (i64, Stri
     })
 }
 
-/// Result of [`probe_acp`].
 #[derive(Debug, Clone)]
 pub struct AcpProbe {
     pub auth_state: HarnessAuthState,
@@ -358,8 +328,6 @@ pub struct AcpProbe {
     pub version: Option<String>,
 }
 
-/// Start the agent, send `initialize`, and read its auth methods. No session is created.
-///
 /// An agent that lists no `authMethods` needs no sign-in (`Authenticated`). One that lists some
 /// may or may not be signed in, which only a session reveals (`Unknown`). An auth error from
 /// `initialize` itself means `Unauthenticated`.
@@ -426,9 +394,6 @@ pub async fn probe_acp(launch: AcpLaunch<'_>, timeout: Duration) -> AcpProbe {
     }
 }
 
-/// Run one prompt in a new ACP session and return the full answer. Text chunks are sent as
-/// [`AskEvent::Delta`] while they arrive. The agent is killed on return, on `timeout`, and as
-/// soon as `tx` is closed.
 pub async fn run_acp_prompt(
     launch: AcpLaunch<'_>,
     prompt: &str,
@@ -518,7 +483,6 @@ mod tests {
             {"optionId":"aa","name":"Always","kind":"allow_always"},
             {"optionId":"r1","name":"Reject","kind":"reject_once"}
         ]);
-        // Arbitrary filesystem read must be rejected; only think & exact read-only Engram MCP tools pass.
         let read = agent_request_reply(
             "session/request_permission",
             &json!({"toolCall":{"kind":"read","title":"Read ~/.ssh/id_rsa"},"options":opts}),

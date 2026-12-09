@@ -1,5 +1,3 @@
-//! Space CRUD and loopback stdio-MCP notify routes.
-
 use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
 use axum::{
     Json,

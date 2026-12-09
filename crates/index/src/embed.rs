@@ -1,10 +1,3 @@
-//! Semantic embeddings for hybrid search.
-//!
-//! An [`Embedder`] turns text into an L2-normalized vector. Two backends exist:
-//! Apple's on-device `NLContextualEmbedding` (macOS 14+, through `native/apple_embed.m`) and any
-//! OpenAI-compatible `/v1/embeddings` endpoint (Ollama, LM Studio, OpenAI). [`SemanticEngine`]
-//! wraps one embedder with a small query cache and the jobs that keep `capture_embeddings` fresh.
-
 use crate::sqlite::{PendingEmbedding, SemanticQuery};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -15,18 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Model id stored with vectors from Apple's English `NLContextualEmbedding`.
 pub const APPLE_MODEL_ID: &str = "apple-nl-contextual-en-v1";
 
 /// Text sent to an embedder is cut to this many characters (well inside BERT's 512 tokens).
 const EMBED_INPUT_MAX_CHARS: usize = 2_000;
-/// Leading body characters that go into a capture's canonical embedding text.
 const BODY_PREFIX_CHARS: usize = 1_800;
 const QUERY_CACHE_CAPACITY: usize = 64;
 const BACKFILL_BATCH: usize = 16;
-/// Consecutive embed failures after which a backfill gives up (endpoint down, model missing).
 const BACKFILL_MAX_FAILURES: usize = 3;
-/// Per-request ceiling for HTTP embedding calls.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[async_trait]
@@ -44,8 +33,6 @@ pub trait Embedder: Send + Sync {
     async fn embed(&self, text: &str) -> Result<Vec<f32>>;
 }
 
-/// Build the embedder `cfg` asks for, or `None` when disabled or unavailable.
-///
 /// Blocking: loading Apple's model takes about a second. Call it from a blocking thread.
 pub fn build_embedder(cfg: &EmbeddingConfig) -> Option<Arc<dyn Embedder>> {
     match cfg.provider.trim().to_ascii_lowercase().as_str() {
@@ -84,7 +71,6 @@ fn load_apple() -> Option<Arc<dyn Embedder>> {
     None
 }
 
-/// The first `max` characters of `s`, cut on a UTF-8 boundary.
 fn truncate_chars(s: &str, max: usize) -> &str {
     match s.char_indices().nth(max) {
         Some((i, _)) => &s[..i],
@@ -96,7 +82,6 @@ fn collapse_ws(s: &str) -> String {
     engram_core::collapse_whitespace(s)
 }
 
-/// Scale `v` to unit length in place. Returns `false` for zero or non-finite vectors.
 pub fn l2_normalize(v: &mut [f32]) -> bool {
     let norm = v
         .iter()
@@ -112,8 +97,6 @@ pub fn l2_normalize(v: &mut [f32]) -> bool {
     true
 }
 
-/// Fields of a capture that go into its embedding. Links, pins and activity are left out on
-/// purpose: changing them must not re-embed the capture (auto-linking runs after embedding).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EmbeddingFields<'a> {
     pub title: &'a str,
@@ -126,9 +109,6 @@ pub struct EmbeddingFields<'a> {
     pub body: &'a str,
 }
 
-/// Canonical text embedded for a capture: title, intent, tags, space, group, media category,
-/// summary and the start of the body. Built from the same fields the SQLite index stores, so the
-/// index can rebuild it. A capture without a group or media category embeds exactly as before.
 pub fn embedding_text(f: EmbeddingFields<'_>) -> String {
     let body = collapse_ws(f.body);
     [
@@ -151,12 +131,10 @@ pub fn embedding_text(f: EmbeddingFields<'_>) -> String {
     .join("\n")
 }
 
-/// BLAKE3 hex digest of canonical embedding text.
 pub fn embedding_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
-/// Canonical embedding text and its hash; an unchanged hash means the stored vector is current.
 pub fn embedding_text_and_hash(item: &CaptureItem) -> (String, String) {
     let fm = &item.frontmatter;
     let text = embedding_text(EmbeddingFields {
@@ -173,12 +151,6 @@ pub fn embedding_text_and_hash(item: &CaptureItem) -> (String, String) {
     (text, hash)
 }
 
-// ----------------------------------------------------------------------------
-// Apple NLContextualEmbedding
-// ----------------------------------------------------------------------------
-
-/// Deterministic per-input failure (e.g. empty or symbol-only text with 0 tokens).
-/// Backfill skips these without counting them against provider health.
 #[derive(Debug)]
 struct UnembeddableInput(&'static str);
 
@@ -207,7 +179,6 @@ mod apple {
         fn engram_nl_embedder_destroy(handle: *mut c_void);
     }
 
-    /// Owned `NLContextualEmbedding` pointer, only touched while its `Mutex` is held.
     struct Handle(*mut c_void);
 
     // SAFETY: the Objective-C object is retained by this handle and every use goes through the
@@ -221,7 +192,6 @@ mod apple {
         }
     }
 
-    /// Apple's on-device English contextual embedding (BERT), mean-pooled to one vector.
     pub struct AppleContextualEmbedder {
         handle: Arc<Mutex<Handle>>,
         dim: usize,
@@ -307,10 +277,6 @@ mod apple {
 #[cfg(target_os = "macos")]
 pub use apple::AppleContextualEmbedder;
 
-// ----------------------------------------------------------------------------
-// OpenAI-compatible HTTP endpoint
-// ----------------------------------------------------------------------------
-
 /// Any OpenAI-compatible embeddings endpoint (`POST {model, input}` → `data[0].embedding`).
 /// Also accepts Ollama's native `{embedding: [...]}` response shape.
 pub struct OpenAiCompatEmbedder {
@@ -366,13 +332,12 @@ impl Embedder for OpenAiCompatEmbedder {
             .client
             .post(&self.endpoint)
             .json(&serde_json::json!({ "model": self.model, "input": text }));
-        if !self.api_key_env.is_empty() {
-            if let Some(key) = std::env::var(&self.api_key_env)
+        if !self.api_key_env.is_empty()
+            && let Some(key) = std::env::var(&self.api_key_env)
                 .ok()
                 .filter(|k| !k.trim().is_empty())
-            {
-                req = req.bearer_auth(key.trim());
-            }
+        {
+            req = req.bearer_auth(key.trim());
         }
         let body: serde_json::Value = req
             .send()
@@ -408,11 +373,6 @@ impl Embedder for OpenAiCompatEmbedder {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Engine: query cache + index maintenance
-// ----------------------------------------------------------------------------
-
-/// Small most-recently-used cache of query vectors, so typing and paging do not re-embed.
 struct QueryCache {
     entries: Mutex<VecDeque<(String, Arc<[f32]>)>>,
 }
@@ -441,11 +401,9 @@ impl QueryCache {
     }
 }
 
-/// One shared embedder plus the query cache and background indexing jobs built on it.
 pub struct SemanticEngine {
     embedder: Arc<dyn Embedder>,
     queries: QueryCache,
-    /// Bounds concurrent capture-embedding jobs so a burst of saves cannot pile up threads.
     index_slots: tokio::sync::Semaphore,
 }
 
@@ -458,8 +416,6 @@ impl SemanticEngine {
         }
     }
 
-    /// Engine for the configured provider, or `None` when embeddings are off or unavailable.
-    /// Blocking (see [`build_embedder`]).
     pub fn from_config(cfg: &EmbeddingConfig) -> Option<Arc<Self>> {
         let engine = build_embedder(cfg).map(|e| Arc::new(Self::new(e)));
         if let Some(e) = &engine {
@@ -476,7 +432,6 @@ impl SemanticEngine {
         self.embedder.model_id()
     }
 
-    /// Search parameters for a query vector from this engine.
     pub fn semantic_query<'a>(&'a self, vector: &'a [f32]) -> SemanticQuery<'a> {
         SemanticQuery {
             model: self.embedder.model_id(),
@@ -486,14 +441,11 @@ impl SemanticEngine {
         }
     }
 
-    /// Minimum cosine similarity for an automatic link: a quarter of the way from the search
-    /// floor to 1, so auto-links are stricter than search admission.
     pub fn auto_link_floor(&self) -> f32 {
         let floor = self.embedder.semantic_floor();
         floor + (1.0 - floor) * 0.25
     }
 
-    /// Embedding of a search query, served from the cache when the same query ran recently.
     pub async fn query_vector(&self, query: &str) -> Result<Arc<[f32]>> {
         let collapsed = collapse_ws(query);
         let key = truncate_chars(&collapsed, EMBED_INPUT_MAX_CHARS).to_string();
@@ -508,7 +460,6 @@ impl SemanticEngine {
         Ok(vector)
     }
 
-    /// [`Self::query_vector`] bounded by `timeout`; `None` (lexical-only search) on any failure.
     pub async fn query_vector_within(&self, query: &str, timeout: Duration) -> Option<Arc<[f32]>> {
         match tokio::time::timeout(timeout, self.query_vector(query)).await {
             Ok(Ok(v)) => Some(v),
@@ -525,14 +476,11 @@ impl SemanticEngine {
         }
     }
 
-    /// Embed one indexed capture if its stored vector is missing or stale.
-    /// Returns `true` when a new vector was written.
     pub async fn embed_capture(&self, index_db: &Path, id: &str) -> Result<bool> {
         let pool = crate::pool::BrainPool::open(index_db)?;
         self.embed_capture_pool(&pool, id).await
     }
 
-    /// Pooled variant of [`Self::embed_capture`] that avoids reopening SQLite.
     pub async fn embed_capture_pool(
         &self,
         pool: &crate::pool::BrainPool,
@@ -550,17 +498,13 @@ impl SemanticEngine {
         })
     }
 
-    /// Embed every capture whose vector is missing or stale, in small batches that yield
-    /// between them. Returns how many vectors were written.
     pub async fn backfill(&self, index_db: &Path) -> Result<usize> {
         let pool = crate::pool::BrainPool::open(index_db)?;
         self.backfill_pool(&pool).await
     }
 
-    /// Pooled variant of [`Self::backfill`] that avoids reopening SQLite on every batch.
     pub async fn backfill_pool(&self, pool: &crate::pool::BrainPool) -> Result<usize> {
         let mut written = 0usize;
-        // Only skipped/failed/stale capture IDs live here so the common path stays O(N).
         let mut skip: HashSet<String> = HashSet::new();
         let mut failures = 0usize;
         loop {
@@ -649,7 +593,6 @@ impl SemanticEngine {
 pub(crate) mod tests {
     use super::*;
 
-    /// Deterministic concept-axis embedder for tests: each concept word lights up one axis.
     pub(crate) struct ConceptEmbedder {
         pub calls: AtomicUsize,
     }
@@ -665,7 +608,7 @@ pub(crate) mod tests {
     pub(crate) fn concept_vector(text: &str) -> Vec<f32> {
         let lower = text.to_lowercase();
         let mut v = vec![0.0f32; CONCEPTS.len() + 1];
-        v[CONCEPTS.len()] = 0.2; // shared background axis
+        v[CONCEPTS.len()] = 0.2;
         for (axis, words) in CONCEPTS.iter().enumerate() {
             for w in *words {
                 if lower.contains(w) {
@@ -723,7 +666,6 @@ pub(crate) mod tests {
         assert_eq!(embedding_hash(&a).len(), 64);
         assert_eq!(truncate_chars("héllo", 2), "hé");
 
-        // Group and media category join the text after the space; absent, nothing changes.
         let grouped = embedding_text(EmbeddingFields {
             group: Some("storytelling/cold-open"),
             media_category: Some("ui-design"),

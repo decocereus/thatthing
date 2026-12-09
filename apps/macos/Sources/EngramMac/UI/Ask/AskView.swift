@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Ask (home): one centred box for search, questions and saving a thought, then three recent saves.
 struct AskView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
@@ -59,7 +58,6 @@ private struct AskHome: View {
     }
 }
 
-/// The ask box (.box): multi-line field, Attach, "Hand off to", send.
 struct AskBox: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
@@ -259,7 +257,6 @@ private struct Suggestions: View {
         let action: () -> Void
     }
 
-    /// Built from the vault: recent saves, the biggest area, and the latest area touched.
     private var suggestions: [Suggestion] {
         var out: [Suggestion] = []
         if !model.recent.isEmpty {
@@ -288,7 +285,6 @@ private struct Suggestions: View {
     }
 }
 
-/// Recent saves, or live matches while typing.
 private struct SavesList: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
@@ -340,7 +336,6 @@ private struct EmptyRow: View {
     }
 }
 
-/// A ruled row: kind icon, title, area chip, status, time (.it).
 struct SaveRow: View {
     @ObservedObject var app: AppModel
     let save: RecentSave
@@ -375,7 +370,6 @@ struct SaveRow: View {
     }
 }
 
-/// "Codex picked this up" in accent, "N connections", or "Not used yet".
 struct SaveStatus: View {
     let save: RecentSave
     var body: some View {

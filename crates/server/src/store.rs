@@ -85,10 +85,6 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<PushCommitResponse>;
 }
 
-// ============================================================================
-// Local SQLite Metadata Store (zero-config dev & self-hosting)
-// ============================================================================
-
 pub struct SqliteMetadataStore {
     conn: Mutex<Connection>,
 }
@@ -244,10 +240,10 @@ impl MetadataStore for SqliteMetadataStore {
             )
             .optional()?;
 
-        if let Some(server_entry) = existing {
-            if is_commit_conflict(&server_entry, &req) {
-                return Ok(PushCommitResponse::Conflict { server_entry });
-            }
+        if let Some(server_entry) = existing
+            && is_commit_conflict(&server_entry, &req)
+        {
+            return Ok(PushCommitResponse::Conflict { server_entry });
         }
 
         tx.execute(
@@ -296,10 +292,6 @@ impl MetadataStore for SqliteMetadataStore {
         Ok(committed_meta(req, new_rev, updated_at))
     }
 }
-
-// ============================================================================
-// Neon / Postgres Metadata Store (activated automatically via DATABASE_URL)
-// ============================================================================
 
 pub struct PostgresMetadataStore {
     pool: PgPool,

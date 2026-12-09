@@ -4,14 +4,11 @@ import UniformTypeIdentifiers
 
 enum CaptureMetrics {
     static let width: CGFloat = 480
-    /// Transparent room around the panel for its shadow.
     static let margin: CGFloat = 40
     static let markSize: CGFloat = 30
-    /// Where the text starts: 16 padding + 30 mark + 11 gap.
     static let textInset: CGFloat = 57
 }
 
-/// The dot that flies from the end of the text into the mark on save.
 struct FlyingDot: Equatable {
     let start: Date
     let from: CGPoint
@@ -20,7 +17,6 @@ struct FlyingDot: Equatable {
     let color: Color
 }
 
-/// Presentation state the controller drives.
 @MainActor
 final class CapturePresentation: ObservableObject {
     @Published var shown = false
@@ -130,8 +126,6 @@ struct CaptureView: View {
         }
     }
 
-    // MARK: - Compose
-
     private var compose: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 11) {
@@ -226,8 +220,6 @@ struct CaptureView: View {
         .clipped()
     }
 
-    // MARK: - Tray
-
     private var tray: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let link = model.link {
@@ -251,8 +243,6 @@ struct CaptureView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-
-    // MARK: - Footer
 
     private var footer: some View {
         HStack(spacing: 14) {
@@ -279,7 +269,6 @@ struct CaptureView: View {
         .hairline(.top)
     }
 
-    /// The last segment of a group path, as words: "storytelling/cold-open" reads "cold open".
     private static func groupLeaf(_ path: String) -> String? {
         let leaf = path.split(separator: "/").last.map { $0.replacingOccurrences(of: "-", with: " ") }
         return leaf?.isEmpty == false ? leaf : nil
@@ -314,8 +303,6 @@ struct CaptureView: View {
             .clipped()
         }
     }
-
-    // MARK: - Save and ask
 
     private func askAfter(_ slug: String) -> some View {
         VStack(spacing: 0) {
@@ -368,15 +355,12 @@ struct CaptureView: View {
         .transition(.opacity)
     }
 
-    // MARK: - Fly
-
     private struct FlyFrame {
         let point: CGPoint
         let scale: CGFloat
         let opacity: Double
     }
 
-    /// The prototype's path: x eases in-out the whole way; y holds, lifts 16pt over the mark, then drops in.
     private func flyState(_ fly: FlyingDot, at t: Date) -> FlyFrame {
         let p = min(1, max(0, t.timeIntervalSince(fly.start) / fly.duration))
         let ex = cubic(p, 0.645, 0.045, 0.355, 1)
@@ -399,7 +383,6 @@ struct CaptureView: View {
         return FlyFrame(point: CGPoint(x: x, y: y), scale: scale, opacity: p < 0.12 ? p / 0.12 : (p >= 1 ? 0 : 1))
     }
 
-    /// Solves a CSS cubic-bezier for y at progress x.
     private func cubic(_ x: Double, _ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) -> CGFloat {
         var t = x
         for _ in 0..<8 {
@@ -458,9 +441,6 @@ struct PressScaleStyle: ButtonStyle {
     }
 }
 
-// MARK: - Attachment cards
-
-/// A link that unfurls (.lk): a skeleton, then the title and a short description.
 private struct LinkCardView: View {
     let card: CaptureLinkCard
     let onRemove: () -> Void
@@ -598,7 +578,6 @@ private struct AttachmentRemoveButton: View {
     }
 }
 
-/// Shimmering placeholder line (.sk).
 private struct Skeleton: View {
     let width: CGFloat
     var body: some View {

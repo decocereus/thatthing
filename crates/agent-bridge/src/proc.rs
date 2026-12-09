@@ -1,5 +1,3 @@
-//! Small helpers for running harness CLIs with bounded time and output.
-
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -14,8 +12,9 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// Child process placed in its own Unix process group so dropping on cancel/timeout kills
-/// the child AND any grandchildren it spawned.
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
 pub(crate) struct ManagedChild {
     child: Child,
     reaped: bool,
@@ -55,12 +54,12 @@ impl Drop for ManagedChild {
     fn drop(&mut self) {
         if !self.reaped {
             #[cfg(unix)]
-            if let Some(pid) = self.child.id() {
-                if let Ok(pgid) = i32::try_from(pid) {
-                    // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's process group.
-                    unsafe {
-                        kill(-pgid, 9);
-                    }
+            if let Some(pid) = self.child.id()
+                && let Ok(pgid) = i32::try_from(pid)
+            {
+                // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's process group.
+                unsafe {
+                    kill(-pgid, SIGKILL);
                 }
             }
             let _ = self.child.start_kill();
@@ -69,13 +68,9 @@ impl Drop for ManagedChild {
     }
 }
 
-/// Bytes of a harness's stderr kept for error messages.
 pub(crate) const STDERR_TAIL_BYTES: usize = 4096;
-/// Maximum bytes kept per pipe from short-lived CLI commands (probes, PATH lookup).
 pub(crate) const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024;
-/// Maximum bytes read for a single JSONL stdout line from a streaming harness.
 pub(crate) const MAX_JSONL_LINE_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum total answer bytes accumulated from a single Ask session.
 pub(crate) const MAX_ASK_ANSWER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -105,7 +100,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Read `src` into a bounded shared buffer in the background, so partial output survives an abort.
 fn spawn_collector<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     src: Option<R>,
 ) -> (Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
@@ -183,7 +177,6 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-/// Run `bin args` with stdin closed, killing its process group if it outlives `timeout`.
 pub(crate) async fn run_bounded(
     bin: &Path,
     args: &[&str],
@@ -223,8 +216,6 @@ pub(crate) async fn run_bounded(
     })
 }
 
-/// Keep the last [`STDERR_TAIL_BYTES`] raw bytes of a child's stderr in the background,
-/// aborting the collector task when the returned guard drops.
 pub(crate) fn capture_stderr_tail(
     stderr: Option<ChildStderr>,
 ) -> (Arc<Mutex<Vec<u8>>>, Option<AbortOnDrop>) {
@@ -255,8 +246,6 @@ pub(crate) fn read_tail(tail: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Replace words (and `key=value` / `key:value` values) that look like credentials (API keys,
-/// bearer tokens, JWTs) with `[redacted]`, preserving whitespace structure.
 pub(crate) fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -310,13 +299,11 @@ fn looks_like_secret(word: &str) -> bool {
         && w.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// The first non-empty line, redacted and cut to `max` chars.
 pub(crate) fn first_line(text: &str, max: usize) -> Option<String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     Some(truncate_chars(&redact(line), max))
 }
 
-/// The last non-empty lines of `text` (redacted), joined with spaces and cut to `max` chars.
 pub(crate) fn last_lines(text: &str, n: usize, max: usize) -> Option<String> {
     let lines: Vec<&str> = text
         .lines()
@@ -339,7 +326,6 @@ pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
-/// Whether an error message says the harness needs the user to sign in.
 pub(crate) fn is_auth_error_text(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     [
@@ -432,7 +418,6 @@ mod tests {
         assert_eq!(line.len(), expected.len());
         assert_eq!(line, expected);
 
-        // Oversized line returns an error instead of silently truncating.
         let mut small_reader = BufReader::new(&b"0123456789abcdef\n"[..]);
         let mut small_buf = Vec::new();
         assert!(

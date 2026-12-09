@@ -2,21 +2,16 @@ import AppKit
 import Carbon
 import Foundation
 
-/// A system-wide key combination, in Carbon key codes and modifier masks.
 struct HotkeyShortcut: Equatable {
     let keyCode: UInt32
     let modifiers: UInt32
 
-    /// ⌥Space, the design's default for capture.
     static let capture = HotkeyShortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
-    /// ⌥⌘E, the first app's capture shortcut. Used when ⌥Space is taken.
     static let captureFallback = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_E), modifiers: UInt32(cmdKey | optionKey))
-    /// ⌥⌘K opens Ask from anywhere.
     static let recall = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey | optionKey))
 
     private static let defaultsKey = "captureShortcut"
 
-    /// The capture shortcut the user picked, or ⌥Space.
     static var savedCapture: HotkeyShortcut {
         get {
             guard let raw = UserDefaults.standard.array(forKey: defaultsKey) as? [Int],
@@ -29,7 +24,6 @@ struct HotkeyShortcut: Equatable {
         set { UserDefaults.standard.set([Int(newValue.keyCode), Int(newValue.modifiers)], forKey: defaultsKey) }
     }
 
-    /// From a key event, for recording a new shortcut. Needs at least one of ⌘ ⌥ ⌃.
     init?(event: NSEvent) {
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         guard !flags.intersection([.command, .option, .control]).isEmpty else { return nil }
@@ -46,7 +40,6 @@ struct HotkeyShortcut: Equatable {
         self.modifiers = modifiers
     }
 
-    /// "⌥ Space", "⌥ ⌘ E".
     var display: String {
         var parts: [String] = []
         if modifiers & UInt32(controlKey) != 0 { parts.append("⌃") }
@@ -80,10 +73,8 @@ struct HotkeyShortcut: Equatable {
     }
 }
 
-/// Registers any number of global hotkeys behind one Carbon event handler.
-/// Each hotkey gets its own `EventHotKeyID`, and the handler routes by that id.
 final class GlobalHotkeyCenter {
-    private static let signature = OSType(0x454E_4752)  // 'ENGR'
+    private static let signature = OSType(0x454E_4752)
 
     private var handlers: [UInt32: () -> Void] = [:]
     private var ids: [String: UInt32] = [:]
@@ -91,8 +82,6 @@ final class GlobalHotkeyCenter {
     private var eventHandler: EventHandlerRef?
     private var nextID: UInt32 = 1
 
-    /// Returns false when the system refuses the combination, usually because another app owns it.
-    /// Registers under a name, replacing whatever that name had before.
     @discardableResult
     func register(_ name: String, _ shortcut: HotkeyShortcut, handler: @escaping () -> Void) -> Bool {
         unregister(name)

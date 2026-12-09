@@ -1,9 +1,5 @@
 import { prefersReducedMotion } from "./motion.ts";
 
-/**
- * The tabs over the hero window. The window moves to the next screen every
- * five seconds until a tab is pressed, and not at all with reduced motion.
- */
 export const initHero = (root: HTMLElement): void => {
   const tabs = [...root.querySelectorAll<HTMLButtonElement>("[role=tab]")];
   const screens = [...root.querySelectorAll<HTMLElement>(".scr")];

@@ -1,5 +1,3 @@
-//! Streaming Ask through the user's own harness subscription.
-
 use crate::acp::{AcpLaunch, McpEndpoint, run_acp_prompt};
 use crate::proc::{
     AbortOnDrop, MAX_ASK_ANSWER_BYTES, MAX_JSONL_LINE_BYTES, ManagedChild, PIPE_DRAIN_GRACE,
@@ -17,11 +15,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-/// Why an ask produced no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskFailure {
     pub message: String,
-    /// The harness needs the user to sign in (run the harness's `login_command`).
     pub auth_required: bool,
 }
 
@@ -46,12 +42,10 @@ impl std::fmt::Display for AskFailure {
 
 impl std::error::Error for AskFailure {}
 
-/// Everything a driver needs to run one prompt.
 #[derive(Debug, Clone)]
 pub struct AskInvocation {
     pub harness_id: String,
     pub binary: PathBuf,
-    /// Arguments that start the harness in ACP mode (e.g. `["acp"]` for OpenCode).
     pub acp_args: Vec<&'static str>,
     pub prompt: String,
     pub cwd: PathBuf,
@@ -71,7 +65,6 @@ pub trait AskBackend: Send + Sync {
     ) -> Result<String, AskFailure>;
 }
 
-/// Agent Client Protocol agents (OpenCode, claude-agent-acp, codex-acp, ...).
 pub struct AcpDriver;
 
 #[async_trait]
@@ -91,15 +84,10 @@ impl AskBackend for AcpDriver {
     }
 }
 
-/// Read-only Engram MCP tools that Ask may call to fetch full capture bodies, personal profile, and related context.
 const ALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__engram__brain_search,mcp__engram__brain_recent,mcp__engram__brain_get,mcp__engram__brain_related,mcp__engram__brain_graph,mcp__engram__brain_list_spaces,mcp__engram__brain_profile_get";
 
-/// Engram write/network MCP tools and built-in write/shell tools explicitly denied during Ask,
-/// even if previously approved in the user's Claude Code settings.
 const DISALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,mcp__engram__brain_unlink,mcp__engram__brain_space_create,mcp__engram__brain_space_delete,mcp__engram__brain_profile_update,mcp__engram__brain_video_transcript,mcp__engram__brain_video_frames,Bash,Edit,Write,NotebookEdit";
 
-/// Ephemeral `0600` JSON file holding only the Ask-scoped Engram MCP config so bearer tokens
-/// never appear in argv and `--strict-mcp-config` excludes all other MCP servers.
 struct TempMcpConfig(PathBuf);
 
 impl TempMcpConfig {
@@ -154,10 +142,6 @@ impl Drop for TempMcpConfig {
     }
 }
 
-/// `claude -p --output-format stream-json --verbose --permission-mode dontAsk`, prompt on stdin.
-/// Restricts built-in tools to none (`--tools ""`), isolates MCP to an Ask-only Engram config
-/// (`--strict-mcp-config`), allows only Engram's read-only MCP tools, and explicitly denies
-/// Engram's write MCP tools so prior user approvals cannot mutate anything during Ask.
 pub struct ClaudeCliDriver;
 
 #[async_trait]
@@ -201,7 +185,6 @@ impl AskBackend for ClaudeCliDriver {
     }
 }
 
-/// Empty scratch directory so Codex Ask cannot read `engram.toml` or workspace secrets.
 struct TempAskDir(PathBuf);
 
 impl TempAskDir {
@@ -237,8 +220,6 @@ impl Drop for TempAskDir {
     }
 }
 
-/// `codex exec -c mcp_servers={} --json --sandbox read-only --skip-git-repo-check -`, prompt on
-/// stdin, running in an isolated empty directory with user MCP servers disabled.
 pub struct CodexCliDriver;
 
 #[async_trait]
@@ -270,20 +251,14 @@ impl AskBackend for CodexCliDriver {
     }
 }
 
-/// What one JSONL line of a harness means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Parsed {
     Delta(String),
-    /// The harness's own final answer text.
     Final(String),
-    /// The run failed, whatever text came before.
     Fatal(String),
-    /// An error the harness may recover from; fails the ask only if no answer arrives.
     Error(String),
 }
 
-/// Spawn a JSONL-printing CLI with the prompt on stdin (no argv length limit, no flag
-/// injection) and turn its lines into deltas with `parse`.
 async fn run_jsonl_cli(
     inv: &AskInvocation,
     cwd: &std::path::Path,
@@ -319,8 +294,6 @@ async fn run_jsonl_cli(
         let mut line_buf = Vec::new();
         let (mut streamed, mut final_text, mut fatal, mut soft_error) =
             (String::new(), None, None, None);
-        // Read until EOF, or until the child has exited and the drain grace has passed
-        // (see `PIPE_DRAIN_GRACE`: a leaked pipe handle can hold EOF back).
         let mut exit: Option<std::process::ExitStatus> = None;
         let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         loop {
@@ -423,8 +396,6 @@ async fn run_jsonl_cli(
     }
 }
 
-/// Claude Code `stream-json` lines: partial `stream_event` text deltas when present, otherwise
-/// whole `assistant` message text blocks, then a `result` line.
 #[derive(Default)]
 pub(crate) struct ClaudeStreamParser {
     saw_partial: bool,
@@ -580,10 +551,8 @@ impl CodexJsonParser {
     }
 }
 
-/// Snippet length per source in the Ask prompt.
 const SOURCE_SNIPPET_CHARS: usize = 600;
 
-/// The prompt for a grounded Ask: the question plus numbered Engram sources fenced as untrusted data.
 pub fn build_ask_prompt(query: &str, hits: &[SearchHit]) -> String {
     let mut out = String::from(
         "You are answering a question from the user's Engram second brain (their saved captures).\n\

@@ -1,14 +1,11 @@
 use engram_protocol::{McpServerDef, McpTransport};
 use std::collections::BTreeMap;
 
-/// Returns `true` if `val` is a single `${...}` placeholder with no surrounding secret payload.
 fn is_single_placeholder(val: &str) -> bool {
     let v = val.trim();
     v.starts_with("${") && v.ends_with('}') && !v[2..v.len() - 1].contains('}')
 }
 
-/// Heuristic check for whether an env var or header name likely holds a secret.
-/// Splits on `_`/`-`/`.`/whitespace so `PAT` does not false-positive on `PATH` or `PYTHONPATH`.
 pub fn is_secret_key_name(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper
@@ -52,7 +49,6 @@ fn token_looks_secret(t: &str) -> bool {
         || t.starts_with("eyJ")
 }
 
-/// Heuristic check for whether a value itself looks like a raw credential.
 pub fn looks_like_secret_value(val: &str) -> bool {
     let v = val.trim();
     if v.is_empty() || is_single_placeholder(v) {
@@ -92,7 +88,6 @@ fn sanitize_env_ident(s: &str) -> String {
         .collect()
 }
 
-/// Scrub secrets from an MCP server definition so it can be safely stored & synced.
 pub fn scrub_mcp_server(mut def: McpServerDef) -> McpServerDef {
     let mut scrubbed = std::mem::take(&mut def.scrubbed_secrets);
     match &mut def.transport {

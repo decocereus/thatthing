@@ -17,7 +17,6 @@ use engram_index::CaptureFilter;
 use engram_protocol::PaginatedResponse;
 use serde::{Deserialize, Serialize};
 
-/// Resolve an ID or unique prefix through the pooled reader on `st.store`.
 pub(crate) fn resolve_capture_on(st: &DaemonState, id: &str) -> Result<String, ApiError> {
     st.store
         .resolve_id(id)?
@@ -35,16 +34,12 @@ pub(crate) struct SearchParams {
     pub(crate) pinned: bool,
     #[serde(default)]
     pub(crate) include_archived: bool,
-    /// `pinned` lists pinned captures first; anything else is newest-first.
     pub(crate) sort: Option<String>,
     #[serde(default = "default_limit")]
     pub(crate) limit: usize,
-    /// Group path; also matches every group nested under it.
     pub(crate) group: Option<String>,
     pub(crate) media_category: Option<String>,
-    /// Opaque keyset pagination cursor from a previous `X-Next-Cursor` header or `next_cursor` field.
     pub(crate) cursor: Option<String>,
-    /// When `true`, wrap the response in `{ "items": [...], "next_cursor": ... }` instead of a bare array.
     #[serde(default)]
     pub(crate) paginated: bool,
 }
@@ -74,8 +69,6 @@ impl SearchParams {
     }
 }
 
-/// Format a cursor-paginated response: attaches `X-Next-Cursor` when more rows exist, returning
-/// `{ items, next_cursor }` when `paginated=true` or a backward-compatible JSON array otherwise.
 pub(crate) fn paginated_response<T: Serialize>(
     items: Vec<T>,
     next_cursor: Option<String>,

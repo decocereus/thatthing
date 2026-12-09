@@ -1,6 +1,3 @@
-//! Automatic sub-groups for crowded Areas (`POST /api/spaces/{slug}/auto-group` and the
-//! throttled background pass after Decisions).
-
 use crate::state::{ApiError, ApiResult, DaemonState};
 use anyhow::Result;
 use axum::{
@@ -21,28 +18,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Shortest gap between two background passes over the same space.
 pub(crate) const AUTO_GROUP_COOLDOWN: Duration = Duration::from_secs(300);
-/// Ungrouped, embedded captures a space needs before a background pass runs.
 pub(crate) const AUTO_GROUP_TRIGGER_MIN: usize = 6;
-/// Longest a harness may take to name one group before local naming takes over.
 const NAMING_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Which spaces are being grouped now, and when each was last grouped.
 #[derive(Default)]
 pub(crate) struct AutoGroupGate {
     last_run: HashMap<String, Instant>,
     in_flight: HashSet<String>,
 }
 
-/// Exclusive right to group one space. Dropping it lets the next pass in.
 pub(crate) struct AutoGroupClaim {
     gate: Arc<std::sync::Mutex<AutoGroupGate>>,
     space: String,
 }
 
 impl AutoGroupClaim {
-    /// Start the cooldown for this space now.
     fn mark_ran(&self) {
         lock_gate(&self.gate)
             .last_run
@@ -61,8 +52,6 @@ fn lock_gate(gate: &std::sync::Mutex<AutoGroupGate>) -> std::sync::MutexGuard<'_
 }
 
 impl DaemonState {
-    /// Claim `space` for one grouping pass. `None` while another pass runs, or (when
-    /// `respect_cooldown`) within [`AUTO_GROUP_COOLDOWN`] of the last one.
     pub(crate) fn claim_auto_group(
         &self,
         space: &str,
@@ -87,9 +76,6 @@ impl DaemonState {
         })
     }
 
-    /// Group `space` in the background when it has at least [`AUTO_GROUP_TRIGGER_MIN`] ungrouped,
-    /// embedded captures. At most one pass per space at a time and one per cooldown. Never for
-    /// `inbox`, and never without an embedder.
     pub(crate) fn spawn_auto_group_if_ready(&self, space: String) {
         if space == "inbox" || space.trim().is_empty() {
             return;
@@ -121,8 +107,6 @@ impl DaemonState {
                 return;
             };
             claim.mark_ran();
-            // Background auto-grouping always names locally so it never spends the user's paid
-            // BYOS harness subscription silently without explicit user action.
             let bg_req = AutoGroupRequest {
                 harness: Some("local".into()),
                 ..Default::default()
@@ -141,9 +125,6 @@ impl DaemonState {
     }
 }
 
-/// The harness that names groups: `None` when `"local"` is explicitly requested, `requested`
-/// when another harness is given, else the default harness when signed in, else the first
-/// signed-in harness that can answer. `None` means local names.
 async fn naming_harness(st: &DaemonState, requested: Option<&str>) -> Option<String> {
     if let Some(id) = requested {
         if id.eq_ignore_ascii_case("local") {
@@ -167,7 +148,6 @@ async fn naming_harness(st: &DaemonState, requested: Option<&str>) -> Option<Str
         .map(|h| h.id.clone())
 }
 
-/// Cluster `space`'s ungrouped captures, name each cluster, and (unless `dry_run`) file them.
 pub(crate) async fn run_auto_group(
     st: &DaemonState,
     space: &SpaceDef,
@@ -263,12 +243,9 @@ pub(crate) async fn run_auto_group(
             .unwrap_or_default();
         let mut out = Vec::new();
         for mut created in named {
-            // Re-check against groups created while naming was in flight.
             if group_name_collides(&created.group, &fresh_taken) {
                 continue;
             }
-            // Pre-check that at least `min_size` captures are still eligible before mutating any,
-            // so mid-flight edits cannot leave a 1-capture orphan group.
             let eligible_count = created
                 .capture_ids
                 .iter()

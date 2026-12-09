@@ -1,5 +1,3 @@
-//! Brain graph, explicit links, related captures, and activity telemetry routes.
-
 use super::{cursor_error, paginated_response, resolve_capture_on};
 use crate::state::{ApiError, ApiResult, DaemonState, is_loopback_peer};
 use axum::{

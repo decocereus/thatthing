@@ -1,7 +1,3 @@
-/* The marketing page: centred, two guide lines down the page, statements with
-   inline chips, hairlines and lists. No cards.
-   Widths: wide by default, medium under 1100px, small under 700px. */
-
 /* The app window is drawn at 690px and scaled to fit. Registered as a number
    so it's worked out once, on .b-shot, and inherited as a plain value. */
 @property --z {
@@ -95,7 +91,6 @@ body {
   background: color-mix(in srgb, var(--acc) 32%, transparent);
 }
 
-/* two guide lines run the whole page; rules between sections end in small crosshairs */
 .ws::before,
 .ws::after {
   content: "";
@@ -136,7 +131,6 @@ body {
   right: -5px;
 }
 
-/* nav */
 .x-nav {
   position: sticky;
   top: 0;
@@ -187,7 +181,6 @@ body {
   }
 }
 
-/* buttons and links */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -254,7 +247,6 @@ body {
   }
 }
 
-/* hero */
 .b-hero {
   padding: 60px calc(var(--gx) + var(--hx)) 0;
   text-align: center;
@@ -346,7 +338,6 @@ body {
   }
 }
 
-/* statements */
 .b-say {
   padding: 100px var(--sx) 0;
   text-align: center;
@@ -419,7 +410,6 @@ body {
   }
 }
 
-/* sections */
 .b-sec {
   padding: var(--sec) var(--gx);
   text-align: center;
@@ -446,7 +436,6 @@ body {
   }
 }
 
-/* how it works: three steps on a timeline */
 .b-time {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -567,13 +556,11 @@ body {
   }
 }
 
-/* capture */
 .b-sec .b-say {
   padding: 26px 0 0;
   font-size: calc(var(--fs) * 0.82);
 }
 
-/* brain */
 .b-cloud {
   position: relative;
   width: min(820px, 100%);
@@ -607,7 +594,6 @@ body {
   fill: var(--tx3);
   font-weight: 400;
 }
-/* early stages: fewer dots, drawn heavier, and no links or names yet */
 .b-cloud.s0 .g1,
 .b-cloud.s0 .g2,
 .b-cloud.s1 .g2,
@@ -651,7 +637,6 @@ body {
   color: var(--tx);
 }
 
-/* library: one save, annotated */
 .b-save {
   width: min(900px, 100%);
   margin: 44px auto 0;
@@ -740,7 +725,6 @@ body {
   }
 }
 
-/* end */
 .b-end {
   padding: 100px var(--gx) 0;
   text-align: center;
@@ -778,7 +762,6 @@ body {
   }
 }
 
-/* reveal on scroll: the page head puts .anim on <html>, scripts/reveal.ts adds .in */
 .anim .rv {
   opacity: 0;
   transform: translateY(0.5em);
@@ -804,7 +787,6 @@ body {
   }
 }
 
-/* small shared bits */
 .d .tight {
   gap: 6px;
 }

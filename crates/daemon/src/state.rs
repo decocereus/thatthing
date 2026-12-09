@@ -1,5 +1,3 @@
-//! Core daemon state, SSE event bus, structured API error envelope, and loopback security guards.
-
 use crate::auto_group::AutoGroupGate;
 use crate::mcp_http::McpSessions;
 use anyhow::{Context, Result};
@@ -26,18 +24,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 
-/// Background URL enrichments allowed to run at once.
 pub(crate) const MAX_BACKGROUND_ENRICHMENTS: usize = 4;
-/// Concurrent background Decisions calls allowed at once.
 pub(crate) const MAX_BACKGROUND_DECISIONS: usize = 4;
-/// Searches fall back to lexical-only if the query cannot be embedded this fast.
 pub(crate) const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
-/// Request body cap for `POST /api/capture`: a 40 MB attachment is ~53.4 MB as base64 + JSON.
 pub(crate) const CAPTURE_BODY_LIMIT: usize = 56 * 1024 * 1024;
-/// Events buffered per `GET /api/events` subscriber before a slow one is told to refresh.
 pub(crate) const EVENT_BUFFER: usize = 128;
 
-/// Broadcasts vault changes to `GET /api/events` subscribers.
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<DaemonEvent>,
@@ -85,7 +77,6 @@ impl EventBus {
         });
     }
 
-    /// Atomically subscribe and snapshot the current revision under one lock.
     pub fn subscribe_with_revision(&self) -> (broadcast::Receiver<DaemonEvent>, u64) {
         let revision = self.lock_revision();
         (self.tx.subscribe(), *revision)
@@ -114,7 +105,6 @@ impl WeakEventBus {
     }
 }
 
-/// Bridges `engram-sync` pull events into [`VaultStore`] without coupling `engram-sync` to SQLite.
 pub struct VaultStoreIndexSink(pub Arc<VaultStore>);
 
 impl VaultIndexSink for VaultStoreIndexSink {
@@ -155,33 +145,23 @@ pub(crate) struct VideoModelDownloadTracker {
 #[derive(Clone)]
 pub struct DaemonState {
     pub vault_root: PathBuf,
-    /// Unified vault file + lock + pooled SQLite store shared across HTTP routes, MCP, watcher, and sync.
     pub store: Arc<VaultStore>,
     pub vault_key: Arc<Mutex<Option<VaultKey>>>,
-    /// Serializes `sync_once` between the background loop and manual `POST /api/sync`.
     pub sync_lock: Arc<Mutex<()>>,
-    /// Reusable sync client holding a single HTTP/TLS connection pool and [`VaultStoreIndexSink`].
     pub sync_engine: Arc<SyncEngine>,
     pub enrich_slots: Arc<Semaphore>,
     pub events: EventBus,
-    /// Signaled on graceful daemon shutdown (`SIGINT`/`SIGTERM`) to close open SSE streams.
     pub shutdown: Arc<watch::Sender<bool>>,
-    /// Semantic embedder, set once loaded in the background.
     pub semantic: Arc<OnceLock<Arc<SemanticEngine>>>,
-    /// Routes saved captures in the background; hot-swapped when Settings change `[decisions]`.
     pub decisions: Arc<std::sync::RwLock<Arc<dyn DecisionEngine>>>,
     pub decision_slots: Arc<Semaphore>,
-    /// Local harnesses for Ask and handoffs.
     pub agent_bridge: Arc<AgentBridge>,
-    /// Serializes read-modify-write cycles of `engram.toml` made through the API.
     pub config_lock: Arc<Mutex<()>>,
     pub secrets: SecretStore,
     pub(crate) auto_group_gate: Arc<std::sync::Mutex<AutoGroupGate>>,
     harness_home: Option<PathBuf>,
     pub(crate) mcp_sessions: Arc<std::sync::Mutex<McpSessions>>,
-    /// Tracks explicit user-triggered Cohere Transcribe 2 downloads started from Settings.
     pub(crate) video_download: Arc<std::sync::Mutex<VideoModelDownloadTracker>>,
-    /// Binary & ASR cache search overrides (default on host; isolated in tests).
     pub(crate) video_tools: engram_mcp::video::VideoToolConfig,
 }
 
@@ -344,7 +324,6 @@ impl DaemonState {
         self.semantic.get().cloned()
     }
 
-    /// Load the configured embedder off async workers, then backfill missing/stale vectors via `BrainPool`.
     pub fn init_semantic(&self) {
         let state = self.clone();
         tokio::spawn(async move {
@@ -521,10 +500,6 @@ impl DaemonState {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Structured Error Envelope
-// ----------------------------------------------------------------------------
-
 /// HTTP API error returning `{ "code": "<machine_code>", "error": "<message>" }`.
 #[derive(Debug)]
 pub struct ApiError {
@@ -635,10 +610,6 @@ pub(crate) async fn lock_vault_config(vault_root: &Path) -> Result<ConfigFileLoc
         .await
         .context("config lock task failed")?
 }
-
-// ----------------------------------------------------------------------------
-// Loopback & Origin Security Guards
-// ----------------------------------------------------------------------------
 
 pub(crate) fn is_loopback_host_header(headers: &HeaderMap) -> bool {
     let Some(host) = headers

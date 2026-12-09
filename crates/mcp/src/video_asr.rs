@@ -1,14 +1,3 @@
-//! On-device video speech-to-text (Cohere Transcribe 2 via `mlx-audio` + `whisper-cli` fallback).
-//!
-//! Design invariants:
-//! - **Zero silent downloads**: transcription sets `HF_HUB_OFFLINE=1` and passes an explicit local
-//!   model snapshot path. Models are only downloaded when the user explicitly confirms in Settings
-//!   (`download_cohere_model`).
-//! - **Reuse before downloading**: scans standard local caches (HuggingFace Hub, Hex, Dex Editor,
-//!   Whisper caches, or a user-specified `model_path`) so existing models on disk work immediately.
-//! - **Bounded execution**: every subprocess runs in its own process group with hard timeouts and
-//!   capped stdout/stderr, and receives only Engram-extracted local 16 kHz mono WAV audio.
-
 use crate::video::{
     AsrSearchRoots, FFMPEG_FORMAT_WHITELIST, MAX_SUBTITLE_FILE_BYTES, VideoToolConfig,
     find_executable, parse_vtt_or_srt, read_bounded_file, run_command_bounded_with_env,
@@ -33,7 +22,6 @@ const WAV_EXTRACT_TIMEOUT: Duration = Duration::from_secs(45);
 const MODEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 const MIN_PRODUCTION_WHISPER_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Supported language codes for Cohere Transcribe 2 (14 languages).
 const COHERE_LANGS: &[(&str, &str)] = &[
     ("en", "en"),
     ("english", "en"),
@@ -66,9 +54,7 @@ const COHERE_LANGS: &[(&str, &str)] = &[
     ("greek", "el"),
 ];
 
-/// Embedded batched Cohere Transcribe 2 runner for `mlx-audio>=0.6.10`.
 /// Adapted from the MIT-licensed vidscribe batched + word-aligned sentence-level SRT approach.
-/// Runs strictly offline (`HF_HUB_OFFLINE=1`) against a verified local model directory.
 const COHERE_MLX_RUNNER_PY: &str = r#"
 import argparse, json, sys, time
 import numpy as np
@@ -192,9 +178,7 @@ pub struct LocalAsrTranscript {
 
 #[derive(Debug, Clone)]
 struct CohereRuntime {
-    /// Path to `mlx_audio.stt.generate`.
     cli_path: PathBuf,
-    /// When `cli_path` is a Python venv entrypoint, its `#!` Python interpreter; `None` for mock scripts.
     python_path: Option<PathBuf>,
 }
 
@@ -247,9 +231,6 @@ fn effective_search_roots(tool_cfg: &VideoToolConfig) -> AsrSearchRoots {
         .unwrap_or_else(default_search_roots)
 }
 
-/// Inspect `mlx_audio.stt.generate` on disk without spawning Python.
-/// Returns `Some(CohereRuntime)` when `mlx_audio.stt.generate` exists and supports `cohere_asr_v2`
-/// (or is a test mock script).
 fn detect_cohere_runtime(tool_cfg: &VideoToolConfig) -> Option<CohereRuntime> {
     let cli_path = find_executable("mlx_audio.stt.generate", tool_cfg)?;
     let raw = fs::read(&cli_path).ok()?;
@@ -278,7 +259,6 @@ fn detect_cohere_runtime(tool_cfg: &VideoToolConfig) -> Option<CohereRuntime> {
             return None;
         }
     }
-    // Non-Python executable (e.g., mock shell script in unit tests): only accept when bin_dirs override is active.
     if tool_cfg.bin_dirs.is_some() {
         return Some(CohereRuntime {
             cli_path,
@@ -315,8 +295,6 @@ fn venv_has_cohere_asr_v2(python_bin: &Path) -> bool {
     false
 }
 
-/// Returns `(valid, total_bytes)` if `dir` is a usable MLX Cohere Transcribe 2 snapshot
-/// (`config.json` + at least one non-empty `*.safetensors` file, following HF blob symlinks).
 fn inspect_cohere_mlx_dir(dir: &Path) -> Option<u64> {
     if !dir.is_dir() {
         return None;
@@ -354,7 +332,6 @@ fn pick_hf_snapshot(repo_dir: &Path) -> Option<(PathBuf, u64)> {
     if !snapshots_dir.is_dir() {
         return None;
     }
-    // Prefer the `refs/main` pointer when valid.
     if let Ok(rev) = fs::read_to_string(repo_dir.join("refs/main")) {
         let rev = rev.trim();
         if !rev.is_empty() && !rev.contains('/') && !rev.contains("..") {
@@ -374,7 +351,7 @@ fn pick_hf_snapshot(repo_dir: &Path) -> Option<(PathBuf, u64)> {
             candidates.push((mtime, path, bytes));
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     candidates.into_iter().next().map(|(_, p, b)| (p, b))
 }
 
@@ -444,7 +421,6 @@ fn source_label_for_dir(dir: &Path) -> String {
     }
 }
 
-/// Probe on-disk models and local runtimes without any network calls.
 pub fn detect_local_asr_status(
     cfg: &VideoTranscriptionConfig,
     tool_cfg: &VideoToolConfig,
@@ -464,7 +440,6 @@ pub fn detect_local_asr_status(
     let mut detected: Vec<DetectedAsrModel> = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
-    // 0. Explicit custom model_path first when configured.
     if let Some(raw_custom) = cfg
         .model_path
         .as_deref()
@@ -513,7 +488,6 @@ pub fn detect_local_asr_status(
         }
     }
 
-    // 1. HuggingFace Hub cache: preferred default Cohere 2 8-bit repo first, then any Cohere 2 MLX repo.
     for hub in &roots.hf_hub_dirs {
         let Ok(entries) = fs::read_dir(hub) else {
             continue;
@@ -552,7 +526,6 @@ pub fn detect_local_asr_status(
         }
     }
 
-    // 2. Hex models directory (reuses any Cohere Transcribe MLX snapshot if installed by Hex).
     for hex_dir in &roots.hex_models_dirs {
         let Ok(entries) = fs::read_dir(hex_dir) else {
             continue;
@@ -585,7 +558,6 @@ pub fn detect_local_asr_status(
         }
     }
 
-    // 3. Existing Whisper ggml `.bin` models on disk (Dex Editor, Whisper caches, Homebrew).
     let mut whisper_candidates: Vec<(u8, u64, DetectedAsrModel)> = Vec::new();
     for dir in &roots.whisper_model_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -689,8 +661,6 @@ fn normalize_cohere_lang(raw: &str) -> Option<&'static str> {
         .map(|(_, code)| *code)
 }
 
-/// Format sentence-level ASR cues as `[mm:ss] <sentence>` (or `[h:mm:ss] <sentence>`), capped at
-/// `max_chars`. Preserves per-sentence timestamps so agents can seek straight to any moment.
 pub fn format_asr_transcript_checked(
     segments: &[CaptionSegment],
     max_chars: usize,
@@ -734,8 +704,6 @@ pub fn format_asr_transcript_checked(
     (out, truncated)
 }
 
-/// Transcribe a local audio or video file using the active local ASR engine.
-/// Never downloads any model (`HF_HUB_OFFLINE=1` + explicit local snapshot path).
 pub async fn transcribe_media_locally(
     media_path: &Path,
     preferred_lang: Option<&str>,
@@ -857,7 +825,6 @@ async fn run_cohere_mlx(
         extra_args.push(lang.to_string());
     }
 
-    // Strict offline enforcement so transcription never triggers a hidden HuggingFace download.
     let envs = [("HF_HUB_OFFLINE", "1"), ("TRANSFORMERS_OFFLINE", "1")];
 
     let out = if let Some(py) = &runtime.python_path {
@@ -925,9 +892,6 @@ fn cohere_batch_size() -> usize {
     8
 }
 
-/// Explicitly download the Cohere Transcribe 2 runtime (`mlx-audio>=0.6.10`) if missing and the
-/// model snapshot (`mlx-community/cohere-transcribe-2.0-8bit`, ~2.4 GB) into the shared HF cache.
-/// Only called after explicit user confirmation in Settings.
 pub async fn download_cohere_model<F>(
     tool_cfg: &VideoToolConfig,
     mut cancel_rx: watch::Receiver<bool>,
@@ -943,7 +907,6 @@ where
         bail!("Cohere Transcribe 2 MLX requires an Apple Silicon Mac");
     }
 
-    // 1. Ensure mlx-audio>=0.6.10 runtime is installed (without touching user uv.toml).
     let mut runtime = detect_cohere_runtime(tool_cfg);
     if runtime.is_none() {
         let uv = find_executable("uv", tool_cfg).ok_or_else(|| {
@@ -975,7 +938,6 @@ where
         anyhow!("mlx-audio was installed but Cohere Transcribe 2 support was not detected")
     })?;
 
-    // 2. Check if the snapshot is already cached (reuse immediately without re-downloading).
     let status = detect_local_asr_status(
         &VideoTranscriptionConfig::default(),
         tool_cfg,
@@ -989,7 +951,6 @@ where
         return Ok(PathBuf::from(&existing.path));
     }
 
-    // 3. Download Cohere Transcribe 2 (~2.4 GB) into the standard HuggingFace Hub cache.
     on_stage("Downloading Cohere Transcribe 2 (~2.4 GB)…");
     let dl_script = format!(
         "from huggingface_hub import snapshot_download; print(snapshot_download({COHERE_MODEL_ID:?}))"

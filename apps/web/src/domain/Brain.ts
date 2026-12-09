@@ -1,16 +1,10 @@
-// The brain picture: a cloud of dots, one per save, inside a brain outline.
-// Every drawing of it comes from the same seeded points, so the hero window
-// and the growth section show the same brain.
-
 interface Anchor {
   readonly x: number;
   readonly y: number;
-  // Where the area's name is drawn.
   readonly labelX: number;
   readonly labelY: number;
 }
 
-/** The middle of each area, in the order of `areas`. */
 export const anchors: ReadonlyArray<Anchor> = [
   { x: 440, y: 168, labelX: 452, labelY: 140 },
   { x: 320, y: 104, labelX: 320, labelY: 94 },
@@ -19,7 +13,6 @@ export const anchors: ReadonlyArray<Anchor> = [
   { x: 182, y: 290, labelX: 182, labelY: 282 },
 ];
 
-/** The area whose dots are lit, and whose name is. */
 export const litArea = 0;
 
 export const viewBox = "60 30 520 344";
@@ -32,7 +25,6 @@ interface Dot {
   readonly area: number;
 }
 
-// Lehmer generator: the same seed gives the same cloud on every build.
 const random = (seed: number) => {
   let state = seed;
   return () => {
@@ -41,7 +33,6 @@ const random = (seed: number) => {
   };
 };
 
-// Two lobes and a stem.
 const inBrain = (x: number, y: number): boolean => {
   const a = (x - 316) / 206;
   const b = (y - 172) / 118;
@@ -88,10 +79,6 @@ const makeDots = (count: number): ReadonlyArray<Dot> => {
   return dots;
 };
 
-/**
- * The whole cloud. A shorter prefix of it is the same brain with fewer
- * saves, which is how the growth section shows it filling in.
- */
 export const dots: ReadonlyArray<Dot> = makeDots(860);
 
 const curve = (from: Anchor, to: Anchor, dx: number, dy: number): string =>
@@ -105,12 +92,10 @@ const pairs: ReadonlyArray<readonly [number, number]> = [
   [1, 2],
 ];
 
-/** The faint links between areas. */
 export const links: ReadonlyArray<string> = pairs.map(([from, to]) =>
   curve(anchors[from]!, anchors[to]!, 14, -26),
 );
 
-/** The one link an agent is following, from `activeFrom` to `activeTo`. */
 export const activeFrom = anchors[2]!;
 export const activeTo = anchors[litArea]!;
 export const activeLink = curve(activeFrom, activeTo, 20, 34);

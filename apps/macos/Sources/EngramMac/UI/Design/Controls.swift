@@ -1,7 +1,5 @@
 import SwiftUI
 
-// Base controls, measured from kit.css (.chip, .btn, kbd, .tog, .seg, .lbl, .dot).
-
 struct Dot: View {
     var color: Color = Palette.text3
     var size: CGFloat = 6
@@ -18,7 +16,6 @@ struct SectionLabel: View {
     }
 }
 
-/// Area chip. Area colour stays out of chips (mono areas), so the dot is opt-in and grey by default.
 struct Chip: View {
     let text: String
     var selected = false
@@ -91,7 +88,6 @@ extension ButtonStyle where Self == QuietButtonStyle {
     static var outlineSmall: QuietButtonStyle { QuietButtonStyle(kind: .outline, small: true) }
 }
 
-/// A plain hit target that dims on press. For icon buttons and rows.
 struct PlainPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -100,7 +96,6 @@ struct PlainPressStyle: ButtonStyle {
     }
 }
 
-/// The 30×18 switch from kit.css (.tog).
 struct QuietToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button {
@@ -123,7 +118,6 @@ struct QuietToggleStyle: ToggleStyle {
     }
 }
 
-/// Pill segmented control (.seg). Used for the main tabs and small pickers.
 struct PillSegments<Item: Hashable>: View {
     let items: [Item]
     @Binding var selection: Item
@@ -162,7 +156,6 @@ struct PillSegments<Item: Hashable>: View {
     }
 }
 
-/// Kind glyph for a capture.
 struct KindIcon: View {
     let kind: LibraryKind
     var size: CGFloat = 14
@@ -172,7 +165,6 @@ struct KindIcon: View {
     }
 }
 
-/// Hover highlight for rows.
 struct HoverRow: ViewModifier {
     var radius: CGFloat = Radius.control
     @State private var hovering = false
