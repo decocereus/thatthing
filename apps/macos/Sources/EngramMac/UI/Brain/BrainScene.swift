@@ -10,6 +10,13 @@ final class BrainScene: ObservableObject {
     @Published var hoveredArea: String?
     @Published var hoveredNode: String?
 
+    /// Precomputed per-graph indices so `Canvas` draws and hover hit-tests stay O(1) without
+    /// rebuilding filters/dictionaries 60–120 times per second.
+    private(set) var captures: [BrainNode] = []
+    private(set) var areas: [BrainNode] = []
+    private(set) var nodesByID: [String: BrainNode] = [:]
+    private(set) var nodeArea: [String: String] = [:]
+
     /// Camera in layout units. Eased toward the targets each frame.
     private(set) var camX: Double = 0, camY: Double = 0, camZoom: Double = 1
     private var targetX: Double = 0, targetY: Double = 0, targetZoom: Double = 1
@@ -39,11 +46,17 @@ final class BrainScene: ObservableObject {
 
     var isRoot: Bool { (graph?.root ?? "brain") == "brain" }
 
+    var isSettled: Bool {
+        abs(camX - targetX) < 1e-3 && abs(camY - targetY) < 1e-3
+            && abs(camZoom - targetZoom) < 1e-3 && abs(levelAlpha - targetAlpha) < 1e-3
+            && abs(mx) < 1e-3 && abs(my) < 1e-3 && pointer == nil
+    }
+
     // MARK: - Loading and levels
 
     func load(root: String) {
         pending?.cancel()
-        pending = Task { await fetch(root: root, enterFrom: nil) }
+        pending = Task { await fetch(root: root) }
     }
 
     func reload() {
@@ -52,8 +65,7 @@ final class BrainScene: ObservableObject {
         pending = Task {
             guard let fresh = try? await client.fetchBrainGraph(root: root) else { return }
             guard !Task.isCancelled else { return }
-            note(fresh)
-            graph = fresh
+            applyGraph(fresh)
         }
     }
 
@@ -73,14 +85,13 @@ final class BrainScene: ObservableObject {
         }
     }
 
-    private func fetch(root: String, enterFrom: BrainNode?) async {
+    private func fetch(root: String) async {
         loading = true
         defer { loading = false }
         guard let fresh = try? await client.fetchBrainGraph(root: root) else { return }
         guard !Task.isCancelled else { return }
         let previousRoot = graph?.root
         let goingUp = previousRoot.map { root.count < $0.count || root == "brain" } ?? false
-        note(fresh)
         // Arrive: when stepping in, start slightly zoomed out and settle; when stepping out,
         // start zoomed on the area we came from and pull back.
         if goingUp, let prev = previousRoot, let from = fresh.nodes.first(where: { "space:\($0.space)" == prev && $0.kind == "space" || $0.id == prev }) {
@@ -92,7 +103,23 @@ final class BrainScene: ObservableObject {
         targetX = 0; targetY = 0; targetZoom = 1; targetAlpha = 1
         hoveredArea = nil
         hoveredNode = nil
-        graph = fresh
+        applyGraph(fresh)
+    }
+
+    private func applyGraph(_ g: BrainGraph) {
+        note(g)
+        captures = g.nodes.filter(\.isCapture)
+        areas = g.nodes.filter { !$0.isCapture && $0.itemCount > 0 }
+        nodesByID = Dictionary(g.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var areaMap: [String: String] = [:]
+        areaMap.reserveCapacity(g.nodes.count)
+        for n in g.nodes {
+            if let key = Self.areaKey(n, root: g.root) {
+                areaMap[n.id] = key
+            }
+        }
+        nodeArea = areaMap
+        graph = g
     }
 
     private func note(_ g: BrainGraph) {
@@ -171,8 +198,7 @@ final class BrainScene: ObservableObject {
             if d < max(10, v.radius + 4), d < (best?.1 ?? .infinity) { best = (id, d) }
         }
         if let best {
-            let node = graph?.nodes.first { $0.id == best.0 }
-            return (best.0, node.flatMap { areaKey($0) })
+            return (best.0, nodeArea[best.0])
         }
         if let label = areaLabels.first(where: { $0.value.insetBy(dx: -8, dy: -6).contains(p) }) { return (nil, label.key) }
         return (nil, nil)
@@ -180,8 +206,12 @@ final class BrainScene: ObservableObject {
 
     /// At the root an area is a space; inside a space it is a group.
     func areaKey(_ n: BrainNode) -> String? {
-        guard let g = graph else { return nil }
-        if g.root == "brain" { return "space:\(n.space)" }
+        guard let root = graph?.root else { return nil }
+        return Self.areaKey(n, root: root)
+    }
+
+    private static func areaKey(_ n: BrainNode, root: String) -> String? {
+        if root == "brain" { return "space:\(n.space)" }
         if n.kind == "group" { return n.id }
         if let group = n.group { return "group:\(n.space)/\(group)" }
         return nil

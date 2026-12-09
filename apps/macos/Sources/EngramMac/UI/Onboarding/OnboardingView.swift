@@ -6,7 +6,6 @@ import SwiftUI
 struct OnboardingView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
-    let delegate: AppDelegate
     let finish: () -> Void
 
     @State private var forward = true
@@ -162,9 +161,7 @@ private struct VaultStep: View {
     }
 
     private var displayPath: String {
-        let path = client.status?.vaultDir ?? "~/Engram"
-        let home = NSHomeDirectory()
-        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+        Format.displayPath(client.status?.vaultDir ?? "~/Engram")
     }
 
     private var detail: String {
@@ -572,9 +569,7 @@ private struct ProofStep: View {
                             }
                             .buttonStyle(.outlineSmall)
                             Button(copiedPrompt ? "Copied" : "Copy prompt") {
-                                let pb = NSPasteboard.general
-                                pb.clearContents()
-                                pb.setString(prompt, forType: .string)
+                                Clipboard.copy(prompt)
                                 copiedPrompt = true
                             }
                             .buttonStyle(.outlineSmall)

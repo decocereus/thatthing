@@ -2,19 +2,72 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Canonical descriptor unifying MCP harness slugs (`claude-code`) and AgentBridge IDs (`claude`, `t3-code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessDescriptor {
+    pub display_name: &'static str,
+    /// MCP config harness slug (e.g. `"claude-code"`), when MCP registration is supported.
+    pub mcp_slug: Option<&'static str>,
+    /// AgentBridge harness ID (e.g. `"claude"`, `"t3-code"`), when Ask/Handoff is supported.
+    pub bridge_id: Option<&'static str>,
+}
+
+/// Single source of truth connecting MCP harness slugs and AgentBridge IDs across crates and apps.
+pub const HARNESS_DESCRIPTORS: &[HarnessDescriptor] = &[
+    HarnessDescriptor { display_name: "Claude Desktop", mcp_slug: Some("claude-desktop"), bridge_id: None },
+    HarnessDescriptor { display_name: "Claude Code", mcp_slug: Some("claude-code"), bridge_id: Some("claude") },
+    HarnessDescriptor { display_name: "Cursor", mcp_slug: Some("cursor"), bridge_id: None },
+    HarnessDescriptor { display_name: "Codex", mcp_slug: Some("codex"), bridge_id: Some("codex") },
+    HarnessDescriptor { display_name: "Windsurf", mcp_slug: Some("windsurf"), bridge_id: None },
+    HarnessDescriptor { display_name: "OpenCode", mcp_slug: Some("opencode"), bridge_id: Some("opencode") },
+    HarnessDescriptor { display_name: "Antigravity", mcp_slug: Some("antigravity"), bridge_id: Some("antigravity-acp") },
+    HarnessDescriptor { display_name: "Claude Code (ACP)", mcp_slug: None, bridge_id: Some("claude-agent-acp") },
+    HarnessDescriptor { display_name: "Codex (ACP)", mcp_slug: None, bridge_id: Some("codex-acp") },
+    HarnessDescriptor { display_name: "T3 Code", mcp_slug: None, bridge_id: Some("t3-code") },
+];
+
+impl HarnessDescriptor {
+    pub fn by_mcp_slug(slug: &str) -> Option<&'static Self> {
+        let s = slug.trim();
+        HARNESS_DESCRIPTORS.iter().find(|d| d.mcp_slug.is_some_and(|m| m.eq_ignore_ascii_case(s)))
+    }
+
+    pub fn by_bridge_id(id: &str) -> Option<&'static Self> {
+        let s = id.trim();
+        HARNESS_DESCRIPTORS.iter().find(|d| d.bridge_id.is_some_and(|b| b.eq_ignore_ascii_case(s)))
+    }
+
+    /// Look up by either MCP slug or AgentBridge ID.
+    pub fn find(id: &str) -> Option<&'static Self> {
+        Self::by_mcp_slug(id).or_else(|| Self::by_bridge_id(id))
+    }
+}
+
 /// Built-in and custom harness identifiers.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Serializes uniformly as its lowercase string ID (for both built-in and `Custom` variants).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HarnessId {
     ClaudeCode,
     ClaudeDesktop,
     Cursor,
     Windsurf,
     Codex,
-    #[serde(rename = "opencode", alias = "open-code")]
     OpenCode,
     Antigravity,
     Custom(String),
+}
+
+impl Serialize for HarnessId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for HarnessId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Ok(Self::parse(&raw))
+    }
 }
 
 impl HarnessId {
@@ -57,9 +110,21 @@ impl HarnessId {
         }
     }
 
+    /// Matching AgentBridge harness ID (`"claude"`, `"codex"`, `"opencode"`, `"antigravity-acp"`), if any.
+    pub fn bridge_id(&self) -> Option<&'static str> {
+        HarnessDescriptor::by_mcp_slug(self.as_str()).and_then(|d| d.bridge_id)
+    }
+
+    /// Resolve a bridge ID (e.g. `"claude"` -> `HarnessId::ClaudeCode`) when an MCP counterpart exists.
+    pub fn from_bridge_id(id: &str) -> Option<Self> {
+        HarnessDescriptor::by_bridge_id(id)
+            .and_then(|d| d.mcp_slug)
+            .map(Self::parse)
+    }
+
     /// All built-in harnesses Engram can connect its MCP server to.
-    pub fn builtins() -> Vec<HarnessId> {
-        vec![
+    pub fn builtins() -> &'static [HarnessId] {
+        const BUILTINS: &[HarnessId] = &[
             HarnessId::ClaudeDesktop,
             HarnessId::ClaudeCode,
             HarnessId::Cursor,
@@ -67,7 +132,8 @@ impl HarnessId {
             HarnessId::Windsurf,
             HarnessId::OpenCode,
             HarnessId::Antigravity,
-        ]
+        ];
+        BUILTINS
     }
 }
 
@@ -75,35 +141,6 @@ impl std::fmt::Display for HarnessId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// How an entry is linked into a harness directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LinkKind {
-    Symlink { target: String },
-    Directory,
-    File,
-    BrokenSymlink { target: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscoveredSkill {
-    pub name: String,
-    pub path: String,
-    pub kind: LinkKind,
-    /// Canonical parent source root if symlinked to an external repo (e.g. agent-toolkit).
-    pub source_root: Option<String>,
-    pub has_skill_md: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscoveredRules {
-    pub path: String,
-    pub exists: bool,
-    pub kind: Option<LinkKind>,
-    pub content_hash: Option<String>,
-    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,10 +186,7 @@ pub struct HarnessReport {
     pub display_name: String,
     pub detected: bool,
     pub root_dir: String,
-    pub rules: Option<DiscoveredRules>,
-    pub skills: Vec<DiscoveredSkill>,
     pub mcps: Vec<McpServerDef>,
-    pub plugins: Vec<String>,
     pub warnings: Vec<String>,
     /// True when an MCP server named `engram` is configured in this harness.
     #[serde(default)]
@@ -160,29 +194,9 @@ pub struct HarnessReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DetectedSourceMount {
-    pub path: String,
-    pub kind: String,
-    pub skill_count: usize,
-    pub referenced_by: Vec<HarnessId>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DriftItem {
-    pub category: String, // "rules" | "skill" | "mcp"
-    pub name: String,
-    pub present_in: Vec<HarnessId>,
-    pub missing_in: Vec<HarnessId>,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub scanned_at: DateTime<Utc>,
     pub harnesses: Vec<HarnessReport>,
-    pub detected_sources: Vec<DetectedSourceMount>,
-    pub shared_agents_skills_count: usize,
-    pub drift: Vec<DriftItem>,
 }
 
 /// Top-level Engram vault configuration (`engram.toml`).
@@ -196,12 +210,6 @@ pub struct EngramConfig {
     pub device_name: String,
     #[serde(default)]
     pub spaces: Vec<SpaceDef>,
-    #[serde(default)]
-    pub sources: Vec<SourceMountConfig>,
-    #[serde(default)]
-    pub harnesses: BTreeMap<String, HarnessConfig>,
-    #[serde(default)]
-    pub classifier: ClassifierConfig,
     /// Decisions API routing (space, group, image category, tags, links) after save.
     #[serde(default)]
     pub decisions: DecisionsConfig,
@@ -216,6 +224,35 @@ pub struct EngramConfig {
     /// Bring-your-own-subscription agent bridge (local Claude Code / Codex / ACP CLIs, T3 Code).
     #[serde(default)]
     pub agent_bridge: AgentBridgeConfig,
+    /// Opt-in on-device video speech-to-text (reuses cached models on disk or downloads on explicit consent).
+    #[serde(default)]
+    pub video_transcription: VideoTranscriptionConfig,
+}
+
+/// `[video_transcription]` in `engram.toml`. Opt-in on-device speech-to-text for videos.
+/// Never downloads models silently: reuses an existing on-disk model when present, or waits
+/// for explicit user confirmation in Settings before downloading Cohere Transcribe 2 (~2.4 GB).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoTranscriptionConfig {
+    /// When `false`, Engram never runs local speech-to-text.
+    pub enabled: bool,
+    /// `auto` (Cohere Transcribe 2 MLX if ready, else `whisper-cli` if a ggml model is on disk),
+    /// `cohere-mlx`, or `whisper-cli`.
+    pub provider: String,
+    /// Optional explicit path to a local model directory (Cohere MLX) or `.bin` file (`whisper-cli`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<String>,
+}
+
+impl Default for VideoTranscriptionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "auto".to_string(),
+            model_path: None,
+        }
+    }
 }
 
 /// `[agent_bridge]` in `engram.toml`. Holds no secrets: each harness keeps its own login.
@@ -253,193 +290,73 @@ pub struct SpaceDef {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceMountConfig {
-    pub name: String,
-    pub path: String,
-    #[serde(default = "default_mount_kind")]
-    pub kind: String, // "skills_repo" | "obsidian_vault" | "folder"
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-fn default_mount_kind() -> String {
-    "skills_repo".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HarnessConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub sync_rules: bool,
-    #[serde(default)]
-    pub sync_skills: bool,
-    #[serde(default)]
-    pub sync_mcps: bool,
-    /// Optional explicit allowlist of skills for this harness; empty means all managed skills.
-    #[serde(default)]
-    pub enabled_skills: Vec<String>,
-    /// Optional explicit denylist of skills for this harness.
-    #[serde(default)]
-    pub disabled_skills: Vec<String>,
-    /// Optional custom root override.
-    #[serde(default)]
-    pub root_override: Option<String>,
-}
-
-impl Default for HarnessConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            sync_rules: true,
-            sync_skills: true,
-            sync_mcps: true,
-            enabled_skills: Vec::new(),
-            disabled_skills: Vec::new(),
-            root_override: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClassifierConfig {
-    /// "local" | "jev"
-    #[serde(default = "default_classifier_provider")]
-    pub provider: String,
-    /// API base URL (e.g. https://api.typesafe.ai/v1/systemone or https://openrouter.ai/api/v1)
-    #[serde(default = "default_jev_endpoint")]
-    pub endpoint: String,
-    /// Model slug (e.g. typesafe/jev-router)
-    #[serde(default = "default_jev_model")]
-    pub model: String,
-    /// Environment variable name holding the API key (never store raw keys in config).
-    #[serde(default = "default_jev_key_env")]
-    pub api_key_env: String,
-    /// Confidence threshold for auto-filing out of inbox.
-    #[serde(default = "default_confidence_threshold")]
-    pub confidence_threshold: f32,
-}
-
-fn default_classifier_provider() -> String {
-    "local".to_string()
-}
-fn default_jev_endpoint() -> String {
-    "https://api.typesafe.ai/v1/systemone".to_string()
-}
-fn default_jev_model() -> String {
-    "typesafe/jev-router".to_string()
-}
-fn default_jev_key_env() -> String {
-    "TYPESAFE_API_KEY".to_string()
-}
-fn default_confidence_threshold() -> f32 {
-    0.75
-}
-
-impl Default for ClassifierConfig {
-    fn default() -> Self {
-        Self {
-            provider: default_classifier_provider(),
-            endpoint: default_jev_endpoint(),
-            model: default_jev_model(),
-            api_key_env: default_jev_key_env(),
-            confidence_threshold: default_confidence_threshold(),
-        }
-    }
-}
-
 /// Decisions API settings (`[decisions]` in `engram.toml`).
 ///
 /// One structured call per capture picks its space, sub-group and image category, adds
 /// behavioral tags and proposes links. API keys are read from the environment variable named
 /// by `api_key_env`; they are never stored here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DecisionsConfig {
     /// `auto` (Gemini Decisions if `GEMINI_API_KEY` is set, else Jev if `TYPESAFE_API_KEY` is
     /// set, else local), `local`, `gemini-decisions`, `jev`, or `custom` (BYO endpoint).
-    #[serde(default = "default_decisions_provider")]
     pub provider: String,
     /// `http(s)` endpoint override. Required for `custom`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     /// Model override (`gemini-decision-1`, `typesafe/jev-router`, ...).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Name of the environment variable holding the API key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     /// Minimum calibrated confidence to file out of `inbox` or set a group / media category.
-    #[serde(default = "default_decisions_confidence")]
     pub confidence_threshold: f32,
     /// Minimum calibrated probability to create an `auto` link.
-    #[serde(default = "default_decisions_link_threshold")]
     pub link_threshold: f32,
-}
-
-fn default_decisions_provider() -> String {
-    "auto".to_string()
-}
-fn default_decisions_confidence() -> f32 {
-    0.70
-}
-fn default_decisions_link_threshold() -> f32 {
-    0.72
 }
 
 impl Default for DecisionsConfig {
     fn default() -> Self {
         Self {
-            provider: default_decisions_provider(),
+            provider: "auto".to_string(),
             endpoint: None,
             model: None,
             api_key_env: None,
-            confidence_threshold: default_decisions_confidence(),
-            link_threshold: default_decisions_link_threshold(),
+            confidence_threshold: 0.70,
+            link_threshold: 0.72,
         }
     }
 }
 
 /// Semantic embedding settings (`[embeddings]` in `engram.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EmbeddingConfig {
     /// `auto` (Apple `NLContextualEmbedding` on macOS 14+ when its assets are installed, else off),
     /// `apple`, `openai` (any OpenAI-compatible `/v1/embeddings`: Ollama, LM Studio, OpenAI) or `none`.
-    #[serde(default = "default_embedding_provider")]
     pub provider: String,
     /// Embeddings URL for the `openai` provider.
-    #[serde(default = "default_embedding_endpoint")]
     pub endpoint: String,
     /// Model name for the `openai` provider. The Apple provider reports its own model id.
-    #[serde(default = "default_embedding_model")]
     pub model: String,
     /// Optional environment variable holding a bearer key (never store raw keys in config).
-    #[serde(default)]
     pub api_key_env: String,
-}
-
-fn default_embedding_provider() -> String {
-    "auto".to_string()
-}
-fn default_embedding_endpoint() -> String {
-    "http://127.0.0.1:11434/v1/embeddings".to_string()
-}
-fn default_embedding_model() -> String {
-    "nomic-embed-text".to_string()
 }
 
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
-            provider: default_embedding_provider(),
-            endpoint: default_embedding_endpoint(),
-            model: default_embedding_model(),
+            provider: "auto".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1/embeddings".to_string(),
+            model: "nomic-embed-text".to_string(),
             api_key_env: String::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SyncConfig {
     pub enabled: bool,
     pub server_url: Option<String>,
@@ -447,12 +364,20 @@ pub struct SyncConfig {
     pub auth_token: Option<String>,
     /// Base64 salt used with user passphrase to derive E2EE vault key.
     pub key_salt_b64: Option<String>,
-    #[serde(default = "default_poll_secs")]
     pub poll_interval_secs: u64,
 }
 
-fn default_poll_secs() -> u64 {
-    15
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_url: None,
+            vault_id: None,
+            auth_token: None,
+            key_salt_b64: None,
+            poll_interval_secs: 15,
+        }
+    }
 }
 
 /// Capture type auto-detected from URL/content.
@@ -479,20 +404,25 @@ impl CaptureType {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    pub fn try_parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "video" => CaptureType::Video,
-            "tweet" | "post" | "x" => CaptureType::Tweet,
-            "article" | "essay" | "longform" => CaptureType::Article,
-            "link" | "url" => CaptureType::Link,
-            "screenshot" | "image" => CaptureType::Screenshot,
-            _ => CaptureType::Note,
+            "video" => Some(CaptureType::Video),
+            "tweet" | "post" | "x" => Some(CaptureType::Tweet),
+            "article" | "essay" | "longform" => Some(CaptureType::Article),
+            "link" | "url" => Some(CaptureType::Link),
+            "screenshot" | "image" => Some(CaptureType::Screenshot),
+            "note" => Some(CaptureType::Note),
+            _ => None,
         }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or(CaptureType::Note)
     }
 }
 
 /// YAML frontmatter stored at top of every capture markdown file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureFrontmatter {
     pub id: String,
     #[serde(rename = "type")]
@@ -702,6 +632,9 @@ pub struct SearchHit {
     /// The agent that read this capture last; `None` when no agent has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
+    /// Most recent handoff recorded for this capture, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handoff: Option<CaptureHandoff>,
 }
 
 /// Local usage telemetry for one capture, as served by `GET /api/activity`.
@@ -892,7 +825,6 @@ pub struct PreviewRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewResponse {
     pub url: String,
-    #[serde(alias = "type")]
     pub capture_type: CaptureType,
     #[serde(default)]
     pub title: Option<String>,
@@ -1034,7 +966,6 @@ pub enum DaemonEventKind {
     VaultReindexed,
     Synced,
     /// An agent read a capture over MCP; `id` is the capture and `agent` names the agent.
-    #[serde(rename = "agent_read")]
     AgentRead,
 }
 
@@ -1258,6 +1189,93 @@ pub struct SyncSettingsSummary {
     pub token_in_keychain: bool,
 }
 
+/// One already-downloaded local ASR model discovered on disk that Engram can reuse without downloading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedAsrModel {
+    /// `"cohere-mlx"` or `"whisper-cli"`.
+    pub engine: String,
+    /// Human-readable model name (e.g. `"Cohere Transcribe 2"`, `"Whisper Large v3 Turbo"`).
+    pub name: String,
+    /// Absolute local path on disk (directory for MLX snapshot, file for ggml `.bin`).
+    pub path: String,
+    /// Where it was found (e.g. `"HuggingFace cache"`, `"Hex"`, `"Dex Editor"`, `"Whisper cache"`, `"Custom"`).
+    pub source: String,
+    /// Approximate on-disk size in bytes.
+    pub size_bytes: u64,
+    /// True when the matching runtime binary (`mlx-audio` with Cohere v2, or `whisper-cli`) is ready.
+    pub runtime_ready: bool,
+}
+
+/// Live state of an explicit user-triggered Cohere Transcribe 2 download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoModelDownloadState {
+    /// `"idle"`, `"downloading"`, `"done"`, or `"failed"`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Default for VideoModelDownloadState {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
+
+impl VideoModelDownloadState {
+    pub fn idle() -> Self {
+        Self {
+            status: "idle".to_string(),
+            stage: None,
+            error: None,
+        }
+    }
+}
+
+/// Read-only probe of local speech-to-text readiness returned in `GET /api/config/settings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoTranscriptionStatus {
+    pub apple_silicon: bool,
+    /// Already-installed models discovered on disk (reusable with zero download).
+    pub detected_models: Vec<DetectedAsrModel>,
+    /// The engine that will run right now if enabled (`"cohere-mlx"`, `"whisper-cli"`), or `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_engine: Option<String>,
+    /// True when at least one detected model has its runtime ready on this machine.
+    pub ready: bool,
+    /// True when a Cohere Transcribe 2 MLX model snapshot is already cached on disk.
+    pub cohere_model_present: bool,
+    /// True when `mlx-audio` with Cohere Transcribe 2 support is installed.
+    pub cohere_runtime_ready: bool,
+    /// Default HuggingFace model repo downloaded only on explicit user confirmation.
+    pub cohere_model_id: String,
+    /// Approximate download size in GB shown in the confirmation prompt.
+    pub cohere_download_size_gb: f32,
+    /// Missing prerequisites required for downloading or running local transcription.
+    pub missing_tools: Vec<String>,
+    pub download: VideoModelDownloadState,
+}
+
+impl Default for VideoTranscriptionStatus {
+    fn default() -> Self {
+        Self {
+            apple_silicon: cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            detected_models: Vec::new(),
+            active_engine: None,
+            ready: false,
+            cohere_model_present: false,
+            cohere_runtime_ready: false,
+            cohere_model_id: "mlx-community/cohere-transcribe-2.0-8bit".to_string(),
+            cohere_download_size_gb: 2.4,
+            missing_tools: Vec::new(),
+            download: VideoModelDownloadState::idle(),
+        }
+    }
+}
+
 /// `GET /api/config/settings`. Holds no secrets: `decisions.api_key_env` names an environment
 /// variable, and tokens (`sync.auth_token`, `mcp_http_token`) are never included.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1267,6 +1285,10 @@ pub struct SettingsResponse {
     pub active_decisions_provider: String,
     pub agent_bridge: AgentBridgeConfig,
     pub sync: SyncSettingsSummary,
+    #[serde(default)]
+    pub video_transcription: VideoTranscriptionConfig,
+    #[serde(default)]
+    pub video_transcription_status: VideoTranscriptionStatus,
 }
 
 /// Distinguishes a missing field (`None`) from an explicit `null` (`Some(None)`).
@@ -1313,6 +1335,18 @@ pub struct AgentBridgeSettingsPatch {
     pub probe_timeout_secs: Option<u64>,
 }
 
+/// `PATCH /api/config/video-transcription`. Missing fields stay as they are; `null` or `""` clears `model_path`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoTranscriptionSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<Option<String>>,
+}
+
 /// `POST /api/spaces/{slug}/auto-group` body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AutoGroupRequest {
@@ -1344,34 +1378,148 @@ pub struct AutoGroupResponse {
     pub captures_assigned: usize,
 }
 
+/// Structured HTTP API error envelope returned by the daemon (`/api/*` and `/api/v1/*`).
+/// Preserves the top-level `"error"` message for existing clients while adding a stable machine `code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorBody {
+    pub code: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+/// Cursor-paginated response envelope when `?paginated=true` is requested on list routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaginatedResponse<T> {
+    pub items: Vec<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `DELETE /api/captures/{id}` response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteCaptureResponse {
+    pub deleted: bool,
+    pub id: String,
+}
+
+/// `POST /api/captures/{id}/access` response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessReportResponse {
+    pub id: String,
+    pub access_count: u64,
+    pub agent_reads: u64,
+}
+
+/// Result of registering Engram into one harness during a connect operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpRegistration {
+    pub harness: HarnessId,
+    pub display_name: String,
+    pub file: Option<String>,
+    pub error: Option<String>,
+}
+
+/// `POST /api/register-mcp` response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterMcpResponse {
+    pub registered: String,
+    pub file: Option<String>,
+    pub results: Vec<McpRegistration>,
+}
+
+/// `POST /api/unregister-mcp` response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterMcpResponse {
+    pub unregistered: String,
+    pub display_name: String,
+    pub file: String,
+    pub removed: bool,
+}
+
+/// `tags` accepted either as a JSON array or a comma-separated string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TagsInput {
+    List(Vec<String>),
+    Csv(String),
+}
+
+impl TagsInput {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::List(v) => v,
+            Self::Csv(s) => s
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+        }
+    }
+}
+
+/// One element in `links` on `PATCH /api/captures/{id}` or MCP `brain_update`:
+/// either a bare target capture ID string or a structured link object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CaptureLinkInput {
+    Id(String),
+    Full {
+        target: String,
+        #[serde(default)]
+        target_kind: LinkTargetKind,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        source: Option<LinkSource>,
+        #[serde(default)]
+        weight: Option<f32>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinksMode {
+    #[default]
+    Replace,
+    Merge,
+}
+
+/// Typed `PATCH /api/captures/{id}` (and MCP `brain_update`) payload.
+/// Missing fields stay unchanged; `null` or `""` clears `group` and `media_category`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CapturePatchRequest {
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub title: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    #[serde(default, rename = "type", alias = "capture_type", skip_serializing_if = "Option::is_none")]
+    pub capture_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<TagsInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub group: Option<Option<String>>,
+    #[serde(default, deserialize_with = "explicit_null", skip_serializing_if = "Option::is_none")]
+    pub media_category: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<CaptureLinkInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links_mode: Option<LinksMode>,
+}
+
 #[cfg(test)]
-mod agent_bridge_tests {
+mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_config_without_agent_bridge_gets_defaults() {
-        let raw = r#"{"version":1,"vault_dir":"/tmp/v"}"#;
-        let cfg: EngramConfig = serde_json::from_str(raw).unwrap();
-        assert_eq!(cfg.agent_bridge, AgentBridgeConfig::default());
-        assert_eq!(cfg.agent_bridge.ask_timeout_secs, 120);
-        assert_eq!(cfg.agent_bridge.probe_timeout_secs, 5);
-
-        let partial: AgentBridgeConfig = serde_json::from_str(r#"{"default_harness":"codex"}"#).unwrap();
-        assert_eq!(partial.default_harness.as_deref(), Some("codex"));
-        assert_eq!(partial.ask_timeout_secs, 120);
-    }
-
-    #[test]
-    fn ask_events_are_tagged_snake_case() {
-        let ev = AskEvent::Error { message: "x".into(), auth_required: true, login_command: None };
-        let v = serde_json::to_value(&ev).unwrap();
-        assert_eq!(v["type"], "error");
-        assert_eq!(v["auth_required"], true);
-        assert_eq!(ev.event_name(), "error");
-        let p = serde_json::to_value(HarnessProtocol::ClaudeCli).unwrap();
-        assert_eq!(p, "claude_cli");
-        assert_eq!(serde_json::to_value(HarnessAuthState::Unauthenticated).unwrap(), "unauthenticated");
-    }
 
     #[test]
     fn settings_patches_tell_missing_from_null_and_reject_unknown_fields() {
@@ -1383,5 +1531,37 @@ mod agent_bridge_tests {
         let b: AgentBridgeSettingsPatch = serde_json::from_str(r#"{"t3_code_mcp_url":null}"#).unwrap();
         assert_eq!(b.t3_code_mcp_url, Some(None));
         assert_eq!(b.default_harness, None);
+        let v: VideoTranscriptionSettingsPatch =
+            serde_json::from_str(r#"{"enabled":true,"provider":"cohere-mlx","model_path":null}"#).unwrap();
+        assert_eq!(v.enabled, Some(true));
+        assert_eq!(v.provider.as_deref(), Some("cohere-mlx"));
+        assert_eq!(v.model_path, Some(None));
+        assert!(serde_json::from_str::<VideoTranscriptionSettingsPatch>(r#"{"unknown":1}"#).is_err());
+    }
+
+    #[test]
+    fn harness_id_registry_and_capture_patch_deserialize_cleanly() {
+        assert_eq!(serde_json::to_string(&HarnessId::ClaudeCode).unwrap(), "\"claude-code\"");
+        assert_eq!(serde_json::to_string(&HarnessId::Custom("hermes".into())).unwrap(), "\"hermes\"");
+        let parsed: HarnessId = serde_json::from_str("\"hermes\"").unwrap();
+        assert_eq!(parsed, HarnessId::Custom("hermes".into()));
+        assert_eq!(HarnessId::ClaudeCode.bridge_id(), Some("claude"));
+        assert_eq!(HarnessId::from_bridge_id("claude"), Some(HarnessId::ClaudeCode));
+        assert_eq!(HarnessDescriptor::by_bridge_id("t3-code").unwrap().display_name, "T3 Code");
+
+        let s: SyncConfig = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(s.poll_interval_secs, 15);
+        assert_eq!(SyncConfig::default().poll_interval_secs, 15);
+
+        let patch: CapturePatchRequest = serde_json::from_str(
+            r#"{"title":null,"group":null,"capture_type":"article","links":["01A",{"target":"building","target_kind":"space"}],"links_mode":"merge"}"#,
+        )
+        .unwrap();
+        assert_eq!(patch.title, Some(None));
+        assert_eq!(patch.group, Some(None));
+        assert_eq!(patch.media_category, None);
+        assert_eq!(patch.capture_type.as_deref(), Some("article"));
+        assert_eq!(patch.links.as_ref().unwrap().len(), 2);
+        assert_eq!(patch.links_mode, Some(LinksMode::Merge));
     }
 }

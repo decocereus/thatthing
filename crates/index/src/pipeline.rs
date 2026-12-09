@@ -1,26 +1,133 @@
 //! Shared capture pipeline (enrich → classify → write → index) used by the CLI,
 //! the daemon HTTP API and the MCP server.
 
-use crate::classifier::{build_classifier, Classification, ClassifyInput, LocalClassifier};
+use crate::classifier::{Classification, ClassifyInput, LocalClassifier};
 use crate::decisions::{
     split_group_choice, DecisionCandidateNeighbor, DecisionEngine, DecisionImage, DecisionInput, DecisionOutcome,
     DecisionThresholds, LocalDecisionsEngine, MAX_DECISION_IMAGE_BYTES, MAX_NEIGHBOR_QUESTIONS,
 };
 use crate::enrich::{enrich_url, EnrichedContent};
+use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
 use engram_core::{
     capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
-    extract_domain, extract_url_from_content, load_capture_file, merge_links, normalize_group_path,
-    normalize_media_category, read_capture_by_id,
-    refresh_derived_metadata, remove_link, sanitize_attachment_ext, sanitize_link, save_capture_item,
-    write_capture, write_capture_with_status, VaultPaths,
+    extract_domain, extract_url_from_content, list_captures, load_capture_file, load_config,
+    load_or_init_config, lock_config, merge_links, merge_ocr_text, normalize_group_path,
+    normalize_media_category, normalize_tags, read_capture_at, read_capture_by_id,
+    refresh_derived_metadata, remove_link, sanitize_attachment_ext, sanitize_link,
+    save_capture_item, save_config, slugify, write_capture, write_capture_with_status, VaultPaths,
 };
 use engram_protocol::{
-    CaptureItem, CaptureLink, CaptureRequest, CaptureType, EngramConfig, LinkSource, LinkTargetKind, SearchHit,
-    SpaceDef,
+    CaptureItem, CaptureLink, CaptureLinkInput, CapturePatchRequest, CaptureRequest, CaptureType,
+    EngramConfig, LinkSource, LinkTargetKind, LinksMode, SearchHit, SpaceDef,
 };
+use std::fmt;
 use std::time::Duration;
+
+/// Typed errors for space creation and deletion so HTTP and MCP layers share one implementation.
+#[derive(Debug)]
+pub enum SpaceError {
+    Invalid(String),
+    Conflict(String),
+    NotFound(String),
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for SpaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(m) | Self::Conflict(m) | Self::NotFound(m) => f.write_str(m),
+            Self::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for SpaceError {}
+
+impl From<anyhow::Error> for SpaceError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
+}
+
+/// Create a new space in `engram.toml` under `config.lock`.
+pub fn create_space(
+    paths: &VaultPaths,
+    name: &str,
+    slug_override: Option<&str>,
+    description: &str,
+) -> std::result::Result<(SpaceDef, Vec<SpaceDef>), SpaceError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SpaceError::Invalid("space name is required".into()));
+    }
+    let raw_slug = slug_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(name);
+    let slug = slugify(raw_slug);
+    if slug.is_empty() {
+        return Err(SpaceError::Invalid("space name needs letters or digits".into()));
+    }
+    let _file_lock = lock_config(paths)?;
+    let (_, mut cfg) = load_or_init_config(&paths.root)?;
+    if cfg.spaces.iter().any(|s| s.slug == slug) {
+        return Err(SpaceError::Conflict(format!("space `{slug}` already exists")));
+    }
+    let created = SpaceDef {
+        slug,
+        name: name.to_string(),
+        description: description.trim().to_string(),
+    };
+    cfg.spaces.push(created.clone());
+    save_config(paths, &cfg)?;
+    Ok((created, cfg.spaces))
+}
+
+/// Delete a space from `engram.toml` (saving config BEFORE scanning/moving captures so concurrent
+/// enrichment/Decisions workers cannot file new items into the deleted space) and reassign its
+/// captures to `inbox` with `group = None`, updating SQLite incrementally.
+pub fn delete_space(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    slug: &str,
+) -> std::result::Result<(Vec<String>, Vec<SpaceDef>), SpaceError> {
+    let slug = slug.trim();
+    if slug == "inbox" {
+        return Err(SpaceError::Invalid("the inbox space cannot be deleted".into()));
+    }
+    let _file_lock = lock_config(paths)?;
+    let (_, mut cfg) = load_or_init_config(&paths.root)?;
+    let existed = cfg.spaces.iter().any(|s| s.slug == slug);
+    if existed {
+        cfg.spaces.retain(|s| s.slug != slug);
+        // Persist removal first so any concurrent enrichment reloading engram.toml under its
+        // capture lock sees `slug` is gone before we sweep existing captures.
+        save_config(paths, &cfg)?;
+    }
+
+    let mut moved_ids = Vec::new();
+    for item in list_captures(paths)? {
+        if item.frontmatter.space != slug {
+            continue;
+        }
+        let mut did_move = false;
+        update_loaded_capture(paths, index, &item, |current| {
+            let in_space = current.frontmatter.space == slug;
+            if in_space {
+                current.frontmatter.space = "inbox".into();
+                current.frontmatter.group = None;
+                did_move = true;
+            }
+            Ok(in_space)
+        })?;
+        if did_move {
+            moved_ids.push(item.frontmatter.id);
+        }
+    }
+    if !existed && moved_ids.is_empty() {
+        return Err(SpaceError::NotFound(format!("space not found: {slug}")));
+    }
+    Ok((moved_ids, cfg.spaces))
+}
 
 /// `enrichment_status` values.
 pub const ENRICHMENT_PENDING: &str = "pending";
@@ -131,8 +238,31 @@ pub fn apply_enrichment_to_request(req: &mut CaptureRequest, url: &str, enriched
 pub async fn capture_with_enrichment(
     paths: &VaultPaths,
     cfg: &EngramConfig,
-    mut req: CaptureRequest,
+    req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
+    let (req, space, runner_up_space, auto_tags, confidence) =
+        prepare_capture_with_enrichment(cfg, req).await;
+    let index = BrainIndex::open(&paths.index_db)?;
+    finish_capture_write(paths, &index, req, space, runner_up_space, auto_tags, confidence, None)
+}
+
+pub(crate) async fn capture_with_enrichment_on(
+    paths: &VaultPaths,
+    pool: &BrainPool,
+    cfg: &EngramConfig,
+    req: CaptureRequest,
+) -> Result<CaptureOutcome> {
+    let (req, space, runner_up_space, auto_tags, confidence) =
+        prepare_capture_with_enrichment(cfg, req).await;
+    pool.with_write(|index| {
+        finish_capture_write(paths, index, req, space, runner_up_space, auto_tags, confidence, None)
+    })
+}
+
+async fn prepare_capture_with_enrichment(
+    cfg: &EngramConfig,
+    mut req: CaptureRequest,
+) -> (CaptureRequest, String, Option<String>, Vec<String>, f32) {
     let url = request_url(&req);
     let mut ctype = initial_capture_type(&req, url.as_deref());
 
@@ -148,32 +278,8 @@ pub async fn capture_with_enrichment(
         }
     }
 
-    let explicit_space = req.space.clone().filter(|s| !s.trim().is_empty());
-    let (space, runner_up_space, auto_tags, confidence) = match explicit_space {
-        Some(sp) => (sp, None, Vec::new(), 1.0),
-        None => {
-            let cls = build_classifier(&cfg.classifier);
-            let res = cls
-                .classify(&ClassifyInput {
-                    content: classification_content(&req),
-                    intent: req.intent.clone(),
-                    title: req.title.clone(),
-                    source_url: url.clone(),
-                    capture_type: ctype,
-                    spaces: cfg.spaces.clone(),
-                })
-                .await?;
-            (res.space, res.runner_up_space, res.tags, res.confidence)
-        }
-    };
-
-    resolve_auto_group(paths, &mut req, &space);
-    let item = write_capture(paths, &req, space, auto_tags, confidence)?;
-    BrainIndex::open(&paths.index_db)?.upsert_capture(&item)?;
-    Ok(CaptureOutcome {
-        item,
-        runner_up_space,
-    })
+    let (space, runner_up_space, auto_tags, confidence) = classify_request(cfg, &req, url, ctype);
+    (req, space, runner_up_space, auto_tags, confidence)
 }
 
 /// Save a capture without any network work: local classification, write, index.
@@ -184,6 +290,16 @@ pub async fn capture_with_enrichment(
 pub fn capture_without_enrichment(
     paths: &VaultPaths,
     cfg: &EngramConfig,
+    req: CaptureRequest,
+) -> Result<CaptureOutcome> {
+    let index = BrainIndex::open(&paths.index_db)?;
+    capture_without_enrichment_on(paths, &index, cfg, req)
+}
+
+pub(crate) fn capture_without_enrichment_on(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    cfg: &EngramConfig,
     mut req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
     let pending = enrichment_target(&req).is_some();
@@ -192,13 +308,22 @@ pub fn capture_without_enrichment(
     if req.source_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
         req.source_url = url.clone();
     }
+    let (space, runner_up_space, auto_tags, confidence) = classify_request(cfg, &req, url, ctype);
+    let status = pending.then(|| ENRICHMENT_PENDING.to_string());
+    finish_capture_write(paths, index, req, space, runner_up_space, auto_tags, confidence, status)
+}
 
-    let explicit_space = req.space.clone().filter(|s| !s.trim().is_empty());
-    let (space, runner_up_space, auto_tags, confidence) = match explicit_space {
+fn classify_request(
+    cfg: &EngramConfig,
+    req: &CaptureRequest,
+    url: Option<String>,
+    ctype: CaptureType,
+) -> (String, Option<String>, Vec<String>, f32) {
+    match req.space.clone().filter(|s| !s.trim().is_empty()) {
         Some(sp) => (sp, None, Vec::new(), 1.0),
         None => {
-            let res = LocalClassifier::new(cfg.classifier.confidence_threshold).classify_sync(&ClassifyInput {
-                content: classification_content(&req),
+            let res = LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
+                content: classification_content(req),
                 intent: req.intent.clone(),
                 title: req.title.clone(),
                 source_url: url,
@@ -207,28 +332,36 @@ pub fn capture_without_enrichment(
             });
             (res.space, res.runner_up_space, res.tags, res.confidence)
         }
-    };
+    }
+}
 
-    resolve_auto_group(paths, &mut req, &space);
-    let status = pending.then(|| ENRICHMENT_PENDING.to_string());
-    let item = write_capture_with_status(paths, &req, space, auto_tags, confidence, status)?;
-    BrainIndex::open(&paths.index_db)?.upsert_capture(&item)?;
-    Ok(CaptureOutcome {
-        item,
-        runner_up_space,
-    })
+#[allow(clippy::too_many_arguments)]
+fn finish_capture_write(
+    paths: &VaultPaths,
+    index: &BrainIndex,
+    mut req: CaptureRequest,
+    space: String,
+    runner_up_space: Option<String>,
+    auto_tags: Vec<String>,
+    confidence: f32,
+    status: Option<String>,
+) -> Result<CaptureOutcome> {
+    resolve_auto_group(index, &mut req, &space);
+    let item = match status {
+        Some(s) => write_capture_with_status(paths, &req, space, auto_tags, confidence, Some(s))?,
+        None => write_capture(paths, &req, space, auto_tags, confidence)?,
+    };
+    index.upsert_capture(&item)?;
+    Ok(CaptureOutcome { item, runner_up_space })
 }
 
 /// If the caller did not specify a group and the resolved space already has a group whose name
 /// appears in the capture's intent, title, or content, file directly into that group so save
 /// matches `/api/classify/preview`.
-fn resolve_auto_group(paths: &VaultPaths, req: &mut CaptureRequest, space: &str) {
+fn resolve_auto_group(idx: &BrainIndex, req: &mut CaptureRequest, space: &str) {
     if req.group.as_deref().is_some_and(|g| !g.trim().is_empty()) || space == "inbox" {
         return;
     }
-    let Ok(idx) = BrainIndex::open(&paths.index_db) else {
-        return;
-    };
     let Ok(mut by_space) = idx.distinct_groups_by_space() else {
         return;
     };
@@ -242,7 +375,216 @@ fn resolve_auto_group(paths: &VaultPaths, req: &mut CaptureRequest, space: &str)
     }
 }
 
-/// Read-modify-write one capture under its write lock, then re-index it.
+/// O(1) lookup via the SQLite `rel_path` index, falling back to disk scan on miss.
+pub(crate) fn read_capture_indexed(paths: &VaultPaths, index: &BrainIndex, id: &str) -> Result<Option<CaptureItem>> {
+    if let Some(rel) = index.rel_path_for_id(id)? {
+        if let Some(item) = read_capture_at(paths, &rel)? {
+            if item.frontmatter.id == id {
+                return Ok(Some(item));
+            }
+        }
+    }
+    read_capture_by_id(paths, id)
+}
+
+/// Validated, target-resolved capture edit ready to apply under a capture write lock.
+#[derive(Debug, Clone)]
+pub struct ValidatedCapturePatch {
+    pub title: Option<String>,
+    pub space: Option<String>,
+    pub capture_type: Option<CaptureType>,
+    pub intent: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub pinned: Option<bool>,
+    pub body: Option<String>,
+    pub ocr_text: Option<String>,
+    /// `None` = leave unchanged; `Some(None)` = clear; `Some(Some(v))` = set normalized path.
+    pub group: Option<Option<String>>,
+    pub media_category: Option<Option<String>>,
+    pub links: Option<Vec<CaptureLink>>,
+    pub links_mode: LinksMode,
+}
+
+/// Validate a typed [`CapturePatchRequest`] and resolve capture link targets (including unique
+/// prefixes) against `index`. Shared by HTTP `PATCH /api/captures/{id}` and MCP `brain_update`.
+pub fn validate_capture_patch(
+    index: &BrainIndex,
+    source_id: &str,
+    req: &CapturePatchRequest,
+    max_source: LinkSource,
+) -> std::result::Result<ValidatedCapturePatch, String> {
+    let title = match &req.title {
+        None => None,
+        Some(None) => return Err("title must be a non-empty string".into()),
+        Some(Some(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("title cannot be empty".into());
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let group = match &req.group {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => {
+            if s.trim().is_empty() {
+                Some(None)
+            } else {
+                let norm = normalize_group_path(s)
+                    .ok_or_else(|| format!("invalid group path: {s:?}"))?;
+                Some(Some(norm))
+            }
+        }
+    };
+    let media_category = match &req.media_category {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => {
+            if s.trim().is_empty() {
+                Some(None)
+            } else {
+                let norm = normalize_media_category(s)
+                    .ok_or_else(|| format!("invalid media_category: {s:?}"))?;
+                Some(Some(norm))
+            }
+        }
+    };
+    let links = match &req.links {
+        None => None,
+        Some(items) => {
+            let mut resolved = Vec::with_capacity(items.len());
+            for raw in items {
+                let link = match raw {
+                    CaptureLinkInput::Id(target) => CaptureLink {
+                        target: target.clone(),
+                        target_kind: LinkTargetKind::Capture,
+                        reason: None,
+                        source: max_source,
+                        weight: 1.0,
+                    },
+                    CaptureLinkInput::Full {
+                        target,
+                        target_kind,
+                        reason,
+                        source,
+                        weight,
+                    } => {
+                        let mut src = source.unwrap_or(max_source);
+                        if src.rank() > max_source.rank() {
+                            src = max_source;
+                        }
+                        CaptureLink {
+                            target: target.clone(),
+                            target_kind: *target_kind,
+                            reason: reason.clone(),
+                            source: src,
+                            weight: weight.unwrap_or(1.0),
+                        }
+                    }
+                };
+                if let Some(clean) = sanitize_link(link) {
+                    resolved.push(resolve_link_target(index, source_id, clean)?);
+                }
+            }
+            Some(resolved)
+        }
+    };
+
+    Ok(ValidatedCapturePatch {
+        title,
+        space: req.space.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        capture_type: req
+            .capture_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CaptureType::parse),
+        intent: req.intent.as_deref().map(|s| s.trim().to_string()),
+        tags: req.tags.clone().map(|t| normalize_tags(t.into_vec())),
+        status: req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            match s.to_ascii_lowercase().as_str() {
+                "archived" | "archive" => "archived".to_string(),
+                _ => "active".to_string(),
+            }
+        }),
+        pinned: req.pinned,
+        body: req.body.as_deref().map(|s| s.trim().to_string()),
+        ocr_text: req.ocr_text.clone(),
+        group,
+        media_category,
+        links,
+        links_mode: req.links_mode.unwrap_or_default(),
+    })
+}
+
+/// Apply a [`ValidatedCapturePatch`] to `item`. Returns `(changed, ocr_merged)`.
+pub fn apply_capture_patch(
+    item: &mut CaptureItem,
+    patch: &ValidatedCapturePatch,
+    link_source: LinkSource,
+) -> (bool, bool) {
+    let before_fm = item.frontmatter.clone();
+    let before_body = item.body.clone();
+    let fm = &mut item.frontmatter;
+    if let Some(t) = &patch.title {
+        fm.title = t.clone();
+    }
+    if let Some(sp) = &patch.space {
+        fm.space = sp.clone();
+        if link_source == LinkSource::User {
+            fm.confidence = 1.0;
+        }
+    }
+    if let Some(intent) = &patch.intent {
+        fm.intent = intent.clone();
+    }
+    if let Some(ct) = &patch.capture_type {
+        fm.capture_type = ct.clone();
+    }
+    if let Some(st) = &patch.status {
+        fm.status = st.clone();
+    }
+    if let Some(tags) = &patch.tags {
+        fm.tags = tags.clone();
+    }
+    if let Some(p) = patch.pinned {
+        fm.pinned = p;
+    }
+    if let Some(group) = &patch.group {
+        fm.group = group.clone();
+    }
+    if let Some(mc) = &patch.media_category {
+        fm.media_category = mc.clone();
+    }
+    if let Some(links) = &patch.links {
+        let mut incoming = links.clone();
+        incoming.retain(|l| !(l.target_kind == LinkTargetKind::Capture && l.target == fm.id));
+        if patch.links_mode == LinksMode::Replace {
+            fm.links.retain(|l| l.source.rank() > link_source.rank());
+        }
+        merge_links(&mut fm.links, incoming);
+    }
+    if let Some(body) = &patch.body {
+        let previous = std::mem::replace(&mut item.body, body.clone());
+        refresh_derived_metadata(item, Some(&previous));
+    }
+    let mut ocr_merged = false;
+    if let Some(ocr) = &patch.ocr_text {
+        if !ocr.trim().is_empty() {
+            if let Some(merged) = merge_ocr_text(&item.body, &item.frontmatter.intent, ocr) {
+                let previous = std::mem::replace(&mut item.body, merged);
+                refresh_derived_metadata(item, Some(&previous));
+                ocr_merged = previous != item.body;
+            }
+        }
+    }
+    let changed = before_fm != item.frontmatter || before_body != item.body;
+    (changed, ocr_merged)
+}
+
+/// Read-modify-write one capture under its cross-process write lock, then re-index it.
 ///
 /// `edit` gets the capture as it is on disk now and returns whether to save it.
 /// Returns `None` when no capture matches `id` (or it was deleted meanwhile).
@@ -250,14 +592,14 @@ pub fn update_capture<F>(paths: &VaultPaths, index: &BrainIndex, id: &str, edit:
 where
     F: FnOnce(&mut CaptureItem) -> Result<bool>,
 {
-    match read_capture_by_id(paths, id)? {
+    match read_capture_indexed(paths, index, id)? {
         Some(found) => update_loaded_capture(paths, index, &found, edit),
         None => Ok(None),
     }
 }
 
 /// [`update_capture`] for a capture already loaded (e.g. from `list_captures`): skips the
-/// ID lookup, still re-reads its file under the lock before `edit` runs.
+/// ID lookup, still re-reads its file under the cross-process lock before `edit` runs.
 pub fn update_loaded_capture<F>(
     paths: &VaultPaths,
     index: &BrainIndex,
@@ -267,7 +609,7 @@ pub fn update_loaded_capture<F>(
 where
     F: FnOnce(&mut CaptureItem) -> Result<bool>,
 {
-    let _write = capture_write_lock(&found.frontmatter.id);
+    let _write = capture_write_lock(paths, &found.frontmatter.id)?;
     let path = paths.root.join(&found.rel_path);
     if !path.exists() {
         return Ok(None);
@@ -391,17 +733,18 @@ pub fn apply_auto_links(
     Ok(item.filter(|_| changed))
 }
 
-/// Permanently delete a capture's files and SQLite index row under the same per-capture write lock
-/// so concurrent background enrichment or watcher events cannot resurrect the deleted row.
+/// Permanently delete a capture's files and SQLite index row under the same cross-process
+/// write lock so concurrent background enrichment, watcher events, or stdio MCP calls cannot
+/// resurrect the deleted row.
 pub fn delete_capture_locked(
     paths: &VaultPaths,
     index: &BrainIndex,
     id: &str,
 ) -> Result<Option<CaptureItem>> {
-    let Some(found) = read_capture_by_id(paths, id)? else {
+    let Some(found) = read_capture_indexed(paths, index, id)? else {
         return Ok(None);
     };
-    let _write = capture_write_lock(&found.frontmatter.id);
+    let _write = capture_write_lock(paths, &found.frontmatter.id)?;
     let Some(removed) = engram_core::remove_capture_files_unlocked(paths, &found)? else {
         return Ok(None);
     };
@@ -412,16 +755,30 @@ pub fn delete_capture_locked(
 /// Enrich an already-saved capture from its `source_url` and merge the result back.
 ///
 /// The network call runs without any lock. The merge re-reads the capture from disk
-/// under its write lock, so edits made while the fetch was in flight survive.
-/// Returns `None` if the capture no longer exists.
+/// under its cross-process write lock, so edits, archives, space pins, and space deletions
+/// made while the fetch was in flight are all respected.
+/// Returns `None` if the capture no longer exists or was archived.
 pub async fn enrich_capture_by_id(
     paths: &VaultPaths,
     cfg: &EngramConfig,
     id: &str,
 ) -> Result<Option<CaptureItem>> {
-    let Some(initial) = read_capture_by_id(paths, id)? else {
+    let pool = BrainPool::open(&paths.index_db)?;
+    enrich_capture_on(paths, &pool, cfg, id).await
+}
+
+pub(crate) async fn enrich_capture_on(
+    paths: &VaultPaths,
+    pool: &BrainPool,
+    cfg: &EngramConfig,
+    id: &str,
+) -> Result<Option<CaptureItem>> {
+    let Some(initial) = pool.with_read(|idx| read_capture_indexed(paths, idx, id))? else {
         return Ok(None);
     };
+    if initial.frontmatter.status == "archived" {
+        return Ok(None);
+    }
     let url = initial
         .frontmatter
         .source_url
@@ -438,31 +795,35 @@ pub async fn enrich_capture_by_id(
     };
     let found = has_enriched_content(&enriched);
 
-    // Classify the enriched text before taking the lock: the classifier may call the network.
     let fm = &initial.frontmatter;
     let reclassified = if found && fm.space == "inbox" && fm.confidence < 1.0 {
         let mut preview = initial.clone();
-        merge_enrichment(&initial, &mut preview, enriched.clone(), None, found);
-        build_classifier(&cfg.classifier)
-            .classify(&ClassifyInput {
-                content: preview.body,
-                intent: preview.frontmatter.intent,
-                title: Some(preview.frontmatter.title),
-                source_url: url,
-                capture_type: preview.frontmatter.capture_type,
-                spaces: cfg.spaces.clone(),
-            })
-            .await
-            .ok()
+        merge_enrichment(&initial, &mut preview, enriched.clone(), None, found, &cfg.spaces);
+        Some(LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
+            content: preview.body,
+            intent: preview.frontmatter.intent,
+            title: Some(preview.frontmatter.title),
+            source_url: url,
+            capture_type: preview.frontmatter.capture_type,
+            spaces: cfg.spaces.clone(),
+        }))
     } else {
         None
     };
 
-    let index = BrainIndex::open(&paths.index_db)?;
-    update_loaded_capture(paths, &index, &initial, |current| {
-        merge_enrichment(&initial, current, enriched, reclassified.as_ref(), found);
-        Ok(true)
-    })
+    let item = pool.with_write(|index| {
+        update_loaded_capture(paths, index, &initial, |current| {
+            if current.frontmatter.status == "archived" {
+                return Ok(false);
+            }
+            let fresh_spaces = load_config(paths)
+                .map(|c| c.spaces)
+                .unwrap_or_else(|_| cfg.spaces.clone());
+            merge_enrichment(&initial, current, enriched, reclassified.as_ref(), found, &fresh_spaces);
+            Ok(true)
+        })
+    })?;
+    Ok(item.filter(|i| i.frontmatter.status != "archived"))
 }
 
 /// Run the Decisions engine on a saved capture and merge what it decided.
@@ -481,16 +842,27 @@ pub async fn analyze_capture_by_id(
     semantic: Option<(&str, f32)>,
     capture_id: &str,
 ) -> Result<Option<(CaptureItem, bool)>> {
-    let Some(initial) = read_capture_by_id(paths, capture_id)? else {
+    let pool = BrainPool::open(&paths.index_db)?;
+    analyze_capture_on(paths, &pool, cfg, engine, semantic, capture_id).await
+}
+
+pub(crate) async fn analyze_capture_on(
+    paths: &VaultPaths,
+    pool: &BrainPool,
+    cfg: &EngramConfig,
+    engine: &dyn DecisionEngine,
+    semantic: Option<(&str, f32)>,
+    capture_id: &str,
+) -> Result<Option<(CaptureItem, bool)>> {
+    let Some(initial) = pool.with_read(|idx| read_capture_indexed(paths, idx, capture_id))? else {
         return Ok(None);
     };
     if initial.frontmatter.status == "archived" {
         return Ok(None);
     }
-    let input = {
-        let index = BrainIndex::open(&paths.index_db)?;
-        decision_input(paths, cfg, &index, &initial, semantic, engine.is_remote())?
-    };
+    let input = pool.with_read(|index| {
+        decision_input(paths, cfg, index, &initial, semantic, engine.is_remote())
+    })?;
     let thresholds = DecisionThresholds::from_config(&cfg.decisions);
     let outcome = match engine.analyze(&input).await {
         Ok(outcome) => outcome,
@@ -500,24 +872,27 @@ pub async fn analyze_capture_by_id(
         }
     };
 
-    let index = BrainIndex::open(&paths.index_db)?;
-    let fresh_spaces = engram_core::load_config(paths)
-        .map(|c| c.spaces)
-        .unwrap_or_else(|_| cfg.spaces.clone());
     let capture_targets: Vec<&str> = outcome
         .links
         .iter()
         .filter(|l| l.target_kind == LinkTargetKind::Capture)
         .map(|l| l.target.as_str())
         .collect();
-    let active_targets = index.active_capture_ids(&capture_targets)?;
     let mut changed = false;
-    let item = update_loaded_capture(paths, &index, &initial, |item| {
-        if item.frontmatter.status == "archived" {
-            return Ok(false);
-        }
-        changed = merge_decision(item, &outcome, thresholds, &fresh_spaces, &active_targets);
-        Ok(changed)
+    let item = pool.with_write(|index| {
+        let active_targets = index.active_capture_ids(&capture_targets)?;
+        update_loaded_capture(paths, index, &initial, |item| {
+            if item.frontmatter.status == "archived" {
+                return Ok(false);
+            }
+            // Reload spaces inside the capture write lock so a concurrent `delete_space` (which
+            // saves `engram.toml` before scanning captures) strictly orders with this check.
+            let fresh_spaces = load_config(paths)
+                .map(|c| c.spaces)
+                .unwrap_or_else(|_| cfg.spaces.clone());
+            changed = merge_decision(item, &outcome, thresholds, &fresh_spaces, &active_targets);
+            Ok(changed)
+        })
     })?;
     Ok(item.filter(|i| i.frontmatter.status != "archived").map(|i| (i, changed)))
 }
@@ -693,26 +1068,28 @@ fn has_enriched_content(e: &EnrichedContent) -> bool {
 
 /// Whether `item`'s title is the one `write_capture` derived (no title was supplied).
 fn title_was_derived(item: &CaptureItem) -> bool {
-    let probe = CaptureRequest {
-        content: item.body.clone(),
-        intent: item.frontmatter.intent.clone(),
-        ..Default::default()
-    };
-    derive_title(&probe, item.frontmatter.source_url.as_deref()) == item.frontmatter.title
+    derive_title(
+        None,
+        &item.frontmatter.intent,
+        &item.body,
+        item.frontmatter.source_url.as_deref(),
+    ) == item.frontmatter.title
 }
 
 /// Merge enrichment fetched for `initial` into `current`, the capture as it is on disk now.
 ///
 /// Fields the user changed between the two (title, type) keep the user's value. Intent,
 /// tags, pinned and status are never touched; notes in the body are kept by
-/// [`apply_enrichment_to_item`]. The space leaves `inbox` only if it is still `inbox`
-/// and the classifier picked a real space.
+/// [`apply_enrichment_to_item`]. The space leaves `inbox` only if it is still `inbox`,
+/// has not been explicitly pinned by the user (`confidence < 1.0`), and the chosen space
+/// still exists in `spaces`.
 fn merge_enrichment(
     initial: &CaptureItem,
     current: &mut CaptureItem,
     enriched: EnrichedContent,
     reclassified: Option<&Classification>,
     found: bool,
+    spaces: &[SpaceDef],
 ) {
     let before = &initial.frontmatter;
     let user_title = (current.frontmatter.title != before.title).then(|| current.frontmatter.title.clone());
@@ -735,7 +1112,9 @@ fn merge_enrichment(
     if let Some(cls) = reclassified
         && before.space == "inbox"
         && fm.space == "inbox"
+        && fm.confidence < 1.0
         && cls.space != "inbox"
+        && spaces.iter().any(|s| s.slug == cls.space)
     {
         fm.space = cls.space.clone();
         fm.confidence = cls.confidence;
@@ -766,7 +1145,7 @@ pub fn find_duplicate(index: &BrainIndex, req: &CaptureRequest) -> Result<Option
 /// Merge fresh enrichment into an already-saved capture without losing user text.
 /// Returns true when anything changed.
 pub fn apply_enrichment_to_item(item: &mut CaptureItem, enriched: EnrichedContent) -> bool {
-    let before = serde_json::to_string(&item.frontmatter).unwrap_or_default();
+    let before_fm = item.frontmatter.clone();
     let before_body = item.body.clone();
     let fm = &mut item.frontmatter;
     let url = fm.source_url.clone().unwrap_or_default();
@@ -799,9 +1178,7 @@ pub fn apply_enrichment_to_item(item: &mut CaptureItem, enriched: EnrichedConten
         let body = item.body.trim();
         let replaceable = body.is_empty()
             || body == url.trim()
-            || rich.contains(body)
-            || body.starts_with("Author:")
-            || body.starts_with("Video:");
+            || rich.contains(body);
         if body.contains(rich.trim()) {
             // Already enriched with exactly this content.
         } else if replaceable {
@@ -833,7 +1210,7 @@ pub fn apply_enrichment_to_item(item: &mut CaptureItem, enriched: EnrichedConten
         }
         None => refresh_derived_metadata(item, Some(&before_body)),
     }
-    before != serde_json::to_string(&item.frontmatter).unwrap_or_default() || before_body != item.body
+    before_fm != item.frontmatter || before_body != item.body
 }
 
 #[cfg(test)]
@@ -890,7 +1267,7 @@ mod tests {
 
     fn vault() -> (tempfile::TempDir, VaultPaths, EngramConfig) {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cfg = engram_core::init_vault(tmp.path(), vec![]).unwrap();
+        let cfg = engram_core::init_vault(tmp.path()).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
         (tmp, paths, cfg)
     }
@@ -967,7 +1344,7 @@ mod tests {
         let initial = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
         assert_eq!(initial.frontmatter.space, "inbox");
         let mut current = initial.clone();
-        merge_enrichment(&initial, &mut current, article(), Some(&classified("video-editing")), true);
+        merge_enrichment(&initial, &mut current, article(), Some(&classified("video-editing")), true, &cfg.spaces);
         let fm = &current.frontmatter;
         assert_eq!(fm.title, "How Pacing Works");
         assert_eq!(fm.space, "video-editing");
@@ -975,6 +1352,17 @@ mod tests {
         assert_eq!(fm.capture_type, CaptureType::Article);
         assert!(current.body.contains("Long article text"));
         assert_eq!(fm.enrichment_status.as_deref(), Some(ENRICHMENT_DONE));
+
+        // Explicitly pinned in inbox (confidence == 1.0) or deleted target space must NOT move.
+        let mut pinned = initial.clone();
+        pinned.frontmatter.confidence = 1.0;
+        merge_enrichment(&initial, &mut pinned, article(), Some(&classified("video-editing")), true, &cfg.spaces);
+        assert_eq!(pinned.frontmatter.space, "inbox", "explicit inbox pin must survive enrichment");
+
+        let mut deleted_space = initial.clone();
+        let spaces_without_video: Vec<_> = cfg.spaces.iter().filter(|s| s.slug != "video-editing").cloned().collect();
+        merge_enrichment(&initial, &mut deleted_space, article(), Some(&classified("video-editing")), true, &spaces_without_video);
+        assert_eq!(deleted_space.frontmatter.space, "inbox", "enrichment must not file into deleted space");
     }
 
     #[test]
@@ -995,7 +1383,7 @@ mod tests {
         current.frontmatter.capture_type = CaptureType::Note;
         current.body = "https://example.com/slow-article\n\nMy notes on this.".into();
 
-        merge_enrichment(&initial, &mut current, article(), Some(&classified("video-editing")), true);
+        merge_enrichment(&initial, &mut current, article(), Some(&classified("video-editing")), true, &cfg.spaces);
         let fm = &current.frontmatter;
         assert_eq!(fm.title, "My own title");
         assert_eq!(fm.intent, "cite in the pacing essay");
@@ -1018,19 +1406,19 @@ mod tests {
         };
         let initial = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
         let mut current = initial.clone();
-        merge_enrichment(&initial, &mut current, EnrichedContent::default(), None, false);
+        merge_enrichment(&initial, &mut current, EnrichedContent::default(), None, false, &cfg.spaces);
         assert_eq!(current.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_FAILED));
         assert_eq!(current.frontmatter.title, "read later");
 
         // A failed manual retry doesn't downgrade an earlier success.
         current.frontmatter.enrichment_status = Some(ENRICHMENT_DONE.into());
         let snapshot = current.clone();
-        merge_enrichment(&snapshot, &mut current, EnrichedContent::default(), None, false);
+        merge_enrichment(&snapshot, &mut current, EnrichedContent::default(), None, false, &cfg.spaces);
         assert_eq!(current.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_DONE));
     }
 
     #[tokio::test]
-    async fn background_enrichment_stops_cleanly_for_deleted_captures_and_fails_unreachable_links() {
+    async fn background_enrichment_stops_cleanly_for_deleted_and_archived_captures() {
         let (_tmp, paths, cfg) = vault();
         let req = CaptureRequest {
             // Port 9 (discard) refuses connections, so this fails fast without real network.
@@ -1041,14 +1429,25 @@ mod tests {
         let item = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
         let enriched = enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id).await.unwrap().unwrap();
         assert_eq!(enriched.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_FAILED));
-        let hit = BrainIndex::open(&paths.index_db)
-            .unwrap()
+        let index = BrainIndex::open(&paths.index_db).unwrap();
+        let hit = index
             .list_filtered(&crate::CaptureFilter::default())
             .unwrap()
             .remove(0);
         assert_eq!(hit.enrichment_status.as_deref(), Some(ENRICHMENT_FAILED));
 
-        engram_core::delete_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
+        // Archived capture is not mutated by enrichment.
+        update_capture(&paths, &index, &item.frontmatter.id, |c| {
+            c.frontmatter.status = "archived".into();
+            c.frontmatter.enrichment_status = Some(ENRICHMENT_PENDING.into());
+            Ok(true)
+        })
+        .unwrap();
+        assert!(enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id).await.unwrap().is_none());
+        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
+        assert_eq!(on_disk.frontmatter.enrichment_status.as_deref(), Some(ENRICHMENT_PENDING));
+
+        delete_capture_locked(&paths, &index, &item.frontmatter.id).unwrap().unwrap();
         assert!(enrich_capture_by_id(&paths, &cfg, &item.frontmatter.id).await.unwrap().is_none());
         assert!(read_capture_by_id(&paths, &item.frontmatter.id).unwrap().is_none());
     }
@@ -1062,16 +1461,53 @@ mod tests {
             ..Default::default()
         };
         let item = capture_without_enrichment(&paths, &cfg, req).unwrap().item;
+        // Edit the file directly on disk before calling update_loaded_capture.
+        let mut modified = item.clone();
+        modified.frontmatter.title = "Edited externally".into();
+        save_capture_item(&paths, &modified).unwrap();
+
         let index = BrainIndex::open(&paths.index_db).unwrap();
-        let updated = update_capture(&paths, &index, &item.frontmatter.id, |c| {
+        let updated = update_loaded_capture(&paths, &index, &item, |c| {
+            assert_eq!(c.frontmatter.title, "Edited externally");
             c.frontmatter.pinned = true;
             Ok(true)
         })
         .unwrap()
         .unwrap();
         assert!(updated.frontmatter.pinned);
+        assert_eq!(updated.frontmatter.title, "Edited externally");
         assert!(read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap().frontmatter.pinned);
         assert!(update_capture(&paths, &index, "NOPE", |_| Ok(true)).unwrap().is_none());
+    }
+
+    #[test]
+    fn create_and_delete_space_clears_group_and_updates_index() {
+        let (_tmp, paths, cfg) = vault();
+        let (created, spaces) = create_space(&paths, "Audio Notes", None, "podcasts").unwrap();
+        assert_eq!(created.slug, "audio-notes");
+        assert!(spaces.iter().any(|s| s.slug == "audio-notes"));
+        assert!(matches!(create_space(&paths, "Audio Notes", None, ""), Err(SpaceError::Conflict(_))));
+        assert!(matches!(delete_space(&paths, &BrainIndex::open(&paths.index_db).unwrap(), "inbox"), Err(SpaceError::Invalid(_))));
+
+        let updated_cfg = load_config(&paths).unwrap();
+        let item = save(&paths, &updated_cfg, CaptureRequest {
+            content: "sound design".into(),
+            intent: "ref".into(),
+            space: Some("audio-notes".into()),
+            group: Some("mixing".into()),
+            ..Default::default()
+        });
+        let index = BrainIndex::open(&paths.index_db).unwrap();
+        let (moved, remaining) = delete_space(&paths, &index, "audio-notes").unwrap();
+        assert_eq!(moved, vec![item.frontmatter.id.clone()]);
+        assert!(!remaining.iter().any(|s| s.slug == "audio-notes"));
+        let on_disk = read_capture_by_id(&paths, &item.frontmatter.id).unwrap().unwrap();
+        assert_eq!(on_disk.frontmatter.space, "inbox");
+        assert_eq!(on_disk.frontmatter.group, None);
+        let hits = index.list_filtered(&crate::CaptureFilter::default()).unwrap();
+        assert_eq!(hits[0].space, "inbox");
+        assert_eq!(hits[0].group, None);
+        assert_eq!(cfg.spaces.len(), remaining.len());
     }
 
     #[test]
@@ -1246,7 +1682,7 @@ mod tests {
         })
         .unwrap();
         assert!(analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id).await.unwrap().is_none());
-        engram_core::delete_capture_by_id(&paths, &id).unwrap();
+        delete_capture_locked(&paths, &index, &id).unwrap();
         assert!(analyze_capture_by_id(&paths, &cfg, &fixed(Some(decided("x"))), None, &id).await.unwrap().is_none());
     }
 

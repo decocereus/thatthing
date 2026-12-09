@@ -45,8 +45,15 @@ struct ItemCard: View {
         async let rel = try? client.fetchRelated(id: captureID, limit: 6)
         async let act = try? client.fetchActivity(captureID: captureID, limit: 1)
         let (d, r, a) = await (detail, rel, act)
-        guard captureID == self.captureID else { return }
-        if d != item { item = d; editingWhy = false; editingTitle = false }
+        guard !Task.isCancelled, captureID == self.captureID else { return }
+        let switchedCapture = d?.frontmatter.id != item?.frontmatter.id
+        if d != item {
+            item = d
+            if switchedCapture {
+                editingWhy = false
+                editingTitle = false
+            }
+        }
         related = r ?? []
         reads = a?.first
     }
@@ -196,7 +203,7 @@ struct ItemCard: View {
                 if events.isEmpty {
                     Text("No agent has used this yet.").textStyle(.secondary, Palette.text3)
                 }
-                ForEach(events, id: \.text) { event in
+                ForEach(Array(events.enumerated()), id: \.offset) { _, event in
                     HStack(spacing: 9) {
                         Dot(color: event.agent ? Palette.accent : Palette.text3)
                         if let url = event.url {
@@ -478,7 +485,10 @@ private struct LinkPicker: View {
         .frame(width: 280)
         .task(id: query) {
             try? await Task.sleep(for: .milliseconds(120))
-            hits = (try? await client.fetchCaptures(CaptureQuery(text: query, limit: 8))) ?? []
+            guard !Task.isCancelled else { return }
+            let fetched = (try? await client.fetchCaptures(CaptureQuery(text: query, limit: 8))) ?? []
+            guard !Task.isCancelled else { return }
+            hits = fetched
         }
     }
 }

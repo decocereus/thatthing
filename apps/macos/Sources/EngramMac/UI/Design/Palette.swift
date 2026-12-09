@@ -36,14 +36,6 @@ enum Palette {
         dynamic(dark: 0xD98A8A, light: 0xDC4A41),
     ]
 
-    static let areasNS: [NSColor] = [
-        dynamicNS(dark: 0xD9A05B, light: 0xE8861C),
-        dynamicNS(dark: 0xB592E8, light: 0x5A4FD0),
-        dynamicNS(dark: 0x5FB98A, light: 0x3A9A4A),
-        dynamicNS(dark: 0x58B5C4, light: 0x2F78F0),
-        dynamicNS(dark: 0xD98A8A, light: 0xDC4A41),
-    ]
-
     /// A stable area colour for a space slug. Inbox and unknown areas stay grey.
     static func area(_ slug: String?) -> Color {
         guard let index = areaIndex(slug) else { return text3 }
@@ -100,7 +92,6 @@ enum Radius {
     static let control: CGFloat = 10
     static let card: CGFloat = 16
     static let box: CGFloat = 16
-    static let window: CGFloat = 12
     static let chip: CGFloat = 6
     static let kbd: CGFloat = 4
 }
@@ -112,7 +103,6 @@ enum Motion {
     static let reveal = Animation.timingCurve(0.32, 0.72, 0, 1, duration: 0.5)
     /// Ease-out-expo used by the capture prototype for settles.
     static let settle = Animation.timingCurve(0.19, 1, 0.22, 1, duration: 0.5)
-    static let inOut = Animation.timingCurve(0.645, 0.045, 0.355, 1, duration: 0.3)
 
     static var reduceMotion: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

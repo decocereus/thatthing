@@ -13,7 +13,7 @@ Save anything worth remembering — YouTube videos, X threads & Articles, paywal
   - **3-Column Reader & Inspector:** Filter by Space, type, pin, or archive; edit titles, intents, tags, spaces, and Markdown bodies inline; re-enrich captures on demand; click YouTube transcript timestamps; and connect agents in one click.
 - **Deep Enrichment & Hybrid Local Search:**
   - Automatically enriches YouTube links (title, duration, channel, timestamped transcripts), X posts & Articles, and web pages (clean Readability Markdown).
-  - Auto-routes captures into Spaces using a fast local classifier (or optional **TypeSafe Jev** router) and indexes everything in SQLite FTS5 with typo-tolerant fuzzy recall, concept expansion, and pin boosting. External edits in Obsidian or any text editor sync into the index live.
+  - Auto-routes captures into Spaces using offline local rules (or optional **Decisions API** providers like Gemini Decisions, Jev, or a custom endpoint) and indexes everything in SQLite FTS5 with typo-tolerant fuzzy recall, concept expansion, and pin boosting. External edits in Obsidian or any text editor sync into the index live.
 - **1-Click MCP Connection for Every Agent:**
   - Run `engram connect all` (or click **Connect All Detected** in the Mac app) to wire Engram's fast stdio MCP server into **Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, and Antigravity**.
   - Exposes `brain_search`, `brain_recent`, `brain_get`, `brain_list_spaces`, `brain_capture`, `brain_update`, `brain_delete`, and `setup_status`.
@@ -90,19 +90,6 @@ engram connect all
 # Streamable HTTP MCP endpoint (runs automatically with `engram daemon` at /mcp)
 # Generate a bearer token before exposing via Tailscale Funnel or ngrok:
 engram mcp-token
-```
-
-## Optional: TypeSafe Jev Classifier
-
-By default Engram classifies Spaces 100% locally and offline. To enable LLM routing with TypeSafe Jev (or any OpenAI-compatible endpoint), edit `~/Engram/engram.toml`:
-
-```toml
-[classifier]
-provider = "jev"
-endpoint = "https://api.typesafe.ai/v1/systemone" # or OpenRouter
-model = "typesafe/jev-router"
-api_key_env = "TYPESAFE_API_KEY"
-confidence_threshold = 0.75
 ```
 
 ## Optional: Decisions API (routing, groups, image types, links)

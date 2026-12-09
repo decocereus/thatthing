@@ -5,8 +5,21 @@ use anyhow::{Context, Result, anyhow, bail};
 use engram_protocol::{CaptureItem, LinkTargetKind};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::{Value, json};
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
+
+fn shared_mcp_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(|e| anyhow!("{e}"))
+}
 
 /// Body excerpt length per capture in a handoff prompt.
 pub const HANDOFF_EXCERPT_CHARS: usize = 1200;
@@ -117,11 +130,6 @@ pub fn launch_command_with_binary(harness: &str, binary_path: Option<&str>, prom
     }
 }
 
-/// A terminal command that opens `harness` with `prompt`, for harnesses Engram cannot drive.
-pub fn launch_command(harness: &str, prompt: &str) -> Option<String> {
-    launch_command_with_binary(harness, None, prompt)
-}
-
 /// A thread T3 Code created.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadRef {
@@ -131,7 +139,8 @@ pub struct ThreadRef {
 
 /// Minimal Streamable HTTP MCP client for T3 Code. Never follows redirects.
 pub struct T3McpClient {
-    http: reqwest::Client,
+    http: &'static reqwest::Client,
+    timeout: Duration,
     url: Url,
     session: Option<String>,
     next_id: u64,
@@ -143,18 +152,15 @@ impl T3McpClient {
     }
 
     pub fn with_timeout(url: Url, timeout: Duration) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .connect_timeout(Duration::from_secs(2))
-            .build()?;
-        Ok(Self { http, url, session: None, next_id: 0 })
+        let http = shared_mcp_client()?;
+        Ok(Self { http, timeout, url, session: None, next_id: 0 })
     }
 
     async fn post(&mut self, body: Value) -> Result<Option<Value>> {
         let mut req = self
             .http
             .post(self.url.clone())
+            .timeout(self.timeout)
             .header(ACCEPT, "application/json, text/event-stream")
             .json(&body);
         if let Some(sid) = &self.session {
@@ -175,7 +181,7 @@ impl T3McpClient {
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("text/event-stream"));
+            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/event-stream"));
         let id = body.get("id").cloned();
         if is_sse {
             return read_sse_rpc_reply(resp, id.as_ref()).await;
@@ -279,10 +285,10 @@ async fn read_bounded_body(mut resp: reqwest::Response) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Read an SSE response incrementally, joining multi-line `data:` blocks per event and returning
-/// as soon as the JSON-RPC frame matching `expected_id` arrives (without waiting for stream EOF).
+/// Read an SSE response incrementally from raw UTF-8 byte buffers so multi-byte characters
+/// split across TCP chunks decode intact, returning as soon as `expected_id` arrives.
 async fn read_sse_rpc_reply(mut resp: reqwest::Response, expected_id: Option<&Value>) -> Result<Option<Value>> {
-    let mut pending = String::new();
+    let mut pending: Vec<u8> = Vec::new();
     let mut data_lines: Vec<String> = Vec::new();
     let mut total_bytes = 0usize;
 
@@ -301,9 +307,14 @@ async fn read_sse_rpc_reply(mut resp: reqwest::Response, expected_id: Option<&Va
         if total_bytes > MAX_MCP_RESPONSE_BYTES {
             bail!("T3 Code MCP SSE response exceeded size limit");
         }
-        pending.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(nl) = pending.find('\n') {
-            let raw_line = pending[..nl].trim_end_matches('\r').to_string();
+        pending.extend_from_slice(&chunk);
+        while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+            let line_bytes = if nl > 0 && pending[nl - 1] == b'\r' {
+                &pending[..nl - 1]
+            } else {
+                &pending[..nl]
+            };
+            let raw_line = String::from_utf8_lossy(line_bytes).into_owned();
             pending.drain(..=nl);
             if raw_line.is_empty() {
                 if let Some(found) = parse_block(&mut data_lines) {
@@ -315,7 +326,8 @@ async fn read_sse_rpc_reply(mut resp: reqwest::Response, expected_id: Option<&Va
         }
     }
     if !pending.is_empty() {
-        let raw_line = pending.trim_end_matches('\r');
+        let trimmed = pending.strip_suffix(b"\r").unwrap_or(&pending);
+        let raw_line = String::from_utf8_lossy(trimmed);
         if let Some(d) = raw_line.strip_prefix("data:") {
             data_lines.push(d.strip_prefix(' ').unwrap_or(d).to_string());
         }
@@ -442,7 +454,7 @@ pub(crate) mod tests {
     #[test]
     fn launch_commands_are_shell_safe() {
         let prompt = "# Task\n\nit's $(rm -rf ~) `x`";
-        let cmd = launch_command("claude", prompt).unwrap();
+        let cmd = launch_command_with_binary("claude", None, prompt).unwrap();
         assert_eq!(cmd, "claude '# Task\n\nit'\\''s $(rm -rf ~) `x`'");
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -450,8 +462,8 @@ pub(crate) mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), prompt);
-        assert!(launch_command("opencode", "p").unwrap().starts_with("opencode --prompt '"));
-        assert!(launch_command("codex-acp", "p").is_none());
+        assert!(launch_command_with_binary("opencode", None, "p").unwrap().starts_with("opencode --prompt '"));
+        assert!(launch_command_with_binary("codex-acp", None, "p").is_none());
         let with_bin = launch_command_with_binary("claude", Some("/Users/a b/.local/bin/claude"), "hi").unwrap();
         assert_eq!(with_bin, "'/Users/a b/.local/bin/claude' 'hi'");
         let opencode_bin = launch_command_with_binary("opencode", Some("/Users/u/.bun/bin/opencode"), "hi").unwrap();

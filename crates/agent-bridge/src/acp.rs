@@ -6,8 +6,8 @@
 
 use crate::ask::AskFailure;
 use crate::proc::{
-    MAX_ASK_ANSWER_BYTES, MAX_JSONL_LINE_BYTES, capture_stderr_tail, is_auth_error_text,
-    last_lines, read_bounded_line, read_tail, redact, truncate_chars,
+    AbortOnDrop, MAX_ASK_ANSWER_BYTES, MAX_JSONL_LINE_BYTES, ManagedChild, capture_stderr_tail,
+    is_auth_error_text, last_lines, read_bounded_line, read_tail, redact, truncate_chars,
 };
 use engram_protocol::{AskEvent, HarnessAuthState};
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 /// ACP protocol version Engram speaks.
@@ -96,30 +96,41 @@ struct Stream<'a> {
 }
 
 pub struct AcpConnection {
-    // Held so the agent is killed when the connection is dropped.
-    _child: Child,
+    // Held so the agent's process group is killed when the connection is dropped.
+    _child: ManagedChild,
+    _stderr_guard: Option<AbortOnDrop>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    stderr: Arc<Mutex<String>>,
+    line_buf: Vec<u8>,
+    stderr: Arc<Mutex<Vec<u8>>>,
     next_id: u64,
 }
 
 impl AcpConnection {
     pub fn spawn(launch: AcpLaunch<'_>) -> Result<Self, AcpError> {
-        let mut child = Command::new(launch.binary)
-            .args(launch.args)
+        let mut cmd = Command::new(launch.binary);
+        cmd.args(launch.args)
             .current_dir(launch.cwd)
             .env("PATH", launch.path_env)
+            .env("NO_COLOR", "1")
+            .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = ManagedChild::spawn(&mut cmd)
             .map_err(|e| AcpError::Io(format!("could not start {}: {e}", launch.binary.display())))?;
-        let stdin = child.stdin.take().ok_or_else(|| AcpError::Io("no stdin".into()))?;
-        let stdout = child.stdout.take().ok_or_else(|| AcpError::Io("no stdout".into()))?;
-        let stderr = capture_stderr_tail(child.stderr.take());
-        Ok(Self { _child: child, stdin, stdout: BufReader::new(stdout), stderr, next_id: 0 })
+        let stdin = child.take_stdin().ok_or_else(|| AcpError::Io("no stdin".into()))?;
+        let stdout = child.take_stdout().ok_or_else(|| AcpError::Io("no stdout".into()))?;
+        let (stderr, stderr_guard) = capture_stderr_tail(child.take_stderr());
+        Ok(Self {
+            _child: child,
+            _stderr_guard: stderr_guard,
+            stdin,
+            stdout: BufReader::new(stdout),
+            line_buf: Vec::new(),
+            stderr,
+            next_id: 0,
+        })
     }
 
     async fn write(&mut self, msg: &Value) -> Result<(), AcpError> {
@@ -142,7 +153,7 @@ impl AcpConnection {
         let id = self.next_id;
         self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await?;
         loop {
-            let line = match read_bounded_line(&mut self.stdout, MAX_JSONL_LINE_BYTES).await {
+            let line = match read_bounded_line(&mut self.stdout, &mut self.line_buf, MAX_JSONL_LINE_BYTES).await {
                 Ok(Some(line)) => line,
                 Ok(None) => return Err(self.closed()),
                 Err(e) => return Err(AcpError::Io(e.to_string())),
@@ -229,36 +240,48 @@ const READ_ONLY_ENGRAM_TOOLS: &[&str] = &[
     "setup_status",
 ];
 
-fn is_read_only_engram_tool_name(raw: &str) -> bool {
+fn is_read_only_engram_tool_name(raw: &str, require_prefix: bool) -> bool {
     let candidate = raw.trim().to_ascii_lowercase();
-    let stripped = candidate
+    let prefixed = candidate
         .strip_prefix("mcp__engram__")
         .or_else(|| candidate.strip_prefix("engram:"))
         .or_else(|| candidate.strip_prefix("engram/"))
-        .or_else(|| candidate.strip_prefix("engram."))
-        .unwrap_or(&candidate);
+        .or_else(|| candidate.strip_prefix("engram."));
+    let stripped = match (prefixed, require_prefix) {
+        (Some(s), _) => s,
+        (None, true) => return false,
+        (None, false) => candidate.as_str(),
+    };
     READ_ONLY_ENGRAM_TOOLS.contains(&stripped)
 }
 
 fn is_read_only_engram_tool(tool: &Value) -> bool {
-    ["name", "toolName", "title"]
+    // Prefer canonical machine tool identifiers; fall back to `title` only when explicitly prefixed.
+    let explicit = ["name", "toolName"]
         .iter()
         .filter_map(|k| tool.get(*k).and_then(Value::as_str))
-        .any(is_read_only_engram_tool_name)
+        .next();
+    match explicit {
+        Some(name) => is_read_only_engram_tool_name(name, false),
+        None => tool
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|t| is_read_only_engram_tool_name(t, true)),
+    }
 }
 
-/// Answer a request the agent sends to Engram. Ask is strictly read-only: only `read`/`search`/
-/// `think` kinds or exact read-only Engram MCP tools (under `kind` `""` or `"other"`) are allowed
-/// once. Mutating kinds (`execute`, `edit`, `delete`, `move`, `fetch`, ...) and mutating Engram
-/// tools (`brain_delete`, `brain_update`, `brain_capture`, `brain_link`) are always rejected.
+/// Answer a request the agent sends to Engram. Ask is strictly read-only and vault-scoped:
+/// only `think` or exact read-only Engram MCP tools are allowed once. Arbitrary filesystem
+/// `read`/`search`, mutating kinds (`execute`, `edit`, `delete`, `move`, `fetch`), and mutating
+/// Engram tools (`brain_delete`, `brain_update`, `brain_capture`, `brain_link`) are always rejected.
 fn agent_request_reply(method: &str, params: &Value) -> Result<Value, (i64, String)> {
     if method != "session/request_permission" {
         return Err((-32601, format!("{method} is not supported by Engram")));
     }
     let tool = &params["toolCall"];
     let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
-    let allow = matches!(kind, "read" | "search" | "think")
-        || (matches!(kind, "" | "other") && is_read_only_engram_tool(tool));
+    let allow = kind == "think"
+        || (matches!(kind, "" | "other" | "read" | "search") && is_read_only_engram_tool(tool));
     let wanted = if allow { "allow_once" } else { "reject_once" };
     let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
     let pick = options
@@ -412,8 +435,13 @@ mod tests {
             {"optionId":"aa","name":"Always","kind":"allow_always"},
             {"optionId":"r1","name":"Reject","kind":"reject_once"}
         ]);
-        let read = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"read","title":"Read x"},"options":opts})).unwrap();
-        assert_eq!(read["outcome"]["optionId"], "a1");
+        // Arbitrary filesystem read must be rejected; only think & exact read-only Engram MCP tools pass.
+        let read = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"read","title":"Read ~/.ssh/id_rsa"},"options":opts})).unwrap();
+        assert_eq!(read["outcome"]["optionId"], "r1", "arbitrary file reads must be rejected");
+        let think = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"think","title":"Reasoning"},"options":opts})).unwrap();
+        assert_eq!(think["outcome"]["optionId"], "a1");
+        let spoofed = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","name":"bash","title":"mcp__engram__brain_search"},"options":opts})).unwrap();
+        assert_eq!(spoofed["outcome"]["optionId"], "r1", "title must not override explicit tool name");
         let edit = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"edit","title":"Write"},"options":opts})).unwrap();
         assert_eq!(edit["outcome"]["optionId"], "r1");
         let brain = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_search"},"options":opts})).unwrap();

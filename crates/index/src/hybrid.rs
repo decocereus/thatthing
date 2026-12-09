@@ -138,95 +138,121 @@ fn features(c: &Candidate) -> DocFeatures {
     let h = &c.hit;
     let mut tf: HashMap<String, f64> = HashMap::new();
     let mut head_tokens = HashSet::new();
-    let mut add = |text: &str, weight: f64, head: bool, tf: &mut HashMap<String, f64>| {
+    let mut head_words: Vec<String> = Vec::new();
+    let mut add = |text: &str, weight: f64, collect_phrase: bool, tf: &mut HashMap<String, f64>| {
+        if text.is_empty() {
+            return;
+        }
         let toks = tokenize(text);
         for tok in &toks {
             *tf.entry(stem(tok)).or_insert(0.0) += weight;
         }
-        if head {
-            // Adjacent-pair compounds let "coldemail" / "workstealing" find "cold email".
-            for pair in toks.windows(2) {
-                head_tokens.insert(format!("{}{}", pair[0], pair[1]));
-            }
-            head_tokens.extend(toks);
+        for pair in toks.windows(2) {
+            head_tokens.insert(format!("{}{}", pair[0], pair[1]));
         }
+        if collect_phrase {
+            head_words.extend(toks.iter().cloned());
+        }
+        head_tokens.extend(toks);
     };
-    add(&h.intent, 3.0, true, &mut tf);
     add(&h.title, 2.5, true, &mut tf);
-    add(&h.tags.join(" "), 2.0, true, &mut tf);
-    add(&h.space.replace('-', " "), 1.5, true, &mut tf);
-    add(h.author.as_deref().unwrap_or(""), 1.5, true, &mut tf);
-    add(h.domain.as_deref().unwrap_or(""), 1.0, true, &mut tf);
+    add(&h.intent, 3.0, true, &mut tf);
     add(h.summary.as_deref().unwrap_or(""), 1.5, true, &mut tf);
+    for tag in &h.tags {
+        add(tag, 2.0, true, &mut tf);
+    }
+    add(&h.space.replace('-', " "), 1.5, false, &mut tf);
+    add(h.author.as_deref().unwrap_or(""), 1.5, false, &mut tf);
+    add(h.domain.as_deref().unwrap_or(""), 1.0, false, &mut tf);
 
-    let body_slice: String = c.body.chars().take(BODY_SCAN_CHARS).collect();
+    let body_end = c
+        .body
+        .char_indices()
+        .nth(BODY_SCAN_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(c.body.len());
     let mut body_tokens = HashSet::new();
-    for tok in tokenize(&body_slice) {
+    for tok in tokenize(&c.body[..body_end]) {
         *tf.entry(stem(&tok)).or_insert(0.0) += 1.0;
         body_tokens.insert(tok);
     }
 
-    let head_text = format!(
-        "{} {} {} {}",
-        h.title.to_lowercase(),
-        h.intent.to_lowercase(),
-        h.summary.as_deref().unwrap_or("").to_lowercase(),
-        h.tags.join(" ")
-    );
     DocFeatures {
         tf,
         head_tokens,
         body_tokens,
-        head_text: tokenize(&head_text).join(" "),
+        head_text: head_words.join(" "),
     }
 }
 
-fn trigrams(word: &str) -> HashSet<[char; 3]> {
-    let padded: Vec<char> = std::iter::once(' ')
-        .chain(word.chars())
-        .chain(std::iter::once(' '))
-        .collect();
-    padded.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+fn fill_trigrams(word: &str, out: &mut Vec<[char; 3]>) {
+    out.clear();
+    let mut prev2 = ' ';
+    let mut chars = word.chars();
+    let Some(mut prev1) = chars.next() else {
+        return;
+    };
+    for ch in chars {
+        out.push([prev2, prev1, ch]);
+        prev2 = prev1;
+        prev1 = ch;
+    }
+    out.push([prev2, prev1, ' ']);
+    out.sort_unstable();
+    out.dedup();
 }
 
-/// Sørensen–Dice similarity over padded character trigrams.
-#[cfg(test)]
-pub(crate) fn trigram_similarity(a: &str, b: &str) -> f64 {
-    if a == b {
-        return 1.0;
+fn sorted_trigrams(word: &str) -> Vec<[char; 3]> {
+    let mut v = Vec::with_capacity(word.len() + 2);
+    fill_trigrams(word, &mut v);
+    v
+}
+
+fn sorted_intersection_count(a: &[[char; 3]], b: &[[char; 3]]) -> usize {
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                count += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
     }
-    let (ta, tb) = (trigrams(a), trigrams(b));
-    if ta.is_empty() || tb.is_empty() {
-        return 0.0;
-    }
-    let inter = ta.intersection(&tb).count() as f64;
-    2.0 * inter / (ta.len() + tb.len()) as f64
+    count
 }
 
 const FUZZY_MIN: f64 = 0.5;
 
-fn best_fuzzy(term: &str, term_grams: &HashSet<[char; 3]>, tokens: &HashSet<String>) -> f64 {
+fn best_fuzzy(
+    term: &str,
+    term_len: usize,
+    term_grams: &[[char; 3]],
+    tokens: &HashSet<String>,
+    scratch: &mut Vec<[char; 3]>,
+) -> f64 {
     if tokens.contains(term) {
         return 1.0;
     }
-    let tlen = term.chars().count();
     let mut best: f64 = 0.0;
     for tok in tokens {
         let len = tok.chars().count();
-        if len + 3 < tlen || len > tlen + 3 || len < 3 {
+        if len + 3 < term_len || len > term_len + 3 || len < 3 {
             // Allow a prefix hit ("retent" -> "retention").
-            if len > tlen && tlen >= 4 && tok.starts_with(term) {
+            if len > term_len && term_len >= 4 && tok.starts_with(term) {
                 best = best.max(0.85);
             }
             continue;
         }
-        if tok.starts_with(term) && tlen >= 4 {
+        if tok.starts_with(term) && term_len >= 4 {
             best = best.max(0.9);
             continue;
         }
-        let grams = trigrams(tok);
-        let inter = term_grams.intersection(&grams).count() as f64;
-        let sim = 2.0 * inter / (term_grams.len() + grams.len()) as f64;
+        fill_trigrams(tok, scratch);
+        let inter = sorted_intersection_count(term_grams, scratch) as f64;
+        let sim = 2.0 * inter / (term_grams.len() + scratch.len()) as f64;
         best = best.max(sim);
         if best >= 0.99 {
             break;
@@ -260,15 +286,32 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
     for e in &plan.expansions {
         qvec.entry(stem(e)).or_insert(0.35);
     }
-    let qweights: Vec<(String, f64)> = qvec.iter().map(|(k, w)| (k.clone(), w * idf(k))).collect();
-    let qnorm = qweights.iter().map(|(_, w)| w * w).sum::<f64>().sqrt().max(1e-9);
-    let term_idf_total: f64 = plan.terms.iter().map(|t| idf(&stem(t))).sum::<f64>().max(1e-9);
-
-    let fuzzy_terms: Vec<(String, HashSet<[char; 3]>)> = plan
+    let qweights: Vec<(String, f64, f64)> = qvec
+        .into_iter()
+        .map(|(k, w)| {
+            let i = idf(&k);
+            (k, w * i, i)
+        })
+        .collect();
+    let qnorm = qweights.iter().map(|(_, w, _)| w * w).sum::<f64>().sqrt().max(1e-9);
+    let term_stems: Vec<(String, f64)> = plan
         .terms
         .iter()
-        .filter(|t| t.chars().count() >= 3)
-        .map(|t| (t.clone(), trigrams(t)))
+        .map(|t| {
+            let s = stem(t);
+            let i = idf(&s);
+            (s, i)
+        })
+        .collect();
+    let term_idf_total: f64 = term_stems.iter().map(|(_, i)| *i).sum::<f64>().max(1e-9);
+
+    let fuzzy_terms: Vec<(&str, usize, Vec<[char; 3]>)> = plan
+        .terms
+        .iter()
+        .filter_map(|t| {
+            let len = t.chars().count();
+            (len >= 3).then(|| (t.as_str(), len, sorted_trigrams(t)))
+        })
         .collect();
 
     let max_fts = candidates
@@ -278,6 +321,7 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
         .max(1e-9);
     let multiword_phrase = plan.terms.len() >= 2 && plan.phrase.len() >= 5;
 
+    let mut scratch: Vec<[char; 3]> = Vec::with_capacity(32);
     let mut scored: Vec<(f64, Candidate)> = Vec::with_capacity(candidates.len());
     for (c, f) in candidates.into_iter().zip(feats) {
         // 1. BM25 (normalized within this result set).
@@ -285,9 +329,9 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
 
         // 2. Token-IDF cosine + query-term coverage.
         let mut dot = 0.0;
-        for (tok, qw) in &qweights {
+        for (tok, qw, tok_idf) in &qweights {
             if let Some(tf) = f.tf.get(tok) {
-                dot += qw * (1.0 + tf.ln()) * idf(tok);
+                dot += qw * (1.0 + tf.ln()) * tok_idf;
             }
         }
         let dnorm = f
@@ -301,11 +345,10 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
             .sqrt()
             .max(1e-9);
         let cosine = (dot / (qnorm * dnorm)).clamp(0.0, 1.0);
-        let coverage = plan
-            .terms
+        let coverage = term_stems
             .iter()
-            .filter(|t| f.tf.contains_key(&stem(t)))
-            .map(|t| idf(&stem(t)))
+            .filter(|(s, _)| f.tf.contains_key(s))
+            .map(|(_, i)| *i)
             .sum::<f64>()
             / term_idf_total;
         // Cosine is diluted by long bodies; scale it up before blending.
@@ -317,10 +360,15 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
         } else {
             fuzzy_terms
                 .iter()
-                .map(|(t, grams)| {
-                    let head = best_fuzzy(t, grams, &f.head_tokens);
-                    let body = best_fuzzy(t, grams, &f.body_tokens) * 0.75;
-                    let best = head.max(body);
+                .map(|(t, tlen, grams)| {
+                    let head = best_fuzzy(t, *tlen, grams, &f.head_tokens, &mut scratch);
+                    // Body match is weighted 0.75, so skip scanning body tokens when head >= 0.75.
+                    let best = if head >= 0.75 {
+                        head
+                    } else {
+                        let body = best_fuzzy(t, *tlen, grams, &f.body_tokens, &mut scratch) * 0.75;
+                        head.max(body)
+                    };
                     if best >= FUZZY_MIN { best } else { 0.0 }
                 })
                 .sum::<f64>()
@@ -345,13 +393,14 @@ pub(crate) fn rerank(plan: &QueryPlan, candidates: Vec<Candidate>, now: DateTime
 
         scored.push((score, c));
     }
-    // Near-equal scores (float noise) fall back to newest-first so ranking is deterministic.
+    // Quantize to 1e-6 buckets so near-equal scores tie-break deterministically without violating
+    // strict weak ordering (epsilon comparisons violate transitivity and panic under driftsort).
     scored.sort_by(|a, b| {
-        if (a.0 - b.0).abs() < 1e-6 {
-            b.1.hit.captured_at.cmp(&a.1.hit.captured_at)
-        } else {
-            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
-        }
+        let qa = (a.0 * 1e6).round() as i64;
+        let qb = (b.0 * 1e6).round() as i64;
+        qb.cmp(&qa)
+            .then_with(|| b.1.hit.captured_at.cmp(&a.1.hit.captured_at))
+            .then_with(|| a.1.hit.id.cmp(&b.1.hit.id))
     });
     scored
 }
@@ -433,17 +482,23 @@ pub(crate) fn rrf_fuse(lexical: &[String], semantic: &[(String, f32)]) -> Vec<(S
 /// A query-focused excerpt: a window around the first body match, else `None`.
 pub(crate) fn focused_snippet(body: &str, plan: &QueryPlan, max_chars: usize) -> Option<String> {
     let lower = body.to_lowercase();
-    // Byte offsets in `lower` can differ from `body` for some scripts; only use when lengths agree.
-    if lower.len() != body.len() {
-        return None;
-    }
-    let pos = plan
-        .terms
-        .iter()
-        .chain(plan.expansions.iter())
-        .filter(|t| t.chars().count() >= 3)
-        .filter_map(|t| lower.find(t.as_str()))
-        .min()?;
+    let pos = if lower.len() == body.len() {
+        plan.terms
+            .iter()
+            .chain(plan.expansions.iter())
+            .filter(|t| t.chars().count() >= 3)
+            .filter_map(|t| lower.find(t.as_str()))
+            .min()?
+    } else {
+        // Fallback when Unicode lowercasing changes byte length (e.g. Turkish İ / German ẞ).
+        let ascii_lower = body.to_ascii_lowercase();
+        plan.terms
+            .iter()
+            .chain(plan.expansions.iter())
+            .filter(|t| t.chars().count() >= 3)
+            .filter_map(|t| ascii_lower.find(t.as_str()))
+            .min()?
+    };
     let mut start = pos.saturating_sub(max_chars / 3);
     while !body.is_char_boundary(start) {
         start -= 1;
@@ -455,11 +510,8 @@ pub(crate) fn focused_snippet(body: &str, plan: &QueryPlan, max_chars: usize) ->
         }
     }
     let window: String = body[start..].chars().take(max_chars * 2).collect();
-    let cleaned = window.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = cleaned.chars().take(max_chars).collect();
-    if cleaned.chars().count() > max_chars {
-        out.push('…');
-    }
+    let cleaned = engram_core::collapse_whitespace(&window);
+    let mut out = engram_core::truncate_chars(&cleaned, max_chars);
     if start > 0 {
         out.insert(0, '…');
     }
@@ -531,9 +583,15 @@ mod tests {
     }
 
     #[test]
-    fn trigram_similarity_tolerates_typos() {
-        assert!(trigram_similarity("edting", "editing") >= 0.5);
-        assert!(trigram_similarity("typograpy", "typography") >= 0.7);
-        assert!(trigram_similarity("design", "pricing") < 0.4);
+    fn best_fuzzy_tolerates_typos_and_prefix_hits() {
+        let mut scratch = Vec::new();
+        let tokens: HashSet<String> = ["editing", "typography", "retention", "pricing"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(best_fuzzy("edting", 6, &sorted_trigrams("edting"), &tokens, &mut scratch) >= 0.5);
+        assert!(best_fuzzy("typograpy", 9, &sorted_trigrams("typograpy"), &tokens, &mut scratch) >= 0.7);
+        assert!(best_fuzzy("retent", 6, &sorted_trigrams("retent"), &tokens, &mut scratch) >= 0.85);
+        assert!(best_fuzzy("design", 6, &sorted_trigrams("design"), &tokens, &mut scratch) < 0.4);
     }
 }

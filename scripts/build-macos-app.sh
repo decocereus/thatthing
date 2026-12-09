@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-echo "==> Building Rust core (engram + engram-server)..."
-(cd "$ROOT_DIR" && cargo build --release -p engram-cli -p engram-server)
+echo "==> Building Rust core (engram)..."
+(cd "$ROOT_DIR" && cargo build --release -p engram-cli)
 
 echo "==> Building native SwiftUI Mac app (EngramMac)..."
 if command -v xcrun >/dev/null 2>&1; then
@@ -51,4 +51,26 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+# Sign with a stable local certificate when available so macOS TCC remembers permissions
+# (Automation, Accessibility, Screen Recording, Files) across rebuilds.
+SIGN_IDENTITY="${ENGRAM_CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ] && command -v security >/dev/null 2>&1; then
+    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' | head -n 1)"
+    if [ -z "$SIGN_IDENTITY" ]; then
+        SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"Apple Development: \([^"]*\)".*/Apple Development: \1/p' | head -n 1)"
+    fi
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+    echo "==> Code-signing with: $SIGN_IDENTITY"
+    codesign --force --timestamp=none --sign "$SIGN_IDENTITY" "$APP_DIR/Contents/Resources/engram"
+    codesign --force --timestamp=none --sign "$SIGN_IDENTITY" "$APP_DIR"
+else
+    echo "==> Code-signing ad-hoc (no Developer ID / Apple Development certificate found; TCC permissions may re-prompt after rebuilds)"
+    codesign --force --sign - "$APP_DIR/Contents/Resources/engram"
+    codesign --force --sign - "$APP_DIR"
+fi
+
+codesign --verify --deep --strict "$APP_DIR"
 echo "==> Built $APP_DIR"

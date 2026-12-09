@@ -1,9 +1,9 @@
 //! Decisions engine: one structured call per capture that picks its space, an existing
 //! sub-group, an image category, behavioral tags, and links to other areas and captures.
 //!
-//! Three engines share one question set:
-//! - [`GeminiDecisionsEngine`]: `gemini-decision-1` (multimodal, `x-goog-api-key` auth).
-//! - [`JevDecisionsEngine`]: TypeSafe Jev (`state` + `questions`, bearer auth).
+//! Engines share one question set:
+//! - [`RemoteDecisionsEngine`]: Gemini Decisions (`gemini-decision-1`, multimodal,
+//!   `x-goog-api-key`), TypeSafe Jev (`state` + `questions`, bearer auth), or custom endpoints.
 //! - [`LocalDecisionsEngine`]: offline keyword rules, used directly or as the fallback when a
 //!   remote call fails.
 //!
@@ -519,8 +519,9 @@ fn jev_payload(model: &str, input: &DecisionInput, questions: &[Question]) -> Va
     json!({ "model": model, "state": state, "questions": qs })
 }
 
-/// Shared HTTP client for the remote engines. Holds the API key; never `Debug`-printed.
-struct RemoteDecisions {
+/// Remote Decisions engine supporting Gemini Decisions, TypeSafe Jev, and custom endpoints.
+/// Holds the API key; never `Debug`-printed.
+pub struct RemoteDecisionsEngine {
     name: String,
     wire: DecisionsWire,
     endpoint: url::Url,
@@ -531,7 +532,7 @@ struct RemoteDecisions {
     http: reqwest::Client,
 }
 
-impl RemoteDecisions {
+impl RemoteDecisionsEngine {
     fn new(
         name: &str,
         wire: DecisionsWire,
@@ -558,6 +559,24 @@ impl RemoteDecisions {
         })
     }
 
+    pub fn gemini(endpoint: &str, model: &str, api_key: Option<String>, thresholds: DecisionThresholds) -> Result<Self> {
+        Self::new("gemini-decisions", DecisionsWire::Gemini, endpoint, model, api_key, thresholds)
+    }
+
+    pub fn jev(endpoint: &str, model: &str, api_key: Option<String>, thresholds: DecisionThresholds) -> Result<Self> {
+        Self::new("jev", DecisionsWire::Jev, endpoint, model, api_key, thresholds)
+    }
+
+    pub fn custom(
+        wire: DecisionsWire,
+        endpoint: &str,
+        model: &str,
+        api_key: Option<String>,
+        thresholds: DecisionThresholds,
+    ) -> Result<Self> {
+        Self::new("custom", wire, endpoint, model, api_key, thresholds)
+    }
+
     fn asks_image_category(&self, input: &DecisionInput) -> bool {
         match self.wire {
             DecisionsWire::Gemini => input.image.is_some() || input.capture_type == CaptureType::Screenshot,
@@ -566,7 +585,7 @@ impl RemoteDecisions {
         }
     }
 
-    async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
+    async fn run_analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
         let ask_image = self.asks_image_category(input);
         let questions = build_questions(input, ask_image);
         let payload = match self.wire {
@@ -599,75 +618,16 @@ impl RemoteDecisions {
     }
 }
 
-/// `gemini-decision-1` over the Gemini Decisions API.
-pub struct GeminiDecisionsEngine(RemoteDecisions);
-
-impl GeminiDecisionsEngine {
-    pub fn new(endpoint: &str, model: &str, api_key: Option<String>, thresholds: DecisionThresholds) -> Result<Self> {
-        RemoteDecisions::new("gemini-decisions", DecisionsWire::Gemini, endpoint, model, api_key, thresholds).map(Self)
-    }
-}
-
 #[async_trait]
-impl DecisionEngine for GeminiDecisionsEngine {
+impl DecisionEngine for RemoteDecisionsEngine {
     fn provider_name(&self) -> &str {
-        &self.0.name
+        &self.name
     }
     fn is_remote(&self) -> bool {
         true
     }
     async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
-        self.0.analyze(input).await
-    }
-}
-
-/// TypeSafe Jev ("System One") decisions.
-pub struct JevDecisionsEngine(RemoteDecisions);
-
-impl JevDecisionsEngine {
-    pub fn new(endpoint: &str, model: &str, api_key: Option<String>, thresholds: DecisionThresholds) -> Result<Self> {
-        RemoteDecisions::new("jev", DecisionsWire::Jev, endpoint, model, api_key, thresholds).map(Self)
-    }
-}
-
-#[async_trait]
-impl DecisionEngine for JevDecisionsEngine {
-    fn provider_name(&self) -> &str {
-        &self.0.name
-    }
-    fn is_remote(&self) -> bool {
-        true
-    }
-    async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
-        self.0.analyze(input).await
-    }
-}
-
-/// A bring-your-own Decisions endpoint (or a metered proxy) speaking either wire format.
-pub struct CustomDecisionsEngine(RemoteDecisions);
-
-impl CustomDecisionsEngine {
-    pub fn new(
-        wire: DecisionsWire,
-        endpoint: &str,
-        model: &str,
-        api_key: Option<String>,
-        thresholds: DecisionThresholds,
-    ) -> Result<Self> {
-        RemoteDecisions::new("custom", wire, endpoint, model, api_key, thresholds).map(Self)
-    }
-}
-
-#[async_trait]
-impl DecisionEngine for CustomDecisionsEngine {
-    fn provider_name(&self) -> &str {
-        &self.0.name
-    }
-    fn is_remote(&self) -> bool {
-        true
-    }
-    async fn analyze(&self, input: &DecisionInput) -> Result<DecisionOutcome> {
-        self.0.analyze(input).await
+        self.run_analyze(input).await
     }
 }
 
@@ -786,7 +746,7 @@ impl DecisionEngine for LocalDecisionsEngine {
 
 /// Keyword clues per image category, matched against lowercased OCR text.
 const IMAGE_CLUES: &[(&str, &[&str])] = &[
-    ("code", &["fn ", "func ", "def ", "class ", "import ", "return ", "const ", "let ", "=>", "();", "#include", "pub ", "async ", "await ", "console.log", "println!", "npm ", "cargo "]),
+    ("code", &["fn ", "func ", "def ", "struct ", "interface ", "import {", "return;", "const ", "let mut ", "=>", "();", "#include", "pub fn ", "async fn ", "console.log", "println!", "npm ", "cargo "]),
     ("tweet", &["retweet", "repost", "replying to", " likes", " views", "quote", "followers", "x.com", "twitter", "@"]),
     ("ui-design", &["sign in", "log in", "sign up", "get started", "dashboard", "settings", "submit", "cancel", "search", "menu", "profile", "onboarding", "button", "navbar", "figma", "continue"]),
     ("receipt", &["subtotal", "total", "tax", "receipt", "invoice", "amount due", "qty", "order #", "paid", "visa"]),
@@ -833,11 +793,6 @@ pub fn validate_endpoint(raw: &str) -> Result<url::Url> {
 
 fn clean_opt(s: &Option<String>) -> Option<String> {
     s.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
-}
-
-fn clean_str(s: &str) -> Option<String> {
-    let t = s.trim();
-    (!t.is_empty()).then(|| t.to_string())
 }
 
 /// The engine `[decisions]` resolves to, before any network or key check.
@@ -895,12 +850,6 @@ fn resolve(cfg: &EngramConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved
                 }
             } else if env_key(env, GEMINI_KEY_ENV).is_some() {
                 gemini(d_endpoint, d_model, None)
-            } else if cfg.classifier.provider.trim().eq_ignore_ascii_case("jev")
-                && env_key(env, &cfg.classifier.api_key_env).is_some()
-            {
-                // Legacy `[classifier] provider = "jev"` settings keep working.
-                let c = &cfg.classifier;
-                jev(clean_str(&c.endpoint), clean_str(&c.model), clean_str(&c.api_key_env))
             } else if env_key(env, JEV_KEY_ENV).is_some() {
                 jev(d_endpoint, d_model, None)
             } else {
@@ -957,14 +906,9 @@ pub fn build_decision_engine_with_env(
         warn!("{name} Decisions needs an API key in ${}; using local rules", key_env.as_deref().unwrap_or("?"));
         return Arc::new(local);
     }
-    let built = RemoteDecisions::new(name, wire, &endpoint, &model, api_key, thresholds).map(|mut core| {
-        core.key_env = key_env;
-        let engine: Arc<dyn DecisionEngine> = match name {
-            "gemini-decisions" => Arc::new(GeminiDecisionsEngine(core)),
-            "jev" => Arc::new(JevDecisionsEngine(core)),
-            _ => Arc::new(CustomDecisionsEngine(core)),
-        };
-        engine
+    let built = RemoteDecisionsEngine::new(name, wire, &endpoint, &model, api_key, thresholds).map(|mut engine| {
+        engine.key_env = key_env;
+        Arc::new(engine) as Arc<dyn DecisionEngine>
     });
     match built {
         Ok(remote) => Arc::new(FallbackDecisionEngine::new(remote, local)),
@@ -1080,7 +1024,7 @@ mod tests {
     #[tokio::test]
     async fn gemini_engine_sends_multimodal_choice_and_noul_questions_and_applies_thresholds() {
         let (endpoint, seen) = mock_server("/v1beta/decisions", StatusCode::OK, gemini_reply()).await;
-        let engine = GeminiDecisionsEngine::new(&endpoint, GEMINI_DECISIONS_MODEL, Some("sk-test-123".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::gemini(&endpoint, GEMINI_DECISIONS_MODEL, Some("sk-test-123".into()), DecisionThresholds::default()).unwrap();
         let out = engine.analyze(&input()).await.unwrap();
 
         let req = seen.lock().unwrap().remove(0);
@@ -1126,7 +1070,7 @@ mod tests {
             { "id": "is_reference", "value": true }
         ]});
         let (endpoint, _) = mock_server("/d", StatusCode::OK, reply).await;
-        let engine = GeminiDecisionsEngine::new(&endpoint, "gemini-decision-1", Some("k".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("k".into()), DecisionThresholds::default()).unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         assert_eq!(out.space.as_ref().map(|s| s.0.as_str()), Some("reading"));
         assert_eq!(out.group, None, "group must belong to the chosen space");
@@ -1135,7 +1079,7 @@ mod tests {
 
         let reply = json!({ "answers": { "space": { "choice": "reading", "confidence": 0.5 }, "group": { "choice": "inbox/x", "confidence": 0.9 } } });
         let (endpoint, _) = mock_server("/d", StatusCode::OK, reply).await;
-        let engine = GeminiDecisionsEngine::new(&endpoint, "gemini-decision-1", Some("k".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("k".into()), DecisionThresholds::default()).unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         assert_eq!((out.space, out.group), (None, None));
     }
@@ -1151,7 +1095,7 @@ mod tests {
             { "id": "connect_cap:01NEAR", "probabilities": { "yes": 0.9, "no": 0.1 } }
         ]});
         let (endpoint, seen) = mock_server("/v1/systemone", StatusCode::OK, reply).await;
-        let engine = JevDecisionsEngine::new(&endpoint, JEV_DECISIONS_MODEL, Some("jev-key".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::jev(&endpoint, JEV_DECISIONS_MODEL, Some("jev-key".into()), DecisionThresholds::default()).unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         let req = seen.lock().unwrap().remove(0);
         assert_eq!(req.headers.get("authorization").unwrap(), "Bearer jev-key");
@@ -1180,7 +1124,7 @@ mod tests {
     #[tokio::test]
     async fn remote_failures_fall_back_to_local_rules_without_leaking_the_key() {
         let (endpoint, _) = mock_server("/d", StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "boom sk-secret-9" })).await;
-        let remote = GeminiDecisionsEngine::new(&endpoint, "gemini-decision-1", Some("sk-secret-9".into()), DecisionThresholds::default()).unwrap();
+        let remote = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("sk-secret-9".into()), DecisionThresholds::default()).unwrap();
         let err = remote.analyze(&input()).await.unwrap_err().to_string();
         assert!(err.contains("500") && !err.contains("sk-secret-9"), "{err}");
 
@@ -1197,7 +1141,7 @@ mod tests {
         assert_eq!(out.links[0].reason.as_deref(), Some("similar idea in reading"));
 
         // Unreachable port (9 = discard) fails fast and falls back too.
-        let dead = JevDecisionsEngine::new("http://127.0.0.1:9/v1", "m", Some("k".into()), DecisionThresholds::default()).unwrap();
+        let dead = RemoteDecisionsEngine::jev("http://127.0.0.1:9/v1", "m", Some("k".into()), DecisionThresholds::default()).unwrap();
         assert!(dead.analyze(&input()).await.is_err());
         let fallback = FallbackDecisionEngine::new(Arc::new(dead), LocalDecisionsEngine::new(DecisionThresholds::default()));
         assert_eq!(fallback.analyze(&local_input).await.unwrap().provider, "local");
@@ -1214,6 +1158,8 @@ mod tests {
         assert_eq!(engine.analyze_sync(&inp).media_category.map(|m| m.0), Some("code".into()));
         inp.content = "A nice afternoon".into();
         assert_eq!(engine.analyze_sync(&inp).media_category, None);
+        inp.content = "Let me return to class and import my reading notes.".into();
+        assert_eq!(engine.analyze_sync(&inp).media_category, None, "ordinary prose must not match code clues");
         inp.capture_type = CaptureType::Note;
         inp.content = "fn main() { let x = 1; return; }".into();
         assert_eq!(engine.analyze_sync(&inp).media_category, None, "only images get a category");
@@ -1237,10 +1183,20 @@ mod tests {
     fn endpoints_must_be_http_or_https() {
         assert!(validate_endpoint("https://generativelanguage.googleapis.com/v1beta/decisions").is_ok());
         assert!(validate_endpoint("http://127.0.0.1:8080/decide").is_ok());
-        for bad in ["file:///etc/passwd", "ftp://x.com/d", "not a url", "javascript:alert(1)", "http://"] {
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://x.com/d",
+            "not a url",
+            "javascript:alert(1)",
+            "http://",
+            "https://user:pass@example.com/decisions",
+            "https://user@example.com/decisions",
+            "https://example.com/decisions?key=secret",
+            "http://127.0.0.1:8080/d?foo=1",
+        ] {
             assert!(validate_endpoint(bad).is_err(), "{bad}");
         }
-        let mut cfg = engram_core::init_vault(tempfile::TempDir::new().unwrap().path(), vec![]).unwrap();
+        let mut cfg = engram_core::init_vault(tempfile::TempDir::new().unwrap().path()).unwrap();
         cfg.decisions.provider = "custom".into();
         cfg.decisions.endpoint = Some("file:///tmp/decisions".into());
         assert_eq!(build_decision_engine_with_env(&cfg, &|_| Some("k".into())).provider_name(), "local");
@@ -1249,7 +1205,7 @@ mod tests {
     #[test]
     fn auto_resolves_gemini_then_jev_then_local() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut cfg = engram_core::init_vault(tmp.path(), vec![]).unwrap();
+        let mut cfg = engram_core::init_vault(tmp.path()).unwrap();
         assert_eq!(cfg.decisions.provider, "auto");
         let none = |_: &str| None;
         let gemini_only = |k: &str| (k == GEMINI_KEY_ENV).then(|| "g".to_string());
@@ -1262,22 +1218,6 @@ mod tests {
         assert_eq!(build_decision_engine_with_env(&cfg, &both).provider_name(), "gemini-decisions");
         assert_eq!(build_decision_engine_with_env(&cfg, &jev_only).provider_name(), "jev");
         assert!(build_decision_engine_with_env(&cfg, &gemini_only).is_remote());
-
-        // Legacy `[classifier] provider = "jev"` with its own key env.
-        cfg.classifier.provider = "jev".into();
-        cfg.classifier.api_key_env = "LEGACY_JEV".into();
-        cfg.classifier.endpoint = "https://legacy.example/v1/systemone".into();
-        let legacy = |k: &str| (k == "LEGACY_JEV").then(|| "l".to_string());
-        assert_eq!(
-            resolve(&cfg, &legacy),
-            Resolved::Remote {
-                name: "jev",
-                wire: DecisionsWire::Jev,
-                endpoint: "https://legacy.example/v1/systemone".into(),
-                model: JEV_DECISIONS_MODEL.into(),
-                key_env: Some("LEGACY_JEV".into()),
-            }
-        );
 
         // Explicit providers without their key fall back to local; custom needs no key.
         cfg.decisions.provider = "gemini-decisions".into();
@@ -1298,7 +1238,7 @@ mod tests {
     #[tokio::test]
     async fn custom_engine_without_key_sends_no_auth_header() {
         let (endpoint, seen) = mock_server("/v1/decisions", StatusCode::OK, gemini_reply()).await;
-        let engine = CustomDecisionsEngine::new(DecisionsWire::Gemini, &endpoint, "gemini-decision-1", None, DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::custom(DecisionsWire::Gemini, &endpoint, "gemini-decision-1", None, DecisionThresholds::default()).unwrap();
         let out = engine.analyze(&input()).await.unwrap();
         assert_eq!(out.provider, "custom");
         let req = seen.lock().unwrap().remove(0);
@@ -1343,7 +1283,7 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}/v1beta/decisions");
-        let engine = GeminiDecisionsEngine::new(&endpoint, "gemini-decision-1", Some("sk-secret-redirect".into()), DecisionThresholds::default()).unwrap();
+        let engine = RemoteDecisionsEngine::gemini(&endpoint, "gemini-decision-1", Some("sk-secret-redirect".into()), DecisionThresholds::default()).unwrap();
         let err = engine.analyze(&input()).await.unwrap_err().to_string();
         assert!(err.contains("307"), "{err}");
         assert!(!err.contains("sk-secret-redirect"), "{err}");
@@ -1360,7 +1300,7 @@ mod tests {
             json!({ "error": format!("bad {key} for {echoed_capture}") }),
         )
         .await;
-        let engine = GeminiDecisionsEngine::new(
+        let engine = RemoteDecisionsEngine::gemini(
             &endpoint,
             "gemini-decision-1",
             Some(key.into()),
@@ -1372,18 +1312,6 @@ mod tests {
         assert!(err.contains("502"), "{err}");
         assert!(!err.contains(key), "key leaked into error: {err}");
         assert!(!err.contains("private capture text"), "capture text leaked into error: {err}");
-    }
-
-    #[test]
-    fn endpoints_reject_credentials_and_query_strings() {
-        for bad in [
-            "https://user:pass@example.com/decisions",
-            "https://user@example.com/decisions",
-            "https://example.com/decisions?key=secret",
-            "http://127.0.0.1:8080/d?foo=1",
-        ] {
-            assert!(validate_endpoint(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]
@@ -1435,7 +1363,7 @@ mod tests {
     #[test]
     fn config_trims_blank_overrides_honors_auto_key_env_and_is_case_insensitive() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut cfg = engram_core::init_vault(tmp.path(), vec![]).unwrap();
+        let mut cfg = engram_core::init_vault(tmp.path()).unwrap();
         cfg.decisions.provider = "auto".into();
         cfg.decisions.endpoint = Some("   ".into());
         cfg.decisions.model = Some("".into());
@@ -1452,13 +1380,8 @@ mod tests {
             }
         );
 
-        // Case-insensitive legacy classifier and custom wire detection.
+        // Case-insensitive custom wire detection.
         cfg.decisions.api_key_env = None;
-        cfg.classifier.provider = "JEV".into();
-        cfg.classifier.api_key_env = "LEGACY_JEV".into();
-        let legacy = |k: &str| (k == "LEGACY_JEV").then(|| "l".to_string());
-        assert!(matches!(resolve(&cfg, &legacy), Resolved::Remote { name: "jev", .. }));
-
         cfg.decisions.provider = "custom".into();
         cfg.decisions.endpoint = Some("https://proxy.example/v1/DECISIONS".into());
         cfg.decisions.model = Some("  ".into());
@@ -1475,32 +1398,5 @@ mod tests {
         // 01NEAR is in `reading`, which is now the capture's effective space.
         assert_eq!(out.links[0].target, "01NEAR");
         assert_eq!(out.links[0].reason.as_deref(), Some("similar capture"));
-    }
-
-    #[test]
-    fn legacy_engram_toml_without_decisions_section_deserializes_with_defaults() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let cfg = engram_core::init_vault(tmp.path(), vec![]).unwrap();
-        let paths = engram_core::VaultPaths::from_root(&cfg.vault_dir);
-        let raw = std::fs::read_to_string(&paths.config_file).unwrap();
-        // Strip the `[decisions]` table to simulate a pre-Phase-B `engram.toml`.
-        let mut kept = Vec::new();
-        let mut skipping = false;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                skipping = trimmed == "[decisions]";
-            }
-            if !skipping {
-                kept.push(line);
-            }
-        }
-        let legacy = kept.join("\n");
-        assert!(!legacy.contains("[decisions]"), "{legacy}");
-        std::fs::write(&paths.config_file, legacy).unwrap();
-        let loaded = engram_core::load_config(&paths).expect("legacy config must deserialize");
-        assert_eq!(loaded.decisions.provider, "auto");
-        assert!((loaded.decisions.confidence_threshold - 0.70).abs() < 1e-6);
-        assert!((loaded.decisions.link_threshold - 0.72).abs() < 1e-6);
     }
 }

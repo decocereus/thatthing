@@ -1,0 +1,268 @@
+[
+  {
+    "name": "brain_search",
+    "description": "Search the user's personal Engram Second Brain: everything they've saved across apps (videos with transcripts, tweets/threads, X Articles, web articles, screenshots, notes), each with the user's own 'intent' for why it matters. Use this whenever the user refers to something they saved, asks for their inspiration/references/notes on a topic, or when their past captures would ground your answer. Hybrid local search tolerates typos and related concepts. Returns compact cards (title, intent, domain, duration, word count, summary, snippet); call brain_get(id) for full text.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "Natural-language query (e.g. 'hooks for short videos', 'pricing page design'). Empty returns recent captures." },
+        "space": { "type": "string", "description": "Optional space slug filter (see brain_list_spaces)." },
+        "type": { "type": "string", "enum": ["video", "tweet", "article", "link", "note", "screenshot"] },
+        "group": { "type": "string", "description": "Optional group filter; matches the group and every group nested under it (e.g. 'storytelling')." },
+        "media_category": { "type": "string", "description": "Optional media category filter (e.g. 'ui-design', 'code', 'diagram')." },
+        "pinned_only": { "type": "boolean", "default": false, "description": "Only the user's pinned (most important) captures." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 5 },
+        "include_archived": { "type": "boolean", "default": false, "description": "Include soft-archived captures." }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "brain_recent",
+    "description": "List the user's latest Second Brain captures (pinned first), optionally filtered by space or type. Use for 'what did I save recently', 'my pinned items', or to browse a space.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": { "type": "string" },
+        "type": { "type": "string", "enum": ["video", "tweet", "article", "link", "note", "screenshot"] },
+        "group": { "type": "string" },
+        "media_category": { "type": "string" },
+        "pinned_only": { "type": "boolean", "default": false },
+        "pinned_first": { "type": "boolean", "default": true },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+      }
+    }
+  },
+  {
+    "name": "brain_get",
+    "description": "Fetch the full Markdown body (article text, video transcript, tweet thread) and metadata of one Second Brain capture by ID.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Capture ID (or unique prefix) from brain_search / brain_recent." }
+      },
+      "required": ["id"]
+    }
+  },
+  {
+    "name": "brain_list_spaces",
+    "description": "List the Spaces (topic folders) in the user's Second Brain with item counts, plus pinned and per-type totals.",
+    "inputSchema": { "type": "object", "properties": {} }
+  },
+  {
+    "name": "brain_capture",
+    "description": "SAVE something into the user's Second Brain (writes a Markdown file in their vault). Links are enriched automatically: YouTube gets title, duration, description and a timestamped transcript; X posts and Articles get full text and media; web pages get clean readable article text. Auto-routes to a Space and returns `space`, `confidence` and `runner_up_space` so you can confirm with the user. Skips links that are already saved unless allow_duplicate=true. Use #hashtags in intent to add tags.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "content": { "type": "string", "description": "URL, quote, or note body to store." },
+        "intent": { "type": "string", "description": "Why the user saved this and when it should resurface (in their words)." },
+        "title": { "type": "string" },
+        "url": { "type": "string" },
+        "author": { "type": "string" },
+        "summary": { "type": "string", "description": "Optional 1-2 sentence summary." },
+        "space": { "type": "string", "description": "Optional space slug override; omit to auto-route." },
+        "group": { "type": "string", "description": "Optional nested group inside the space, slash-separated (e.g. 'storytelling/hooks')." },
+        "media_category": { "type": "string", "description": "Optional kind of media: 'ui-design', 'code', 'tweet', 'diagram', 'slide', 'photo', 'meme', 'chart', 'receipt', …" },
+        "type": { "type": "string", "enum": ["video", "tweet", "article", "link", "note", "screenshot"] },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "allow_duplicate": { "type": "boolean", "default": false }
+      },
+      "required": ["content", "intent"]
+    }
+  },
+  {
+    "name": "brain_update",
+    "description": "EDIT an existing capture in place: re-file to another `space` or nested `group`, fix `title`/`type`/`intent`/`tags`/`media_category`, `pinned: true` to mark it important, replace the Markdown `body`, append `ocr_text` once under `## Text in Image`, set `status` ('archived'/'active'), or replace/merge its `links` (prefer brain_link for single links).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Capture ID (or unique prefix)." },
+        "title": { "type": "string" },
+        "space": { "type": "string", "description": "New space slug." },
+        "type": { "type": "string", "enum": ["video", "tweet", "article", "link", "note", "screenshot"] },
+        "intent": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "pinned": { "type": "boolean" },
+        "body": { "type": "string", "description": "Full replacement Markdown body." },
+        "ocr_text": { "type": "string", "description": "OCR text from an image; merged once under `## Text in Image`." },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "group": { "type": "string", "description": "Nested group inside the space, slash-separated (e.g. 'storytelling/hooks'). Empty string clears it." },
+        "media_category": { "type": "string", "description": "Kind of media (e.g. 'ui-design', 'code', 'diagram'). Empty string clears it." },
+        "links": {
+          "type": "array",
+          "description": "Links to other captures or spaces. Replaces the capture's links unless links_mode='merge'.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "target": { "type": "string" },
+              "target_kind": { "type": "string", "enum": ["capture", "space"] },
+              "reason": { "type": "string" }
+            },
+            "required": ["target"]
+          }
+        },
+        "links_mode": { "type": "string", "enum": ["replace", "merge"], "default": "replace" }
+      },
+      "required": ["id"]
+    }
+  },
+  {
+    "name": "brain_related",
+    "description": "Follow connections from one capture: captures it links to or is linked from, plus the closest captures in meaning (on-device embeddings). Use it to gather everything the user has saved around an idea.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Capture ID (or unique prefix)." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 8 }
+      },
+      "required": ["id"]
+    }
+  },
+  {
+    "name": "brain_link",
+    "description": "CONNECT two ideas in the user's Second Brain: link a capture to another capture or to a space, with a short reason. Pass remove=true (or call brain_unlink) to delete a link. Links the user made themselves are never overwritten.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source_id": { "type": "string", "description": "Capture ID (or unique prefix) the link starts from." },
+        "target": { "type": "string", "description": "Target capture ID (or unique prefix), or a space slug when target_kind='space'." },
+        "target_kind": { "type": "string", "enum": ["capture", "space"], "default": "capture" },
+        "reason": { "type": "string", "description": "Why these belong together, in a few words." },
+        "remove": { "type": "boolean", "default": false }
+      },
+      "required": ["source_id", "target"]
+    }
+  },
+  {
+    "name": "brain_unlink",
+    "description": "Remove an explicit link between a capture and another capture or space (whichever end stores it).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source_id": { "type": "string", "description": "Capture ID (or unique prefix)." },
+        "target": { "type": "string", "description": "Target capture ID (or unique prefix), or space slug." },
+        "target_kind": { "type": "string", "enum": ["capture", "space"] }
+      },
+      "required": ["source_id", "target"]
+    }
+  },
+  {
+    "name": "brain_space_create",
+    "description": "Create a new Space (area) in the user's Second Brain so future captures can be filed there.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Human-readable name, e.g. 'Design Systems'." },
+        "description": { "type": "string", "description": "What belongs in this space (helps automatic filing)." },
+        "slug": { "type": "string", "description": "Optional URL-safe slug (derived from name when omitted)." }
+      },
+      "required": ["name"]
+    }
+  },
+  {
+    "name": "brain_space_delete",
+    "description": "Delete a Space (area) other than 'inbox'. Any captures inside it are safely reassigned to 'inbox' instead of deleted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "description": "Slug of the space to delete (cannot be 'inbox')." }
+      },
+      "required": ["slug"]
+    }
+  },
+  {
+    "name": "brain_profile_get",
+    "description": "Read the user's synced personal context profile (~/Engram/profile.md) across all AI harnesses. Call this when knowing the user's role, active projects, preferred tools, taste, or communication style would improve your answer. If no profile exists yet (or include_interview_prompt=true), also returns the versioned 'Teach Engram about me' interview prompt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "include_interview_prompt": { "type": "boolean", "default": false, "description": "Include the canonical 'Teach Engram about me' interview prompt even if a profile already exists." }
+      }
+    }
+  },
+  {
+    "name": "brain_profile_update",
+    "description": "Save or incrementally update the user's synced personal context profile (~/Engram/profile.md). Always show proposed edits and ask the user for confirmation before calling this tool. Never write to ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["replace", "append_section"], "default": "replace", "description": "'replace' writes the full Markdown content (blank clears profile.md); 'append_section' appends one bullet under '## <section>'." },
+        "content": { "type": "string", "description": "Full Markdown profile when mode='replace' (max 64 KiB)." },
+        "section": { "type": "string", "description": "Section heading name (e.g. 'Focus & Projects', 'Tools & Taste', 'Communication') when mode='append_section'." },
+        "entry": { "type": "string", "description": "Concise bullet entry to append when mode='append_section'." }
+      }
+    }
+  },
+  {
+    "name": "brain_video_transcript",
+    "description": "Fetch a video's timestamped transcript on demand without storing it in the capture. In quality='auto' (default), tries pure-Rust YouTube captions first (zero dependencies), then yt-dlp subtitle tracks, then opt-in local on-device speech-to-text (Cohere Transcribe 2 MLX or whisper-cli) when enabled in Settings -> Vault. Pass quality='high' to force local speech-to-text for cleaner technical terminology and sentence-level timestamps (or for local video attachments). Never downloads models silently; if status='dependency_missing' is returned, ask the user for permission before installing anything and stop gracefully if they decline.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Capture ID (or unique prefix) whose source_url or attachment is a video." },
+        "url": { "type": "string", "description": "Direct public video URL (optional if `id` is given)." },
+        "language": { "type": "string", "description": "Preferred BCP-47 language code (e.g. 'en', 'en-US', 'es')." },
+        "quality": { "type": "string", "enum": ["auto", "high"], "default": "auto", "description": "'auto' uses platform captions first with local ASR fallback; 'high' uses local on-device ASR directly for sentence-level timestamps and cleaner jargon." },
+        "max_chars": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 24000 }
+      }
+    }
+  },
+  {
+    "name": "brain_video_frames",
+    "description": "Extract temporary JPEG keyframes from a saved video (URL or local attachment) on demand (nothing stored in the capture or synced). Caches the downloaded video locally under .engram/cache/video-media/ so follow-up timestamp calls are sub-second. Requires yt-dlp (for URLs) and ffmpeg; if status='dependency_missing' is returned, ask the user for permission before installing anything and stop gracefully if they decline.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Capture ID (or unique prefix) whose source_url or attachment is a video." },
+        "url": { "type": "string", "description": "Direct public video URL (optional if `id` is given)." },
+        "timestamps": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 },
+          "maxItems": 12,
+          "description": "Specific timestamps in seconds to capture (optional; defaults to evenly spaced frames)."
+        },
+        "count": { "type": "integer", "minimum": 1, "maximum": 12, "default": 6, "description": "Number of evenly spaced frames when timestamps are omitted." },
+        "max_width": { "type": "integer", "minimum": 320, "maximum": 1920, "default": 1280 }
+      }
+    }
+  },
+  {
+    "name": "brain_graph",
+    "description": "See how the user's Second Brain is organized: its areas (spaces), nested groups, and the links between them, with item counts and how established each part is. Start at root='brain', then zoom with a node id such as 'space:video-editing' or 'group:video-editing/storytelling'.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "root": { "type": "string", "default": "brain", "description": "'brain', 'space:<slug>' or 'group:<slug>/<path>'." },
+        "include_captures": { "type": "boolean", "description": "List individual captures (default: only when zoomed in)." },
+        "max_points": { "type": "integer", "minimum": 1, "maximum": 200, "default": 60 }
+      }
+    }
+  },
+  {
+    "name": "brain_delete",
+    "description": "Remove a capture. Soft-archives by default (hidden, file kept, reversible via brain_update status='active'). Only pass permanent=true when the user explicitly asks to delete it for good.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "permanent": { "type": "boolean", "default": false, "description": "Delete the Markdown file and its attachment permanently." }
+      },
+      "required": ["id"]
+    }
+  },
+  {
+    "name": "setup_status",
+    "description": "Show which AI apps on this Mac (Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, Antigravity) are connected to the user's Engram Second Brain, plus capture totals. Use detail='full' for per-app MCP lists.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "detail": {
+          "type": "string",
+          "enum": ["summary", "full"],
+          "default": "summary"
+        }
+      }
+    }
+  }
+]

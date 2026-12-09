@@ -2,19 +2,35 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// Where an attachment came from. Auto-grabbed context is cleared on dismiss unless the user
+/// actually authored a draft (typed a note or manually added another attachment).
+enum AttachmentOrigin: Equatable {
+    case autoContext
+    case user
+}
+
 /// A link or image riding along with the thought. The daemon takes one of each per capture.
 struct CaptureLinkCard: Equatable {
     var url: String
+    var initialTitle: String? = nil
     var preview: PreviewResponse?
     var page: ExtractedPageContext?
     var loading = true
+    var origin: AttachmentOrigin = .user
 }
 
 struct CaptureImageCard: Equatable {
     var png: Data
+    var thumbnail: NSImage?
     var source: String
     var ocrText: String?
     var ocrDone = false
+    var origin: AttachmentOrigin = .user
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.png == rhs.png && lhs.source == rhs.source && lhs.ocrText == rhs.ocrText
+            && lhs.ocrDone == rhs.ocrDone && lhs.origin == rhs.origin
+    }
 }
 
 /// One draft in the capture panel. It outlives the panel: Esc hides the panel and keeps it.
@@ -46,7 +62,10 @@ final class CaptureModel: ObservableObject {
     /// The daemon's guess for `classifiedInput`. Kept until the next answer so the label never flickers.
     private var classified: ClassifyPreviewResponse?
     private var classifiedInput: ClassifyInput?
-    private var extractionTarget: (pid: pid_t, bundleID: String?)?
+    private(set) var highlightOrigin: AttachmentOrigin = .user
+    /// Set when the user explicitly removes an auto-attached item during a draft so reopening the
+    /// same draft doesn't re-attach context they dismissed.
+    private var dismissedAutoContext = false
 
     /// What the live guess is computed from. Requests go out only when it changes.
     private struct ClassifyInput: Equatable {
@@ -95,21 +114,59 @@ final class CaptureModel: ObservableObject {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || link != nil || image != nil || highlight != nil
     }
 
+    /// True when the user actually authored part of this draft (typed text or explicitly added an
+    /// attachment), as opposed to context that was only auto-attached on panel open.
+    var hasUserDraft: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || link?.origin == .user
+            || image?.origin == .user
+            || (highlight != nil && highlightOrigin == .user)
+    }
+
     var isEmpty: Bool { !hasContent }
 
     // MARK: - Context
 
-    /// Adds what was grabbed from the frontmost app: its tab, a highlight, or a clipboard image.
-    func apply(_ context: GrabbedContext) {
-        if let png = context.clipboardImagePNG {
-            attachImage(png, source: context.sourceApp)
+    /// Prepares the draft when opening the capture panel. Stale auto-attached context from an
+    /// untouched previous opening is cleared before applying fresh context from the active app.
+    /// Returns true when a user-authored draft was preserved across openings.
+    @discardableResult
+    func prepareForOpen(with context: GrabbedContext?) -> Bool {
+        if !hasUserDraft {
+            clearDraft()
+        }
+        let hadDraft = hasUserDraft
+        if let context {
+            apply(context, origin: .autoContext)
+        }
+        return hadDraft
+    }
+
+    /// Adds what was grabbed from the frontmost app (`.autoContext`) or dropped by the user (`.user`).
+    func apply(_ context: GrabbedContext, origin: AttachmentOrigin = .autoContext) {
+        if origin == .autoContext, dismissedAutoContext {
             return
         }
-        if let url = context.url, link == nil, image == nil {
-            extractionTarget = context.targetPID.map { ($0, context.targetBundleID) }
-            attachLink(url, title: context.title)
+        if origin == .user {
+            dismissedAutoContext = false
         }
-        if let selection = PageExtractor.nonEmpty(context.selectedText) {
+        if let png = context.clipboardImagePNG {
+            if origin == .user || (image == nil && link == nil) {
+                attachImage(png, source: context.sourceApp, origin: origin)
+            }
+            return
+        }
+        if let url = context.url, (origin == .user || (link == nil && image == nil)) {
+            let target = context.targetPID.map { ($0, context.targetBundleID) }
+            attachLink(url, title: context.title, origin: origin, extractionTarget: target)
+        } else if origin == .user {
+            let trimmed = context.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                text = text.isEmpty ? trimmed : text + "\n" + trimmed
+            }
+        }
+        if let selection = PageExtractor.nonEmpty(context.selectedText), (origin == .user || highlight == nil) {
+            highlightOrigin = origin
             highlight = selection
         }
     }
@@ -123,7 +180,7 @@ final class CaptureModel: ObservableObject {
             let url = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
             text.removeSubrange(range)
             attachLink(url, title: nil)
-        } else if link == nil, image == nil, text.count - old.count > 8, Self.isLoneURL(text) {
+        } else if (link == nil || link?.origin == .autoContext), image == nil, text.count - old.count > 8, Self.isLoneURL(text) {
             // A pasted link on its own.
             let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
             text = ""
@@ -191,9 +248,13 @@ final class CaptureModel: ObservableObject {
                                   captureType: "screenshot", ocrText: image.ocrText)
         } else if let link {
             let page = link.page?.hasRichBody == true ? (link.page?.bodyMarkdown).map { "\n\n" + $0 } ?? "" : ""
+            let inferredType = link.preview?.captureType
+                ?? link.page?.captureTypeHint
+                ?? (PageExtractor.isYouTubeWatchURL(link.url) ? CaptureKind.video.apiValue : nil)
             input = ClassifyInput(content: thought + quote + page, intent: thought,
-                                  title: link.preview?.title ?? link.page?.title, sourceURL: link.url,
-                                  captureType: link.preview?.captureType ?? link.page?.captureTypeHint)
+                                  title: link.preview?.title ?? link.page?.title ?? link.initialTitle,
+                                  sourceURL: link.url,
+                                  captureType: inferredType)
         } else {
             input = ClassifyInput(content: thought + quote, intent: "", captureType: "note")
         }
@@ -250,9 +311,17 @@ final class CaptureModel: ObservableObject {
 
     // MARK: - Attachments
 
-    func attachLink(_ url: String, title: String?) {
+    func attachLink(
+        _ url: String,
+        title: String?,
+        origin: AttachmentOrigin = .user,
+        extractionTarget: (pid: pid_t, bundleID: String?)? = nil
+    ) {
+        if origin == .user { dismissedAutoContext = false }
         previewTask?.cancel()
-        link = CaptureLinkCard(url: url, preview: nil, page: nil, loading: true)
+        extractTask?.cancel()
+        let cleanedTitle = PageExtractor.nonEmpty(title)
+        link = CaptureLinkCard(url: url, initialTitle: cleanedTitle, preview: nil, page: nil, loading: true, origin: origin)
         previewTask = Task {
             let fetched = try? await client.fetchPreview(url: url)
             guard !Task.isCancelled, link?.url == url else { return }
@@ -263,21 +332,24 @@ final class CaptureModel: ObservableObject {
             refile()
         }
         if let target = extractionTarget {
-            extractTask?.cancel()
             extractTask = Task {
                 let page = await PageExtractor.extract(pid: target.pid, bundleID: target.bundleID, url: url)
                 guard !Task.isCancelled, link?.url == url, page.source != .none else { return }
                 link?.page = page
-                if highlight == nil, let selection = page.selectedText { highlight = selection }
+                if highlight == nil, !dismissedAutoContext, let selection = page.selectedText {
+                    highlightOrigin = origin
+                    highlight = selection
+                }
                 refile()
             }
         }
         refile()
     }
 
-    func attachImage(_ png: Data, source: String) {
+    func attachImage(_ png: Data, source: String, origin: AttachmentOrigin = .user) {
+        if origin == .user { dismissedAutoContext = false }
         ocrTask?.cancel()
-        image = CaptureImageCard(png: png, source: source)
+        image = CaptureImageCard(png: png, thumbnail: NSImage(data: png), source: source, origin: origin)
         let task = Task<String?, Never> { await ScreenshotOCR.recognizeText(png: png) }
         ocrTask = task
         Task {
@@ -292,23 +364,89 @@ final class CaptureModel: ObservableObject {
         refile()
     }
 
-    func removeLastAttachment() {
-        if image != nil { image = nil; ocrTask?.cancel() }
-        else if link != nil { link = nil; previewTask?.cancel(); extractTask?.cancel(); extractionTarget = nil }
-        else if highlight != nil { highlight = nil }
+    /// Transfers ownership of an in-flight OCR task to the caller so saving before OCR completes
+    /// can attach the recognized text after the capture is created.
+    func detachOCRTask() -> Task<String?, Never>? {
+        guard image != nil, image?.ocrDone == false, let task = ocrTask else { return nil }
+        ocrTask = nil
+        return task
+    }
+
+    func removeLink() {
+        guard let removed = link else { return }
+        if removed.origin == .autoContext { dismissedAutoContext = true }
+        link = nil
+        previewTask?.cancel(); previewTask = nil
+        extractTask?.cancel(); extractTask = nil
+        if !hasContent {
+            classified = nil
+            classifiedInput = nil
+        }
         refile()
     }
 
+    func removeImage() {
+        guard let removed = image else { return }
+        if removed.origin == .autoContext { dismissedAutoContext = true }
+        image = nil
+        ocrTask?.cancel(); ocrTask = nil
+        if !hasContent {
+            classified = nil
+            classifiedInput = nil
+        }
+        refile()
+    }
+
+    func removeHighlight() {
+        guard highlight != nil else { return }
+        if highlightOrigin == .autoContext { dismissedAutoContext = true }
+        highlight = nil
+        if !hasContent {
+            classified = nil
+            classifiedInput = nil
+        }
+        refile()
+    }
+
+    func removeLastAttachment() {
+        if image != nil { removeImage() }
+        else if link != nil { removeLink() }
+        else if highlight != nil { removeHighlight() }
+    }
+
+    func enterAskView(spaceSlug: String, captureID: String) {
+        previewTask?.cancel(); previewTask = nil
+        extractTask?.cancel(); extractTask = nil
+        ocrTask?.cancel(); ocrTask = nil
+        classifyTask?.cancel(); classifyTask = nil
+        classified = nil
+        classifiedInput = nil
+        dismissedAutoContext = false
+        fileLabel = .saved(slug: spaceSlug)
+        isSaving = false
+        text = ""
+        link = nil
+        image = nil
+        highlight = nil
+        highlightOrigin = .user
+        view = .ask(spaceSlug: spaceSlug, captureID: captureID)
+    }
+
     func clearDraft() {
-        previewTask?.cancel(); extractTask?.cancel(); ocrTask?.cancel(); labelTask?.cancel(); classifyTask?.cancel()
+        previewTask?.cancel(); previewTask = nil
+        extractTask?.cancel(); extractTask = nil
+        ocrTask?.cancel(); ocrTask = nil
+        labelTask?.cancel(); labelTask = nil
+        classifyTask?.cancel(); classifyTask = nil
         classified = nil
         classifiedInput = nil
         text = ""
         link = nil
         image = nil
         highlight = nil
+        highlightOrigin = .user
+        dismissedAutoContext = false
         error = nil
-        extractionTarget = nil
         view = .compose
         handoffChoice = nil
         handoffResult = nil
@@ -342,11 +480,15 @@ final class CaptureModel: ObservableObject {
                 content = (thought.isEmpty ? "" : thought + "\n\n") + body
                 skip = true
             }
+            let inferredType = preview?.captureType
+                ?? link.page?.captureTypeHint
+                ?? (PageExtractor.isYouTubeWatchURL(link.url) ? CaptureKind.video.apiValue : nil)
             return CaptureRequestPayload(
                 content: content, intent: thought,
-                title: preview?.title ?? link.page?.title, author: preview?.author ?? link.page?.author,
+                title: preview?.title ?? link.page?.title ?? link.initialTitle,
+                author: preview?.author ?? link.page?.author,
                 sourceUrl: link.url, thumbnailUrl: preview?.thumbnailURL ?? link.page?.thumbnailURL,
-                captureType: preview?.captureType ?? link.page?.captureTypeHint,
+                captureType: inferredType,
                 skipEnrich: skip, asyncEnrich: skip ? nil : true
             )
         }
@@ -372,6 +514,8 @@ final class MarkAnimator: ObservableObject {
     @Published private(set) var gulpStart = Date.distantPast
     @Published var coreTint: Color?
     @Published private(set) var lastEvent = Date.distantPast
+    @Published private(set) var isAnimating = false
+    private var idleTask: Task<Void, Never>?
     private var keys = 0
 
     func keystroke() {
@@ -388,7 +532,7 @@ final class MarkAnimator: ObservableObject {
             for i in 0..<6 { pulse(i, delay: Double(i) * 0.032) }
             spin(60)
         }
-        lastEvent = Date()
+        bumpActive()
         Task {
             try? await Task.sleep(for: .milliseconds(800))
             coreTint = nil
@@ -397,7 +541,7 @@ final class MarkAnimator: ObservableObject {
 
     private func pulse(_ i: Int, delay: Double) {
         pulseStarts[i] = Date().addingTimeInterval(delay)
-        lastEvent = Date()
+        bumpActive()
     }
 
     private func spin(_ deg: Double) {
@@ -405,10 +549,19 @@ final class MarkAnimator: ObservableObject {
         rotationFrom = rotation(at: now)
         rotationTarget += deg
         rotationStart = now
-        lastEvent = now
+        bumpActive()
     }
 
-    var isAnimating: Bool { Date().timeIntervalSince(lastEvent) < 0.9 }
+    private func bumpActive() {
+        lastEvent = Date()
+        if !isAnimating { isAnimating = true }
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self else { return }
+            self.isAnimating = false
+        }
+    }
 
     /// Ring angle: ease-out-expo over 500ms toward the target.
     func rotation(at t: Date) -> Double {

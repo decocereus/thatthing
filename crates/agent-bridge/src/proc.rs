@@ -1,12 +1,73 @@
 //! Small helpers for running harness CLIs with bounded time and output.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::{ChildStderr, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Child process placed in its own Unix process group so dropping on cancel/timeout kills
+/// the child AND any grandchildren it spawned.
+pub(crate) struct ManagedChild {
+    child: Child,
+    reaped: bool,
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.kill_on_drop(true);
+        Ok(Self {
+            child: cmd.spawn()?,
+            reaped: false,
+        })
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.id() {
+                if let Ok(pgid) = i32::try_from(pid) {
+                    // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's process group.
+                    unsafe {
+                        kill(-pgid, 9);
+                    }
+                }
+            }
+            let _ = self.child.start_kill();
+            let _ = self.child.try_wait();
+        }
+    }
+}
 
 /// Bytes of a harness's stderr kept for error messages.
 pub(crate) const STDERR_TAIL_BYTES: usize = 4096;
@@ -36,7 +97,7 @@ pub(crate) enum RunError {
 /// from a parallel probe) may hold it. Waiting for EOF would then wait on that other process.
 pub(crate) const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(300);
 
-struct AbortOnDrop(tokio::task::AbortHandle);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -70,52 +131,65 @@ fn spawn_collector<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     (buf, handle)
 }
 
-/// Read one newline-delimited line from `reader` without exceeding `max_bytes` in memory.
-/// If a line is longer than `max_bytes`, the excess bytes up to the next `\n` are discarded.
+/// Read one newline-delimited line from `reader` into caller-owned `buf` without exceeding
+/// `max_bytes`. Because `buf` lives across calls, this future is **cancel-safe** inside
+/// `tokio::select!`. Returns `InvalidData` if a single line exceeds `max_bytes`.
 pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::io::Result<Option<String>> {
+) -> io::Result<Option<String>> {
     use tokio::io::AsyncBufReadExt;
-    let mut out = Vec::new();
-    let mut saw_any = false;
     loop {
-        let buf = reader.fill_buf().await?;
-        if buf.is_empty() {
-            return Ok(saw_any.then(|| String::from_utf8_lossy(&out).into_owned()));
-        }
-        saw_any = true;
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let take = pos.min(max_bytes.saturating_sub(out.len()));
-            out.extend_from_slice(&buf[..take]);
-            reader.consume(pos + 1);
-            if out.last() == Some(&b'\r') {
-                out.pop();
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
             }
-            return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return Ok(Some(line));
         }
-        let take = buf.len().min(max_bytes.saturating_sub(out.len()));
-        out.extend_from_slice(&buf[..take]);
-        let consumed = buf.len();
-        reader.consume(consumed);
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_bytes {
+                reader.consume(pos + 1);
+                buf.clear();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line exceeded size limit"));
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return Ok(Some(line));
+        }
+        if buf.len().saturating_add(avail.len()) > max_bytes {
+            let n = avail.len();
+            reader.consume(n);
+            buf.clear();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "line exceeded size limit"));
+        }
+        let n = avail.len();
+        buf.extend_from_slice(avail);
+        reader.consume(n);
     }
 }
 
-/// Run `bin args` with stdin closed, killing it if it outlives `timeout`. Returns once the
-/// child exits and its output is drained (or [`PIPE_DRAIN_GRACE`] passes).
+/// Run `bin args` with stdin closed, killing its process group if it outlives `timeout`.
 pub(crate) async fn run_bounded(bin: &Path, args: &[&str], path_env: &OsString, timeout: Duration) -> Result<CmdOutput, RunError> {
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .env("PATH", path_env)
         .env("NO_COLOR", "1")
+        .env_remove("CLAUDECODE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| RunError::Spawn(e.to_string()))?;
-    let (out_buf, out_task) = spawn_collector(child.stdout.take());
-    let (err_buf, err_task) = spawn_collector(child.stderr.take());
+        .stderr(Stdio::piped());
+    let mut child = ManagedChild::spawn(&mut cmd).map_err(|e| RunError::Spawn(e.to_string()))?;
+    let (out_buf, out_task) = spawn_collector(child.take_stdout());
+    let (err_buf, err_task) = spawn_collector(child.take_stderr());
     let _out_guard = AbortOnDrop(out_task.abort_handle());
     let _err_guard = AbortOnDrop(err_task.abort_handle());
     let status = match tokio::time::timeout(timeout, child.wait()).await {
@@ -132,34 +206,34 @@ pub(crate) async fn run_bounded(bin: &Path, args: &[&str], path_env: &OsString, 
     Ok(CmdOutput { success: status.success(), stdout: text(&out_buf), stderr: text(&err_buf) })
 }
 
-/// Keep the last [`STDERR_TAIL_BYTES`] of a child's stderr in the background.
-pub(crate) fn capture_stderr_tail(stderr: Option<ChildStderr>) -> Arc<Mutex<String>> {
-    let tail = Arc::new(Mutex::new(String::new()));
-    if let Some(mut stderr) = stderr {
+/// Keep the last [`STDERR_TAIL_BYTES`] raw bytes of a child's stderr in the background,
+/// aborting the collector task when the returned guard drops.
+pub(crate) fn capture_stderr_tail(stderr: Option<ChildStderr>) -> (Arc<Mutex<Vec<u8>>>, Option<AbortOnDrop>) {
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let guard = stderr.map(|mut stderr| {
         let sink = tail.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut buf = [0u8; 1024];
             while let Ok(n) = stderr.read(&mut buf).await {
                 if n == 0 {
                     break;
                 }
                 let mut t = sink.lock().unwrap_or_else(|p| p.into_inner());
-                t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                t.extend_from_slice(&buf[..n]);
                 if t.len() > STDERR_TAIL_BYTES {
-                    let mut cut = t.len() - STDERR_TAIL_BYTES;
-                    while !t.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    t.drain(..cut);
+                    let drop_n = t.len() - STDERR_TAIL_BYTES;
+                    t.drain(..drop_n);
                 }
             }
         });
-    }
-    tail
+        AbortOnDrop(handle.abort_handle())
+    });
+    (tail, guard)
 }
 
-pub(crate) fn read_tail(tail: &Arc<Mutex<String>>) -> String {
-    tail.lock().unwrap_or_else(|p| p.into_inner()).clone()
+pub(crate) fn read_tail(tail: &Arc<Mutex<Vec<u8>>>) -> String {
+    let bytes = tail.lock().unwrap_or_else(|p| p.into_inner());
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Replace words (and `key=value` / `key:value` values) that look like credentials (API keys,
@@ -298,5 +372,37 @@ mod tests {
         assert_eq!(truncate_chars("héllo wörld", 5), "héll…");
         assert_eq!(first_line("\n\n  first \nsecond", 80).as_deref(), Some("first"));
         assert_eq!(last_lines("a\nb\n\nc\n", 2, 80).as_deref(), Some("b c"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_is_cancel_safe_and_rejects_oversized_lines() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = BufReader::with_capacity(16, rx);
+        let mut buf = Vec::new();
+        let big = "a".repeat(12_000);
+        let expected = big.clone();
+        let writer = tokio::spawn(async move {
+            tx.write_all(&big.as_bytes()[..5000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.write_all(&big.as_bytes()[5000..]).await.unwrap();
+            tx.write_all(b"\n").await.unwrap();
+        });
+        let mut woke = false;
+        let line = loop {
+            tokio::select! {
+                res = read_bounded_line(&mut reader, &mut buf, 64 * 1024) => break res.unwrap().unwrap(),
+                _ = tokio::time::sleep(Duration::from_millis(5)), if !woke => { woke = true; }
+            }
+        };
+        writer.await.unwrap();
+        assert!(woke, "select branch cancelled read mid-line");
+        assert_eq!(line.len(), expected.len());
+        assert_eq!(line, expected);
+
+        // Oversized line returns an error instead of silently truncating.
+        let mut small_reader = BufReader::new(&b"0123456789abcdef\n"[..]);
+        let mut small_buf = Vec::new();
+        assert!(read_bounded_line(&mut small_reader, &mut small_buf, 8).await.is_err());
     }
 }

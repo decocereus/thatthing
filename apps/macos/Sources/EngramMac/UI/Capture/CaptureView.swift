@@ -27,7 +27,19 @@ final class CapturePresentation: ObservableObject {
     @Published var wipe = false
     @Published var fadeAttachments = false
     @Published var fly: FlyingDot?
-    @Published var nopeStart = Date.distantPast
+    @Published var nopeStart = Date.distantPast {
+        didSet {
+            isNoping = true
+            nopeIdleTask?.cancel()
+            nopeIdleTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, let self else { return }
+                self.isNoping = false
+            }
+        }
+    }
+    @Published private(set) var isNoping = false
+    private var nopeIdleTask: Task<Void, Never>?
 }
 
 struct CaptureView: View {
@@ -64,10 +76,14 @@ struct CaptureView: View {
         }
         .padding(CaptureMetrics.margin)
         .frame(width: CaptureMetrics.width + CaptureMetrics.margin * 2)
-        .onReceive(Timer.publish(every: 2.8, on: .main, in: .common).autoconnect()) { _ in
+        .task(id: presentation.shown && model.isEmpty && model.view == .compose) {
             guard presentation.shown, model.isEmpty, model.view == .compose else { return }
-            withAnimation(.timingCurve(0.19, 1, 0.22, 1, duration: 0.22)) {
-                placeholderIndex = (placeholderIndex + 1) % placeholders.count
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2.8))
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.19, 1, 0.22, 1, duration: 0.22)) {
+                    placeholderIndex = (placeholderIndex + 1) % placeholders.count
+                }
             }
         }
         .onChange(of: presentation.shown) { _, shown in
@@ -93,7 +109,7 @@ struct CaptureView: View {
                     .shadow(color: Palette.dynamic(dark: (0, 0.7), light: (0, 0.32)), radius: 30, y: 24)
             }
             .onDrop(of: DropCapture.acceptedTypes, isTargeted: nil) { providers in
-                DropCapture.context(from: providers) { model.apply($0) }
+                DropCapture.context(from: providers) { model.apply($0, origin: .user) }
             }
 
             if let fly = presentation.fly {
@@ -140,7 +156,9 @@ struct CaptureView: View {
     }
 
     private var markView: some View {
-        TimelineView(.animation(paused: !presentation.shown)) { timeline in
+        let needsTicks = presentation.shown && !Motion.reduceMotion
+            && (model.isEmpty || mark.isAnimating || presentation.isNoping)
+        return TimelineView(.animation(paused: !needsTicks)) { timeline in
             let t = timeline.date
             let breathing = model.isEmpty && !Motion.reduceMotion
             let breathe = breathing ? 1 + 0.2 * (1 - cos(2 * .pi * t.timeIntervalSinceReferenceDate / 2.6)) / 2 : 1
@@ -205,14 +223,23 @@ struct CaptureView: View {
 
     private var tray: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let link = model.link { LinkCardView(card: link) }
-            if let image = model.image { ImageCardView(card: image) }
-            if let quote = model.highlight {
-                HStack(alignment: .top, spacing: 8) {
-                    Rectangle().fill(Palette.line2).frame(width: 2)
-                    Text(quote).textStyle(.secondary, Palette.text2).lineLimit(3)
+            if let link = model.link {
+                LinkCardView(card: link) {
+                    model.removeLink()
+                    focused = true
                 }
-                .padding(.vertical, 2)
+            }
+            if let image = model.image {
+                ImageCardView(card: image) {
+                    model.removeImage()
+                    focused = true
+                }
+            }
+            if let quote = model.highlight {
+                HighlightCardView(quote: quote) {
+                    model.removeHighlight()
+                    focused = true
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -408,10 +435,11 @@ struct PressScaleStyle: ButtonStyle {
 /// A link that unfurls (.lk): a skeleton, then the title and a short description.
 private struct LinkCardView: View {
     let card: CaptureLinkCard
+    let onRemove: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            IconView(LibraryKind(type: card.preview?.captureType ?? "link") == .videos ? .video : .globe, size: 15)
+            IconView(isVideo ? .video : .globe, size: 15)
                 .foregroundStyle(Palette.text2)
                 .frame(width: 30, height: 30)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.raised))
@@ -423,15 +451,27 @@ private struct LinkCardView: View {
                 .transition(.opacity)
             } else {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(card.preview?.title ?? card.page?.title ?? Format.host(card.url) ?? card.url)
+                    Text(title)
                         .font(Typeface.geist(13, weight: 500)).foregroundStyle(Palette.text).lineLimit(1)
                     Text(detail).font(Typeface.geist(11.5)).foregroundStyle(Palette.text3).lineLimit(1)
                 }
                 .transition(.opacity)
             }
+            AttachmentRemoveButton(label: "Remove link", action: onRemove)
         }
-        .padding(.leading, 8).padding(.trailing, 11).padding(.vertical, 7)
+        .padding(.leading, 8).padding(.trailing, 7).padding(.vertical, 7)
         .ringed(Palette.ground, radius: Radius.control)
+    }
+
+    private var isVideo: Bool {
+        let type = card.preview?.captureType
+            ?? card.page?.captureTypeHint
+            ?? (PageExtractor.isYouTubeWatchURL(card.url) ? CaptureKind.video.apiValue : "link")
+        return LibraryKind(type: type) == .videos
+    }
+
+    private var title: String {
+        card.preview?.title ?? card.page?.title ?? card.initialTitle ?? Format.host(card.url) ?? card.url
     }
 
     private var detail: String {
@@ -446,12 +486,13 @@ private struct LinkCardView: View {
 
 private struct ImageCardView: View {
     let card: CaptureImageCard
+    let onRemove: () -> Void
     @State private var popped = false
 
     var body: some View {
         HStack(spacing: 10) {
             Group {
-                if let image = NSImage(data: card.png) {
+                if let image = card.thumbnail {
                     Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
                 } else {
                     Palette.raised
@@ -480,9 +521,51 @@ private struct ImageCardView: View {
                 }
                 .transition(.opacity)
             }
+            AttachmentRemoveButton(label: "Remove image", action: onRemove)
         }
-        .padding(.leading, 8).padding(.trailing, 11).padding(.vertical, 7)
+        .padding(.leading, 8).padding(.trailing, 7).padding(.vertical, 7)
         .ringed(Palette.ground, radius: Radius.control)
+    }
+}
+
+private struct HighlightCardView: View {
+    let quote: String
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Rectangle().fill(Palette.line2).frame(width: 2)
+            Text(quote).textStyle(.secondary, Palette.text2).lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            AttachmentRemoveButton(label: "Remove quote", action: onRemove)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, 2)
+    }
+}
+
+private struct AttachmentRemoveButton: View {
+    let label: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            IconView(.close, size: 11, lineWidth: 1.5)
+                .foregroundStyle(hovering ? Palette.text : Palette.text3)
+                .frame(width: 22, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(hovering ? Palette.hover : .clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainPressStyle())
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .animation(Motion.shift, value: hovering)
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 

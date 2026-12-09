@@ -1,9 +1,16 @@
 import Combine
 import Foundation
 
-struct DaemonError: LocalizedError {
+struct DaemonError: LocalizedError, Equatable {
     let status: Int
+    let code: String?
     let message: String
+
+    init(status: Int, code: String? = nil, message: String) {
+        self.status = status
+        self.code = code
+        self.message = message
+    }
 
     var errorDescription: String? {
         message.isEmpty ? "The Engram daemon returned HTTP \(status)." : message
@@ -13,16 +20,14 @@ struct DaemonError: LocalizedError {
 /// The filters the daemon's list and search endpoints accept.
 struct CaptureQuery: Equatable {
     var text: String = ""
-    var space: String?
     var type: String?
-    var pinnedOnly: Bool = false
-    var includeArchived: Bool = false
     var limit: Int = 200
 }
 
 @MainActor
 final class DaemonClient: ObservableObject {
     let baseURL: URL
+    let session: URLSession
 
     @Published private(set) var status: DaemonStatus?
     @Published private(set) var scan: ScanReport?
@@ -64,18 +69,19 @@ final class DaemonClient: ObservableObject {
         return encoder
     }()
 
-    private static let decoder = JSONDecoder()
+    static let decoder = JSONDecoder()
 
-    init(baseURLString: String? = nil) {
+    init(baseURLString: String? = nil, session: URLSession = .shared) {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment["ENGRAM_DAEMON_URL"]
             ?? "http://127.0.0.1:47821"
-        baseURL = URL(string: raw) ?? URL(string: "http://127.0.0.1:47821")!
+        self.baseURL = URL(string: raw) ?? URL(string: "http://127.0.0.1:47821")!
+        self.session = session
     }
 
-    /// The Streamable HTTP MCP endpoint any agent can connect to.
-    var mcpEndpoint: String {
-        baseURL.appendingPathComponent("mcp").absoluteString
+    static func pathSegment(_ raw: String) -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?&#%"))
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
     // MARK: - Daemon lifecycle
@@ -93,7 +99,12 @@ final class DaemonClient: ObservableObject {
 
         let process = Process()
         process.executableURL = binary
-        process.arguments = ["daemon"]
+        var args = ["daemon"]
+        if let host = baseURL.host, let port = baseURL.port {
+            let bindHost = host.contains(":") ? "[\(host)]" : host
+            args += ["--bind", "\(bindHost):\(port)"]
+        }
+        process.arguments = args
         let logSink = Diagnostics.makeDaemonLogSink()
         process.standardOutput = logSink.pipe
         process.standardError = logSink.pipe
@@ -173,7 +184,7 @@ final class DaemonClient: ObservableObject {
     }
 
     func checkHealth() async -> Bool {
-        let healthy = (try? await send("GET", "api/health", timeout: 3)) != nil
+        let healthy = (try? await send("GET", "api/v1/health", timeout: 3)) != nil
         if isConnected != healthy { isConnected = healthy }
         return healthy
     }
@@ -199,9 +210,9 @@ final class DaemonClient: ObservableObject {
         }
     }
 
-    /// Reads `GET /api/events` until it ends or fails. Returns whether it got as far as `connected`.
+    /// Reads `GET /api/v1/events` until it ends or fails. Returns whether it got as far as `connected`.
     private func readEventStream() async -> Bool {
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/events"))
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/events"))
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.timeoutInterval = Self.eventStreamIdleTimeout
         var wentLive = false
@@ -299,7 +310,7 @@ final class DaemonClient: ObservableObject {
 
     func fetchStatus() async {
         do {
-            let fresh: DaemonStatus = try await get("api/status", timeout: 6)
+            let fresh: DaemonStatus = try await get("api/v1/status", timeout: 6)
             if status != fresh { status = fresh }
             if !isConnected { isConnected = true }
             if lastError != nil { lastError = nil }
@@ -310,42 +321,51 @@ final class DaemonClient: ObservableObject {
     }
 
     func fetchScan() async {
-        if let fresh: ScanReport = try? await get("api/scan"), scan != fresh {
+        if let fresh: ScanReport = try? await get("api/v1/scan"), scan != fresh {
             scan = fresh
         }
     }
 
     /// Registers Engram's MCP server with one agent, or with every detected one for `"all"`.
     func registerMcp(harness: String) async throws {
-        _ = try await send("POST", "api/harnesses/register-mcp", body: ["harness": harness])
+        _ = try await send("POST", "api/v1/harnesses/register-mcp", body: ["harness": harness])
         await fetchScan()
     }
 
     // MARK: - Captures
 
     func fetchCaptures(_ query: CaptureQuery) async throws -> [SearchHit] {
+        try await fetchCapturesPage(query, cursor: nil).items
+    }
+
+    /// Keyset-paginated capture listing (`X-Next-Cursor` header when more rows exist).
+    func fetchCapturesPage(_ query: CaptureQuery, cursor: String? = nil) async throws -> CapturePage {
         let text = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
         var items = [URLQueryItem(name: "limit", value: String(query.limit))]
         if !text.isEmpty { items.append(URLQueryItem(name: "q", value: text)) }
-        if let space = query.space { items.append(URLQueryItem(name: "space", value: space)) }
         if let type = query.type { items.append(URLQueryItem(name: "type", value: type)) }
-        if query.pinnedOnly { items.append(URLQueryItem(name: "pinned", value: "true")) }
-        if query.includeArchived { items.append(URLQueryItem(name: "include_archived", value: "true")) }
-        return try await get(text.isEmpty ? "api/captures" : "api/search", query: items)
+        if text.isEmpty, let cursor, !cursor.isEmpty {
+            items.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        let path = text.isEmpty ? "api/v1/captures" : "api/v1/search"
+        let (data, http) = try await performWithResponse("GET", path, query: items, body: nil, timeout: 30)
+        let hits: [SearchHit] = try decode(data)
+        let next = http.value(forHTTPHeaderField: "X-Next-Cursor")
+        return CapturePage(items: hits, nextCursor: next?.isEmpty == false ? next : nil)
     }
 
     func fetchCaptureDetail(id: String) async throws -> CaptureItemResponse {
-        try await get("api/captures/\(id)")
+        try await get("api/v1/captures/\(Self.pathSegment(id))")
     }
 
     func submitCapture(_ payload: CaptureRequestPayload) async throws -> CaptureItemResponse {
-        let item: CaptureItemResponse = try await decode(send("POST", "api/capture", body: payload, timeout: 90))
+        let item: CaptureItemResponse = try await decode(send("POST", "api/v1/capture", body: payload, timeout: 90))
         await didMutate()
         return item
     }
 
     func updateCapture(id: String, patch: CapturePatch) async throws -> CaptureItemResponse {
-        let item: CaptureItemResponse = try await decode(send("PATCH", "api/captures/\(id)", body: patch))
+        let item: CaptureItemResponse = try await decode(send("PATCH", "api/v1/captures/\(Self.pathSegment(id))", body: patch))
         await didMutate()
         return item
     }
@@ -377,24 +397,18 @@ final class DaemonClient: ObservableObject {
     }
 
     func deleteCapture(id: String) async throws {
-        _ = try await send("DELETE", "api/captures/\(id)")
+        _ = try await send("DELETE", "api/v1/captures/\(Self.pathSegment(id))")
         await didMutate()
-    }
-
-    func enrichCapture(id: String) async throws -> CaptureItemResponse {
-        let item: CaptureItemResponse = try await decode(send("POST", "api/captures/\(id)/enrich", timeout: 120))
-        await didMutate()
-        return item
     }
 
     func fetchPreview(url: String) async throws -> PreviewResponse {
-        try await decode(send("POST", "api/preview", body: ["url": url], timeout: 20))
+        try await decode(send("POST", "api/v1/preview", body: ["url": url], timeout: 20))
     }
 
     /// `attachment_path` is vault-relative (`attachments/01J.png`); the daemon serves it by filename.
     func attachmentURL(for attachmentPath: String?) -> URL? {
         guard let name = attachmentPath?.split(separator: "/").last, !name.isEmpty else { return nil }
-        return baseURL.appendingPathComponent("api/attachments").appendingPathComponent(String(name))
+        return baseURL.appendingPathComponent("api/v1/attachments").appendingPathComponent(String(name))
     }
 
     /// The best image for a capture: its own attachment first, then the remote thumbnail.
@@ -411,23 +425,11 @@ final class DaemonClient: ObservableObject {
         return URL(string: "https://i.ytimg.com/vi/\(id)/\(quality).jpg")
     }
 
-    // MARK: - Spaces
-
-    func createSpace(name: String, description: String) async throws {
-        _ = try await send("POST", "api/spaces", body: ["name": name, "description": description])
-        await didMutate()
-    }
-
-    func deleteSpace(slug: String) async throws {
-        _ = try await send("DELETE", "api/spaces/\(slug)")
-        await didMutate()
-    }
-
     // MARK: - Sync
 
     func triggerSync(passphrase: String?) async throws -> SyncCycleReport {
         let report: SyncCycleReport = try await decode(
-            send("POST", "api/sync", body: ["passphrase": passphrase], timeout: 180)
+            send("POST", "api/v1/sync", body: ["passphrase": passphrase], timeout: 180)
         )
         await didMutate()
         return report
@@ -435,7 +437,13 @@ final class DaemonClient: ObservableObject {
 
     // MARK: - Transport
 
+    /// When the SSE stream is live, coalesce with the imminent daemon event into one status fetch
+    /// and one view reload instead of reloading twice per mutation.
     func didMutate() async {
+        if eventStreamTask != nil && isConnected {
+            scheduleRefresh()
+            return
+        }
         await fetchStatus()
         revision += 1
     }
@@ -447,24 +455,24 @@ final class DaemonClient: ObservableObject {
     }
 
     func decode<T: Decodable>(_ data: Data) throws -> T {
-        try JSONDecoder().decode(T.self, from: data)
+        try Self.decoder.decode(T.self, from: data)
     }
 
     func send(
         _ method: String, _ path: String, query: [URLQueryItem] = [], timeout: TimeInterval = 30
     ) async throws -> Data {
-        try await perform(method, path, query: query, body: nil, timeout: timeout)
+        try await performWithResponse(method, path, query: query, body: nil, timeout: timeout).0
     }
 
     func send<Body: Encodable>(
         _ method: String, _ path: String, body: Body, timeout: TimeInterval = 30
     ) async throws -> Data {
-        try await perform(method, path, query: [], body: Self.encoder.encode(body), timeout: timeout)
+        try await performWithResponse(method, path, query: [], body: Self.encoder.encode(body), timeout: timeout).0
     }
 
-    private func perform(
+    func performWithResponse(
         _ method: String, _ path: String, query: [URLQueryItem], body: Data?, timeout: TimeInterval
-    ) async throws -> Data {
+    ) async throws -> (Data, HTTPURLResponse) {
         var components = URLComponents(
             url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false
         )!
@@ -480,9 +488,9 @@ final class DaemonClient: ObservableObject {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await session.data(for: request)
         } catch {
-            if !(error is CancellationError), path != "api/health" {
+            if !(error is CancellationError), !path.hasSuffix("health") {
                 let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
                 let ns = error as NSError
                 Diagnostics.log("http_transport_error", level: "error", fields: [
@@ -491,26 +499,39 @@ final class DaemonClient: ObservableObject {
             }
             throw error
         }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard let http = response as? HTTPURLResponse else {
+            throw DaemonError(status: 0, message: "Invalid response from Engram daemon.")
+        }
+        let code = http.statusCode
         guard (200..<300).contains(code) else {
-            let msg = Self.errorMessage(in: data)
+            let parsed = Self.parseError(in: data)
             let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
             Diagnostics.log("http_error", level: "error", fields: [
-                "method": method, "path": path, "status": "\(code)", "ms": "\(ms)", "error_kind": "http_\(code)",
+                "method": method,
+                "path": path,
+                "status": "\(code)",
+                "ms": "\(ms)",
+                "error_kind": parsed.code ?? "http_\(code)",
             ])
-            throw DaemonError(status: code, message: msg)
+            throw DaemonError(status: code, code: parsed.code, message: parsed.message)
         }
-        return data
+        return (data, http)
     }
 
-    /// Daemon errors arrive as `{"error": "..."}` or as plain text.
-    private static func errorMessage(in data: Data) -> String {
+    /// Daemon errors arrive as `{"code": "...", "error": "..."}` or plain text.
+    static func parseError(in data: Data) -> (code: String?, message: String) {
+        if let envelope = try? Self.decoder.decode(ApiErrorBody.self, from: data),
+           envelope.error != nil || envelope.code != nil
+        {
+            return (envelope.code, envelope.error ?? "")
+        }
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let code = object["code"] as? String
             for key in ["error", "message", "detail"] {
-                if let text = object[key] as? String { return text }
+                if let text = object[key] as? String { return (code, text) }
             }
         }
         let text = String(data: data, encoding: .utf8) ?? ""
-        return String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        return (nil, String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)))
     }
 }

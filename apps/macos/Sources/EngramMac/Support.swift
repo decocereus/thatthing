@@ -45,32 +45,6 @@ enum CaptureKind: String, CaseIterable, Identifiable {
         case .note: "Note"
         }
     }
-
-    var plural: String { singular + "s" }
-
-    var symbol: String {
-        switch self {
-        case .video: "play.rectangle"
-        case .article: "doc.text"
-        case .tweet: "bubble.left"
-        case .link: "link"
-        case .screenshot: "camera.viewfinder"
-        case .note: "note.text"
-        }
-    }
-
-
-    /// What the body of this kind is called in the reader.
-    var bodyLabel: String {
-        switch self {
-        case .video: "Transcript"
-        case .article: "Article"
-        case .tweet: "Post"
-        case .link: "Page"
-        case .screenshot: "Notes"
-        case .note: "Note"
-        }
-    }
 }
 
 enum Format {
@@ -86,34 +60,6 @@ enum Format {
         isoFractional.date(from: raw) ?? iso.date(from: raw)
     }
 
-    /// `now`, `12m ago`, `2h ago`, `3d ago`, then a calendar date.
-    static func relative(_ raw: String, now: Date = Date()) -> String {
-        guard let date = date(raw) else { return "" }
-        let seconds = now.timeIntervalSince(date)
-        if seconds < 60 { return "now" }
-        if seconds < 3600 { return "\(Int(seconds / 60))m ago" }
-        if seconds < 86_400 { return "\(Int(seconds / 3600))h ago" }
-        if seconds < 7 * 86_400 { return "\(Int(seconds / 86_400))d ago" }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return date.formatted(sameYear
-            ? .dateTime.month(.abbreviated).day()
-            : .dateTime.month(.abbreviated).day().year())
-    }
-
-    /// `Dec 4`, or `Dec 4, 2025` for another year.
-    static func shortDate(_ raw: String, now: Date = Date()) -> String {
-        guard let date = date(raw) else { return raw }
-        let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-        return date.formatted(sameYear
-            ? .dateTime.month(.abbreviated).day()
-            : .dateTime.month(.abbreviated).day().year())
-    }
-
-    static func fullDate(_ raw: String) -> String {
-        guard let date = date(raw) else { return raw }
-        return date.formatted(date: .abbreviated, time: .shortened)
-    }
-
     /// `7:05` or `1:02:09`.
     static func duration(_ seconds: Int) -> String {
         let s = max(0, seconds)
@@ -127,10 +73,6 @@ enum Format {
         "\(max(1, Int((Double(words) / 230).rounded()))) min read"
     }
 
-    static func wordCount(_ words: Int) -> String {
-        "\(words.formatted()) words"
-    }
-
     static func host(_ url: String?) -> String? {
         guard let url, let host = URL(string: url)?.host else { return nil }
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
@@ -142,8 +84,9 @@ enum Format {
             .joined(separator: " ")
     }
 
-    static func byteCount(_ bytes: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    static func displayPath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
     }
 }
 
@@ -176,12 +119,15 @@ enum TerminalLauncher {
     }
 }
 
+@MainActor
 final class ImageCache {
     static let shared = ImageCache()
     private let cache = NSCache<NSURL, NSImage>()
+    private var inFlight: [URL: Task<NSImage?, Never>] = [:]
 
     private init() {
         cache.countLimit = 300
+        cache.totalCostLimit = 64 * 1024 * 1024
     }
 
     func cached(_ url: URL) -> NSImage? {
@@ -190,13 +136,21 @@ final class ImageCache {
 
     func load(_ url: URL) async -> NSImage? {
         if let hit = cached(url) { return hit }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
-              let image = NSImage(data: data)
-        else { return nil }
-        cache.setObject(image, forKey: url as NSURL)
+        if let existing = inFlight[url] { return await existing.value }
+        let task = Task<NSImage?, Never> {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 20
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
+                  let image = NSImage(data: data)
+            else { return nil }
+            let cost = max(data.count, Int(image.size.width * image.size.height * 4))
+            cache.setObject(image, forKey: url as NSURL, cost: cost)
+            return image
+        }
+        inFlight[url] = task
+        let image = await task.value
+        inFlight.removeValue(forKey: url)
         return image
     }
 }
@@ -237,26 +191,36 @@ struct CachedImage<Placeholder: View>: View {
     }
 }
 
-struct AgentInfo: Identifiable {
+struct AgentInfo: Identifiable, Equatable {
     let slug: String
     let name: String
-    let symbol: String
-    let blurb: String
+    /// Matching daemon agent-bridge id when this harness also supports Ask / Handoff.
+    let bridgeID: String?
 
     var id: String { slug }
+
+    init(slug: String, name: String, bridgeID: String? = nil) {
+        self.slug = slug
+        self.name = name
+        self.bridgeID = bridgeID
+    }
 }
 
 enum AgentCatalog {
-    /// The agents shown even before the daemon has scanned for them.
+    /// The agents shown even before the daemon has scanned for them (mirrors `HARNESS_DESCRIPTORS`).
     static let supported: [AgentInfo] = [
-        AgentInfo(slug: "claude-desktop", name: "Claude Desktop", symbol: "macwindow", blurb: "Anthropic"),
-        AgentInfo(slug: "claude-code", name: "Claude Code", symbol: "terminal.fill", blurb: "Anthropic"),
-        AgentInfo(slug: "cursor", name: "Cursor", symbol: "cursorarrow.rays", blurb: "Anysphere"),
-        AgentInfo(slug: "codex", name: "Codex", symbol: "chevron.left.forwardslash.chevron.right", blurb: "OpenAI"),
-        AgentInfo(slug: "windsurf", name: "Windsurf", symbol: "wind", blurb: "Cognition"),
-        AgentInfo(slug: "opencode", name: "OpenCode", symbol: "curlybraces", blurb: "Open source"),
-        AgentInfo(slug: "antigravity", name: "Antigravity", symbol: "atom", blurb: "Google"),
+        AgentInfo(slug: "claude-desktop", name: "Claude Desktop"),
+        AgentInfo(slug: "claude-code", name: "Claude Code", bridgeID: "claude"),
+        AgentInfo(slug: "cursor", name: "Cursor"),
+        AgentInfo(slug: "codex", name: "Codex", bridgeID: "codex"),
+        AgentInfo(slug: "windsurf", name: "Windsurf"),
+        AgentInfo(slug: "opencode", name: "OpenCode", bridgeID: "opencode"),
+        AgentInfo(slug: "antigravity", name: "Antigravity"),
     ]
+
+    static func info(forBridgeID bridgeID: String) -> AgentInfo? {
+        supported.first { $0.bridgeID == bridgeID }
+    }
 
     static func slug(fromName name: String) -> String {
         name.lowercased()
@@ -309,7 +273,7 @@ enum DropCapture {
                 guard let url else { return }
                 let context: GrabbedContext
                 if let png = ContextGrabber.imagePNG(fromFile: url) {
-                    context = .image(png, sourceApp: "Dropped Image", fromClipboard: false)
+                    context = .image(png, sourceApp: "Dropped Image")
                 } else if let text = try? String(contentsOf: url, encoding: .utf8), text.count < 200_000 {
                     context = .text(text, sourceApp: url.lastPathComponent)
                 } else {
@@ -332,7 +296,7 @@ enum DropCapture {
                 guard let data, let image = NSImage(data: data),
                       let png = ContextGrabber.pngData(from: image)
                 else { return }
-                let context = GrabbedContext.image(png, sourceApp: "Dropped Image", fromClipboard: false)
+                let context = GrabbedContext.image(png, sourceApp: "Dropped Image")
                 Task { @MainActor in deliver(context) }
             }
             return true

@@ -7,12 +7,12 @@
 
 use crate::captures::count_words;
 use crate::config::VaultPaths;
+use crate::fs_util::{atomic_write, FileLock, SymlinkPolicy};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Read;
 
 /// Maximum UTF-8 byte length accepted for `profile.md`.
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
@@ -63,28 +63,28 @@ pub struct ProfileSnapshot {
     pub interview_prompt_version: String,
 }
 
-pub struct ProfileFileLock(#[allow(dead_code)] fs::File);
+pub type ProfileFileLock = FileLock;
 
 /// Exclusive cross-process OS lock on `<vault>/.engram/profile.lock`.
 pub fn lock_profile(paths: &VaultPaths) -> Result<ProfileFileLock> {
-    fs::create_dir_all(&paths.local_state_dir)
-        .with_context(|| format!("failed to create {}", paths.local_state_dir.display()))?;
-    let path = paths.local_state_dir.join("profile.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("failed to lock {}", path.display()))?;
-    Ok(ProfileFileLock(file))
+    FileLock::acquire(&paths.local_state_dir.join("profile.lock"))
 }
 
-/// Read `<vault>/profile.md` safely (rejecting symlinks and files over [`MAX_PROFILE_BYTES`]).
+/// Read `<vault>/profile.md` safely (rejecting symlinks via `O_NOFOLLOW` and files over [`MAX_PROFILE_BYTES`]).
 pub fn load_profile(paths: &VaultPaths) -> Result<ProfileSnapshot> {
     let path_str = paths.profile_file.to_string_lossy().into_owned();
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000); // O_NOFOLLOW
+    }
     let meta = match fs::symlink_metadata(&paths.profile_file) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -104,21 +104,21 @@ pub fn load_profile(paths: &VaultPaths) -> Result<ProfileSnapshot> {
         }
     };
     if !meta.file_type().is_file() {
-        bail!(
-            "refusing non-regular profile file {}",
-            paths.profile_file.display()
-        );
+        bail!("refusing non-regular profile file {}", paths.profile_file.display());
     }
-    if meta.len() as usize > MAX_PROFILE_BYTES {
-        bail!(
-            "profile.md exceeds the {} byte limit",
-            MAX_PROFILE_BYTES
-        );
-    }
-    let mut file = fs::File::open(&paths.profile_file)
+    let mut file = opts
+        .open(&paths.profile_file)
         .with_context(|| format!("failed to open {}", paths.profile_file.display()))?;
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", paths.profile_file.display()))?;
+    if !fd_meta.file_type().is_file() {
+        bail!("refusing non-regular profile file {}", paths.profile_file.display());
+    }
+    if fd_meta.len() as usize > MAX_PROFILE_BYTES {
+        bail!("profile.md exceeds the {} byte limit", MAX_PROFILE_BYTES);
+    }
     let mut bytes = Vec::new();
-    use std::io::Read;
     file.by_ref()
         .take((MAX_PROFILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
@@ -128,7 +128,7 @@ pub fn load_profile(paths: &VaultPaths) -> Result<ProfileSnapshot> {
     }
     let content = String::from_utf8(bytes)
         .with_context(|| format!("{} is not valid UTF-8", paths.profile_file.display()))?;
-    let updated_at = meta
+    let updated_at = fd_meta
         .modified()
         .ok()
         .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
@@ -176,7 +176,11 @@ pub fn append_profile_section(
         .trim()
         .trim_start_matches('#')
         .trim();
-    if section.is_empty() || section.contains('\n') || section.contains('\r') || section.len() > 80 {
+    if section.is_empty()
+        || section.contains('\n')
+        || section.contains('\r')
+        || section.chars().count() > 80
+    {
         bail!("section must be a single non-empty heading line (at most 80 characters)");
     }
     let entry_clean = entry.trim();
@@ -196,7 +200,6 @@ pub fn append_profile_section(
 }
 
 fn save_profile_locked(paths: &VaultPaths, raw_content: &str) -> Result<ProfileSnapshot> {
-    paths.ensure_dirs()?;
     if let Ok(meta) = fs::symlink_metadata(&paths.profile_file)
         && !meta.file_type().is_file()
     {
@@ -206,7 +209,7 @@ fn save_profile_locked(paths: &VaultPaths, raw_content: &str) -> Result<ProfileS
         );
     }
 
-    let trimmed = raw_content.replace("\r\n", "\n");
+    let trimmed = raw_content.replace("\r\n", "\n").replace('\r', "\n");
     if trimmed.trim().is_empty() {
         if paths.profile_file.exists() {
             fs::remove_file(&paths.profile_file)
@@ -225,46 +228,15 @@ fn save_profile_locked(paths: &VaultPaths, raw_content: &str) -> Result<ProfileS
 
     let normalized = format!("{}\n", trimmed.trim_end());
     if normalized.len() > MAX_PROFILE_BYTES {
-        bail!(
-            "profile content exceeds the {} byte limit",
-            MAX_PROFILE_BYTES
-        );
+        bail!("profile content exceeds the {} byte limit", MAX_PROFILE_BYTES);
     }
 
-    let parent = paths
-        .profile_file
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".profile.md.engram-tmp-{}-{}", std::process::id(), seq));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("failed to create temp profile {}", tmp.display()))?;
-        if let Err(e) = f.write_all(normalized.as_bytes()).and_then(|_| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("failed to write {}", paths.profile_file.display()));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if let Err(e) = fs::write(&tmp, normalized.as_bytes()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("failed to write {}", paths.profile_file.display()));
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, &paths.profile_file) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("failed to replace {}", paths.profile_file.display()));
-    }
+    atomic_write(
+        &paths.profile_file,
+        normalized.as_bytes(),
+        Some(0o600),
+        SymlinkPolicy::Reject,
+    )?;
 
     let updated_at = fs::symlink_metadata(&paths.profile_file)
         .ok()
@@ -295,48 +267,82 @@ fn snapshot_from_content(
     }
 }
 
+fn is_h2_matching(line: &str, target_lower: &str) -> bool {
+    let t = line.trim();
+    t.strip_prefix("##")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim().to_ascii_lowercase() == target_lower)
+}
+
+fn is_heading_h1_or_h2(line: &str) -> bool {
+    let t = line.trim_start();
+    t.strip_prefix("##").or_else(|| t.strip_prefix('#'))
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
 fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
-    let normalized = existing.replace("\r\n", "\n");
+    let normalized = existing.replace("\r\n", "\n").replace('\r', "\n");
     if normalized.trim().is_empty() {
         return format!("# About Me\n\n## {section}\n{bullet}\n");
     }
 
     let lines: Vec<&str> = normalized.lines().collect();
     let target_lower = section.to_ascii_lowercase();
-    let heading_idx = lines.iter().position(|line| {
-        line.trim()
-            .strip_prefix("## ")
-            .map(|h| h.trim().to_ascii_lowercase() == target_lower)
-            .unwrap_or(false)
-    });
+    let mut in_fence = false;
+    let mut heading_idx = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && is_h2_matching(line, &target_lower) {
+            heading_idx = Some(i);
+            break;
+        }
+    }
 
     let Some(start) = heading_idx else {
         return format!("{}\n\n## {section}\n{bullet}\n", normalized.trim_end());
     };
 
-    // Find the end of this section (just before the next `## ` or `# ` heading, or EOF).
+    // Find the end of this section (next H1/H2 outside code fences, or EOF).
     let mut end = lines.len();
+    in_fence = false;
     for (i, line) in lines.iter().enumerate().skip(start + 1) {
-        let t = line.trim_start();
-        if t.starts_with("## ") || t.starts_with("# ") {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && is_heading_h1_or_h2(line) {
             end = i;
             break;
         }
     }
 
-    // Walk back over trailing blank lines inside the section so the new bullet sits cleanly with existing bullets.
     let mut insert_at = end;
     while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
         insert_at -= 1;
     }
 
+    // Replace a lone template placeholder bullet (`-` / `- `) rather than leaving it empty.
+    let replace_placeholder = insert_at == start + 2 && matches!(lines[start + 1].trim(), "-" | "*");
+
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
-    for l in &lines[..insert_at] {
-        out.push((*l).to_string());
-    }
-    out.push(bullet.to_string());
-    for l in &lines[insert_at..] {
-        out.push((*l).to_string());
+    if replace_placeholder {
+        for l in &lines[..start + 1] {
+            out.push((*l).to_string());
+        }
+        out.push(bullet.to_string());
+        for l in &lines[start + 2..] {
+            out.push((*l).to_string());
+        }
+    } else {
+        for l in &lines[..insert_at] {
+            out.push((*l).to_string());
+        }
+        out.push(bullet.to_string());
+        for l in &lines[insert_at..] {
+            out.push((*l).to_string());
+        }
     }
     out.join("\n")
 }
@@ -424,7 +430,7 @@ mod tests {
 
     #[test]
     fn interview_prompt_constant_matches_eval_prompt_v1_file() {
-        let repo_prompt = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let repo_prompt = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../evals/profile-interview/prompt_v1.md");
         let on_disk = fs::read_to_string(&repo_prompt)
             .unwrap_or_else(|e| panic!("missing {}: {e}", repo_prompt.display()));

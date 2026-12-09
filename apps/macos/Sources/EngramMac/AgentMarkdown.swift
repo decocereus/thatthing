@@ -14,20 +14,6 @@ enum AgentMarkdown {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// The full capture: metadata, summary, and the complete body or transcript.
-    static func document(for item: CaptureItemResponse) -> String {
-        let meta = item.frontmatter
-        var lines = header(for: meta)
-        if let summary = meta.summary {
-            lines += ["", "### Summary", "", summary]
-        }
-        let body = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !body.isEmpty {
-            lines += ["", "### \(meta.kind.bodyLabel)", "", body]
-        }
-        return lines.joined(separator: "\n") + "\n"
-    }
-
     private static func header(for capture: any CaptureDescribing) -> [String] {
         var lines = ["## \(capture.displayTitle)"]
         if capture.hasIntent {

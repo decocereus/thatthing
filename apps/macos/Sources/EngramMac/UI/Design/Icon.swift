@@ -3,7 +3,7 @@ import SwiftUI
 /// The design's line icons: 16-unit SVG paths stroked at 1.4 with round caps,
 /// copied from `P` in docs/design/explorations/kit/kit.js.
 enum Icon: String {
-    case note, article, video, image, voice, up, link, edit, chev, plus, settings, search, library, grip, right, left, check, close, arrowUpRight, mic, clip, folder, sync, globe
+    case note, article, video, image, up, link, edit, chev, plus, settings, library, grip, right, left, check, close, arrowUpRight, globe
 
     var path: String {
         switch self {
@@ -11,14 +11,12 @@ enum Icon: String {
         case .article, .globe: "M8 2a6 6 0 1 0 0 12a6 6 0 0 0 0-12 M2 8h12 M8 2c2.2 2 2.2 10 0 12 M8 2c-2.2 2-2.2 10 0 12"
         case .video: "M2.5 3.5h11v9h-11z M6.8 6l3 2-3 2z"
         case .image: "M2.5 3.5h11v9h-11z M2.5 10.5l3-3 3 3 2-2 3 3"
-        case .voice: "M4 6.5v3 M6.5 4v8 M9 5.5v5 M11.5 3.5v9"
         case .up: "M8 12.5v-9 M4.5 7l3.5-3.5 3.5 3.5"
         case .link: "M6.5 9.5l3-3 M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1 M9 11.5l-1 1a2.5 2.5 0 0 1-3.5-3.5l1-1"
         case .edit: "M3 13l.5-2.5 7-7 2 2-7 7z"
         case .chev: "M4.5 6.5l3.5 3.5 3.5-3.5"
         case .plus: "M8 3.5v9 M3.5 8h9"
         case .settings: "M3 5h6 M12 5h1 M3 11h1 M7 11h6 M10.5 3.5v3 M5.5 9.5v3"
-        case .search: "M7 2.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 0 0 0-9 M10.5 10.5l3 3"
         case .library: "M3 3.5h4v4h-4z M9 3.5h4v4h-4z M3 9.5h4v3h-4z M9 9.5h4v3h-4z"
         case .grip: "M6 4v.01 M10 4v.01 M6 8v.01 M10 8v.01 M6 12v.01 M10 12v.01"
         case .right: "M6.5 4.5l3.5 3.5-3.5 3.5"
@@ -26,10 +24,6 @@ enum Icon: String {
         case .check: "M3.5 8.5l3 3 6-7"
         case .close: "M4.5 4.5l7 7 M11.5 4.5l-7 7"
         case .arrowUpRight: "M5 11l6-6 M6 5h5v5"
-        case .mic: "M8 2.5a2 2 0 0 0-2 2v3a2 2 0 0 0 4 0v-3a2 2 0 0 0-2-2 M4.5 7.5a3.5 3.5 0 0 0 7 0 M8 11v2.5"
-        case .clip: "M10.5 5l-4.2 4.2a1.2 1.2 0 0 0 1.7 1.7l4.4-4.4a2.4 2.4 0 0 0-3.4-3.4l-4.6 4.6a3.6 3.6 0 0 0 5.1 5.1l3.5-3.5"
-        case .folder: "M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"
-        case .sync: "M3 8a5 5 0 0 1 8.5-3.5 M13 8a5 5 0 0 1-8.5 3.5 M11.5 2v2.5h-2.5 M4.5 14v-2.5h2.5"
         }
     }
 }
@@ -59,17 +53,21 @@ struct SVGPathShape: Shape {
     var viewBox: CGFloat = 16
 
     func path(in rect: CGRect) -> Path {
+        guard rect.width > 0, rect.height > 0, viewBox > 0 else { return Path() }
         let s = min(rect.width, rect.height) / viewBox
         let base = SVGPathShape.cache(d)
         return base.applying(CGAffineTransform(scaleX: s, y: s).translatedBy(x: rect.minX / s, y: rect.minY / s))
     }
 
+    private static let lock = NSLock()
     nonisolated(unsafe) private static var parsed: [String: Path] = [:]
     private static func cache(_ d: String) -> Path {
-        if let p = parsed[d] { return p }
-        let p = parse(d)
-        parsed[d] = p
-        return p
+        lock.withLock {
+            if let p = parsed[d] { return p }
+            let p = parse(d)
+            parsed[d] = p
+            return p
+        }
     }
 
     static func parse(_ d: String) -> Path {

@@ -19,8 +19,12 @@ struct HotkeyShortcut: Equatable {
     /// The capture shortcut the user picked, or ⌥Space.
     static var savedCapture: HotkeyShortcut {
         get {
-            guard let raw = UserDefaults.standard.array(forKey: defaultsKey) as? [Int], raw.count == 2 else { return .capture }
-            return HotkeyShortcut(keyCode: UInt32(raw[0]), modifiers: UInt32(raw[1]))
+            guard let raw = UserDefaults.standard.array(forKey: defaultsKey) as? [Int],
+                  raw.count == 2,
+                  let code = UInt32(exactly: raw[0]),
+                  let mods = UInt32(exactly: raw[1])
+            else { return .capture }
+            return HotkeyShortcut(keyCode: code, modifiers: mods)
         }
         set { UserDefaults.standard.set([Int(newValue.keyCode), Int(newValue.modifiers)], forKey: defaultsKey) }
     }
@@ -60,6 +64,7 @@ struct HotkeyShortcut: Equatable {
         case kVK_Tab: return "Tab"
         case kVK_Escape: return "esc"
         default:
+            guard let keyCode = UInt16(exactly: code) else { return "?" }
             let source = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
             guard let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return "?" }
             let layout = unsafeBitCast(data, to: CFData.self)
@@ -67,7 +72,7 @@ struct HotkeyShortcut: Equatable {
             var dead: UInt32 = 0
             var chars = [UniChar](repeating: 0, count: 4)
             var length = 0
-            UCKeyTranslate(ptr, UInt16(code), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &length, &chars)
+            UCKeyTranslate(ptr, keyCode, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &length, &chars)
             return String(utf16CodeUnits: chars, count: length).uppercased()
         }
     }

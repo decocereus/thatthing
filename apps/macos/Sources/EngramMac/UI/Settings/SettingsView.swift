@@ -36,7 +36,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
-    let delegate: AppDelegate
 
     var body: some View {
         HStack(spacing: 0) {
@@ -73,7 +72,7 @@ struct SettingsView: View {
         case .profile: ProfilePane(client: client)
         case .sync: SyncPane(app: app, client: client)
         case .vault: VaultPane(client: client)
-        case .updates: UpdatesPane(app: app, client: client)
+        case .updates: UpdatesPane(app: app)
         case .about: AboutPane(client: client)
         }
     }
@@ -354,6 +353,12 @@ struct ShortcutRecorder: View {
             }
         }
         .onDisappear { stop() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            if recording { stop() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            if recording { stop() }
+        }
     }
 
     private func start() {
@@ -402,6 +407,7 @@ private struct AgentsPane: View {
             }
             T3CodeSetupRow(client: client, harnesses: $harnesses) { message, ok in
                 app.show(message, dot: ok ? Palette.ok : nil)
+                Task { await app.ask.loadHarnesses() }
             }
             if unattributedReads > 0 {
                 SettingRow(
@@ -488,9 +494,8 @@ private struct AgentsPane: View {
         return parts.joined(separator: " · ")
     }
 
-    /// Per-agent read totals from `capture_agent_reads`. Any remaining reads (such as legacy
-    /// reads recorded before per-agent tracking, or reads from unnamed MCP clients) stay in
-    /// `unattributedReads` instead of being dropped or reassigned.
+    /// Per-agent read totals from `capture_agent_reads`. Any remaining reads (such as reads from
+    /// unnamed MCP clients) stay in `unattributedReads` instead of being dropped or reassigned.
     private func loadReads() async {
         guard let activity = try? await client.fetchActivity(limit: 1000) else { return }
         var totals: [String: Int] = [:]
@@ -747,7 +752,7 @@ private struct ProfilePane: View {
                     .buttonStyle(.outlineSmall)
                     Button("Copy prompt") {
                         if let prompt = profile?.interviewPrompt, !prompt.isEmpty {
-                            copyToClipboard(prompt)
+                            Clipboard.copy(prompt)
                             feedback = ("Copied interview prompt (\(profile?.interviewPromptVersion ?? "v1"))", true)
                         }
                     }
@@ -853,7 +858,7 @@ private struct ProfilePane: View {
                     .buttonStyle(.outlineSmall)
                     Button("Copy snippet") {
                         if let snippet = profile?.harnessSnippet, !snippet.isEmpty {
-                            copyToClipboard(snippet)
+                            Clipboard.copy(snippet)
                             feedback = ("Copied optional harness snippet", true)
                         }
                     }
@@ -930,12 +935,6 @@ private struct ProfilePane: View {
             }
         }
     }
-
-    private func copyToClipboard(_ text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-    }
 }
 
 // MARK: - Sync
@@ -945,6 +944,8 @@ private struct SyncPane: View {
     @ObservedObject var client: DaemonClient
     @State private var syncing = false
     @State private var settingUp = false
+    @State private var needsUnlock = false
+    @State private var unlockPassphrase = ""
     @State private var server = ""
     @State private var passphrase = ""
     @State private var error: String?
@@ -965,15 +966,36 @@ private struct SyncPane: View {
                         RowValue("\(sync.conflicts.count)")
                     }
                 }
-                HStack(spacing: 8) {
-                    Button(syncing ? "Syncing…" : "Sync now") { syncNow() }
-                        .buttonStyle(.outline).disabled(syncing)
-                    Button("Add a device") {}.buttonStyle(.outline).disabled(true)
-                    Button("Recovery key") {}.buttonStyle(.outline).disabled(true)
+                if needsUnlock {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Enter your vault passphrase to unlock sync for this session")
+                            .textStyle(.secondary, Palette.text2)
+                        HStack(spacing: 8) {
+                            SecureField("Passphrase", text: $unlockPassphrase)
+                                .textFieldStyle(.plain)
+                                .textStyle(.body)
+                                .padding(.horizontal, 10).frame(height: 30)
+                                .ringed(Palette.panel, radius: 8, ring: Palette.line2)
+                                .onSubmit {
+                                    if !unlockPassphrase.isEmpty && !syncing { syncNow(passphrase: unlockPassphrase) }
+                                }
+                            Button(syncing ? "Unlocking…" : "Unlock & sync") { syncNow(passphrase: unlockPassphrase) }
+                                .buttonStyle(.primary)
+                                .disabled(unlockPassphrase.isEmpty || syncing)
+                            Button("Cancel") { needsUnlock = false; unlockPassphrase = ""; error = nil }
+                                .buttonStyle(.outline)
+                        }
+                    }
+                    .padding(.top, 14)
+                    .hairline(.top)
+                } else {
+                    HStack(spacing: 8) {
+                        Button(syncing ? "Syncing…" : "Sync now") { syncNow(passphrase: nil) }
+                            .buttonStyle(.outline).disabled(syncing)
+                    }
+                    .padding(.top, 14)
+                    .hairline(.top)
                 }
-                .padding(.top, 14)
-                .hairline(.top)
-                NotWiredNote(text: "Device list, phone pairing and recovery key aren't in the daemon yet")
             } else if settingUp {
                 setupForm
             } else {
@@ -993,7 +1015,7 @@ private struct SyncPane: View {
     private var thisMacState: String {
         guard sync.enabled else { return "On this Mac only" }
         if sync.pendingChanges > 0 { return "\(sync.pendingChanges) changes waiting" }
-        if let at = sync.lastSyncAt, let date = ISO8601DateFormatter().date(from: at) {
+        if let at = sync.lastSyncAt, let date = Format.date(at) {
             return "Synced \(When.short(date))"
         }
         return "Up to date"
@@ -1039,14 +1061,19 @@ private struct SyncPane: View {
         }
     }
 
-    private func syncNow() {
+    private func syncNow(passphrase: String?) {
         syncing = true
         error = nil
         Task {
             defer { syncing = false }
             do {
-                let report = try await client.triggerSync(passphrase: nil)
+                let report = try await client.triggerSync(passphrase: passphrase)
+                unlockPassphrase = ""
+                needsUnlock = false
                 app.show("Synced. \(report.pulled) in, \(report.pushed) out", dot: Palette.ok)
+            } catch let err as DaemonError where err.status == 401 {
+                needsUnlock = true
+                self.error = nil
             } catch {
                 self.error = error.localizedDescription
             }
@@ -1062,30 +1089,22 @@ private struct VaultPane: View {
     var body: some View {
         let status = client.status
         VStack(alignment: .leading, spacing: 0) {
-            SettingRow(title: displayPath(status?.vaultDir ?? ""), detail: "\(status?.captureCount ?? 0) saves") {
-                HStack(spacing: 8) {
-                    Button("Show in Finder") {
-                        guard let dir = status?.vaultDir, !dir.isEmpty else { return }
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir)])
-                    }
-                    .buttonStyle(.outlineSmall)
-                    Button("Change") {}.buttonStyle(.outlineSmall).disabled(true)
+            SettingRow(title: Format.displayPath(status?.vaultDir ?? ""), detail: "\(status?.captureCount ?? 0) saves") {
+                Button("Show in Finder") {
+                    guard let dir = status?.vaultDir, !dir.isEmpty else { return }
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir)])
                 }
+                .buttonStyle(.outlineSmall)
             }
             SettingRow(title: "Search index", detail: status?.embeddingModel.map { "On this Mac · \($0)" }) {
                 RowValue("\(status?.embeddedCount ?? 0) of \(status?.captureCount ?? 0)")
             }
             FilingSettings(client: client)
+            VideoTranscriptionSettingsView(client: client)
             SettingRow(title: "Areas") {
                 RowValue("\(status?.spaceCounts.count ?? 0)")
             }
-            NotWiredNote(text: "Moving the vault needs a daemon endpoint (see report)")
         }
-    }
-
-    private func displayPath(_ path: String) -> String {
-        let home = NSHomeDirectory()
-        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
     }
 }
 
@@ -1226,11 +1245,326 @@ private struct FilingSettings: View {
     }
 }
 
+/// Opt-in on-device video speech-to-text. Reuses an already-downloaded model on disk immediately,
+/// or explicitly asks the user before downloading Cohere Transcribe 2 (~2.4 GB).
+struct VideoTranscriptionSettingsView: View {
+    @ObservedObject var client: DaemonClient
+    @State private var settings: SettingsResponse?
+    @State private var confirmingDownload: Bool
+    @State private var saving = false
+    @State private var error: String?
+
+    private static let providers = ["auto", "cohere-mlx", "whisper-cli"]
+
+    init(
+        client: DaemonClient,
+        initialSettings: SettingsResponse? = nil,
+        initialConfirmingDownload: Bool = false
+    ) {
+        self.client = client
+        _settings = State(initialValue: initialSettings)
+        _confirmingDownload = State(initialValue: initialConfirmingDownload)
+    }
+
+    private var config: VideoTranscriptionSettings {
+        settings?.videoTranscription ?? VideoTranscriptionSettings()
+    }
+
+    private var status: VideoTranscriptionStatus {
+        settings?.videoTranscriptionStatus ?? VideoTranscriptionStatus()
+    }
+
+    private var isDownloading: Bool {
+        status.download.status == "downloading"
+    }
+
+    private var readyEngines: [String] {
+        var out: [String] = []
+        for model in status.detectedModels where model.runtimeReady && !out.contains(model.engine) {
+            out.append(model.engine)
+        }
+        return out
+    }
+
+    private var toggleBinding: Binding<Bool> {
+        Binding(
+            get: { config.enabled || confirmingDownload || isDownloading },
+            set: { wantOn in
+                handleToggle(wantOn)
+            }
+        )
+    }
+
+    private var detail: String {
+        if isDownloading {
+            return status.download.stage ?? "Downloading Cohere Transcribe 2…"
+        }
+        if let active = status.activeReadyModel {
+            let suffix = "\(active.name) (\(active.formattedSize) in \(active.source))"
+            return config.enabled
+                ? "On-device · Reusing \(suffix)"
+                : "On-device · Ready to reuse \(suffix)"
+        }
+        if status.cohereModelPresent && !status.cohereRuntimeReady {
+            return "Cohere Transcribe 2 found on disk · needs MLX speech runtime to enable"
+        }
+        if config.enabled {
+            return "Enabled · download a local speech model below to transcribe uncaptioned videos"
+        }
+        return "On-device speech-to-text for Reels, X clips, local videos, and noisy talks"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(title: "Video transcription", detail: detail) {
+                if saving {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Toggle("", isOn: toggleBinding)
+                        .toggleStyle(QuietToggleStyle())
+                        .accessibilityLabel(Text("Local video transcription"))
+                }
+            }
+
+            if isDownloading {
+                downloadingCard
+            } else if confirmingDownload {
+                confirmDownloadCard
+            }
+
+            if config.enabled && readyEngines.count > 1 {
+                SettingRow(
+                    title: "Speech engine",
+                    detail: status.activeReadyModel.map { "Using \($0.name)" } ?? "Automatic"
+                ) {
+                    engineMenu
+                }
+            } else if config.enabled && status.appleSilicon && !status.cohereModelPresent && !isDownloading && !confirmingDownload {
+                SettingRow(
+                    title: "Cohere Transcribe 2",
+                    detail: "Faster and cleaner on technical terms than Whisper (~\(formattedDownloadGB) GB)"
+                ) {
+                    Button("Download…") {
+                        error = nil
+                        confirmingDownload = true
+                    }
+                    .buttonStyle(.outlineSmall)
+                }
+            }
+
+            if let errText = error ?? (status.download.status == "failed" ? status.download.error : nil) {
+                Text(errText)
+                    .textStyle(.secondary, Palette.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 10)
+            }
+        }
+        .task {
+            if settings == nil {
+                await refresh()
+            }
+        }
+        .task(id: isDownloading) {
+            guard isDownloading else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1200))
+                await refresh()
+                if status.download.status != "downloading" {
+                    break
+                }
+            }
+        }
+    }
+
+    private var formattedDownloadGB: String {
+        String(format: "%.1f", status.cohereDownloadSizeGB)
+    }
+
+    private var confirmTitle: String {
+        if status.cohereModelPresent && !status.cohereRuntimeReady {
+            return "Install MLX speech runtime?"
+        }
+        return "Download Cohere Transcribe 2 (~\(formattedDownloadGB) GB)?"
+    }
+
+    private var confirmDescription: String {
+        if status.cohereModelPresent && !status.cohereRuntimeReady {
+            return "Cohere Transcribe 2 is already cached on this Mac. Install mlx-audio to run it locally with zero extra model downloads."
+        }
+        return "Runs locally on Apple Silicon (Apache 2.0) and is stored in the shared HuggingFace cache so other apps can reuse it. Nothing leaves this Mac."
+    }
+
+    private var missingDownloadPrereq: String? {
+        if !status.appleSilicon {
+            return "Cohere Transcribe 2 MLX requires an Apple Silicon Mac. You can still place a ggml Whisper model on disk with whisper-cli."
+        }
+        if !status.cohereRuntimeReady && status.missingTools.contains("uv") {
+            return "Install uv first (brew install uv) so Engram can set up the MLX runtime."
+        }
+        return nil
+    }
+
+    private var confirmDownloadCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(confirmTitle).textStyle(.bodyMedium)
+            Text(confirmDescription)
+                .textStyle(.secondary, Palette.text2)
+                .fixedSize(horizontal: false, vertical: true)
+            if let prereq = missingDownloadPrereq {
+                Text(prereq)
+                    .textStyle(.secondary, Palette.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Button(status.cohereModelPresent ? "Install runtime & enable" : "Download & enable") {
+                    startDownload()
+                }
+                .buttonStyle(.primarySmall)
+                .disabled(saving || missingDownloadPrereq != nil)
+
+                Button("Not now") {
+                    confirmingDownload = false
+                    error = nil
+                }
+                .buttonStyle(.outlineSmall)
+                .disabled(saving)
+            }
+            .padding(.top, 2)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .ringed(Palette.panel, radius: 10, ring: Palette.line2)
+        .padding(.bottom, 12)
+    }
+
+    private var downloadingCard: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status.download.stage ?? "Downloading Cohere Transcribe 2…")
+                    .textStyle(.bodyMedium)
+                Text("Saved in ~/.cache/huggingface/hub so other tools can reuse it.")
+                    .textStyle(.small, Palette.text3)
+            }
+            Spacer(minLength: 8)
+            Button("Cancel") { cancelDownload() }
+                .buttonStyle(.outlineSmall)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .ringed(Palette.panel, radius: 10, ring: Palette.line2)
+        .padding(.bottom, 12)
+    }
+
+    private var engineMenu: some View {
+        Menu {
+            ForEach(Self.providers, id: \.self) { provider in
+                Button(Self.engineName(provider)) { chooseProvider(provider) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(Self.engineName(config.provider))
+                IconView(.chev, size: 10).foregroundStyle(Palette.text3)
+            }
+            .textStyle(.body)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .ringed(radius: Radius.control)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    static func engineName(_ provider: String) -> String {
+        switch provider {
+        case "auto": "Automatic"
+        case "cohere-mlx": "Cohere Transcribe 2"
+        case "whisper-cli": "Whisper CLI"
+        default: Format.titleCase(slug: provider)
+        }
+    }
+
+    private func handleToggle(_ wantOn: Bool) {
+        error = nil
+        if !wantOn {
+            confirmingDownload = false
+            if isDownloading {
+                cancelDownload()
+            }
+            if config.enabled {
+                patch(VideoTranscriptionPatch(enabled: false))
+            }
+            return
+        }
+        // If a reusable model & runtime are already on disk, turn on immediately with zero download.
+        if status.ready {
+            confirmingDownload = false
+            patch(VideoTranscriptionPatch(enabled: true))
+        } else {
+            // Otherwise ask the user explicitly before downloading anything.
+            confirmingDownload = true
+        }
+    }
+
+    private func chooseProvider(_ provider: String) {
+        guard provider != config.provider else { return }
+        patch(VideoTranscriptionPatch(provider: provider))
+    }
+
+    private func refresh() async {
+        if let fresh = try? await client.fetchSettings() {
+            settings = fresh
+            if fresh.videoTranscription.enabled {
+                confirmingDownload = false
+            }
+        }
+    }
+
+    private func patch(_ body: VideoTranscriptionPatch) {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                settings = try await client.patchVideoTranscription(body)
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func startDownload() {
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                settings = try await client.downloadVideoTranscriptionModel()
+                confirmingDownload = false
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func cancelDownload() {
+        Task {
+            do {
+                settings = try await client.cancelVideoTranscriptionDownload()
+                confirmingDownload = false
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
 // MARK: - Updates
 
 private struct UpdatesPane: View {
     @ObservedObject var app: AppModel
-    @ObservedObject var client: DaemonClient
     @AppStorage("updateChannel") private var channel = "stable"
     @AppStorage("updateAutomatically") private var automatic = true
 

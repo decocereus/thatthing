@@ -1,12 +1,40 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Validate a vault identifier before using it in filesystem or R2 object keys.
+/// Strictly `[A-Za-z0-9_-]{1,128}` so `.` and `..` path escapes are impossible.
+pub fn validate_vault_id(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 128 {
+        bail!("invalid vault_id length");
+    }
+    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("invalid vault_id characters");
+    }
+    Ok(())
+}
+
+/// Validate a blob key (`<blake3>.enc`) before using it in filesystem or R2 object keys.
+/// Strictly `[A-Za-z0-9_.-]{1,128}`, never starting with `.` and never containing `..`.
+pub fn validate_blob_key(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 128 || s.starts_with('.') || s.contains("..") {
+        bail!("invalid blob_key");
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!("invalid blob_key characters");
+    }
+    Ok(())
+}
 
 /// S3-compatible Cloudflare R2 configuration for presigned PUT/GET URLs.
 #[derive(Debug, Clone)]
@@ -20,11 +48,17 @@ pub struct R2Config {
 
 impl R2Config {
     pub fn from_env() -> Option<Self> {
-        let endpoint = std::env::var("R2_ENDPOINT").ok()?;
-        let bucket = std::env::var("R2_BUCKET").ok()?;
-        let access_key_id = std::env::var("R2_ACCESS_KEY_ID").ok()?;
-        let secret_access_key = std::env::var("R2_SECRET_ACCESS_KEY").ok()?;
-        let region = std::env::var("R2_REGION").unwrap_or_else(|_| "auto".into());
+        let non_empty = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let endpoint = non_empty("R2_ENDPOINT")?;
+        let bucket = non_empty("R2_BUCKET")?;
+        let access_key_id = non_empty("R2_ACCESS_KEY_ID")?;
+        let secret_access_key = non_empty("R2_SECRET_ACCESS_KEY")?;
+        let region = non_empty("R2_REGION").unwrap_or_else(|| "auto".into());
         Some(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             bucket,
@@ -36,15 +70,28 @@ impl R2Config {
 
     /// Generate an AWS Signature Version 4 presigned URL (PUT or GET) for Cloudflare R2.
     pub fn presign_url(&self, method: &str, object_key: &str, expires_secs: u64) -> Result<String> {
-        let now = Utc::now();
+        self.presign_url_at(method, object_key, expires_secs, Utc::now())
+    }
+
+    pub(crate) fn presign_url_at(
+        &self,
+        method: &str,
+        object_key: &str,
+        expires_secs: u64,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<String> {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
 
         let parsed = Url::parse(&self.endpoint).context("invalid R2_ENDPOINT URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("R2_ENDPOINT must use http or https");
+        }
         let host = parsed
             .host_str()
             .context("R2_ENDPOINT missing host")?
             .to_string();
+        // `parsed.port()` omits default ports (443/80), matching SigV4 host header rules.
         let host_header = match parsed.port() {
             Some(p) => format!("{host}:{p}"),
             None => host,
@@ -143,24 +190,35 @@ impl BlobBackend {
 
     pub fn local_blob_path(&self, vault_id: &str, blob_key: &str) -> Result<PathBuf> {
         let Self::Local { root } = self else {
-            anyhow::bail!("not using local blob backend");
+            bail!("not using local blob backend");
         };
-        let safe_vault = sanitize_segment(vault_id);
-        let safe_key = sanitize_segment(blob_key);
-        let dir = root.join(safe_vault);
+        validate_vault_id(vault_id)?;
+        validate_blob_key(blob_key)?;
+        let dir = root.join(vault_id);
         fs::create_dir_all(&dir)?;
-        Ok(dir.join(safe_key))
+        Ok(dir.join(blob_key))
     }
-}
 
-fn sanitize_segment(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    /// Atomically write a local blob using a sibling temp file + rename.
+    pub fn write_local_blob(&self, vault_id: &str, blob_key: &str, bytes: &[u8]) -> Result<()> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dest = self.local_blob_path(vault_id, blob_key)?;
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dest.with_file_name(format!(".{blob_key}.tmp-{}-{n}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &dest)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn read_local_blob(&self, vault_id: &str, blob_key: &str) -> Result<Vec<u8>> {
+        let Self::Local { root } = self else {
+            bail!("not using local blob backend");
+        };
+        validate_vault_id(vault_id)?;
+        validate_blob_key(blob_key)?;
+        let path = root.join(vault_id).join(blob_key);
+        Ok(fs::read(path)?)
+    }
 }

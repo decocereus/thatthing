@@ -53,7 +53,7 @@ struct Kbd: View {
     }
 }
 
-enum ButtonKind { case primary, outline, ghost }
+enum ButtonKind { case primary, outline }
 
 struct QuietButtonStyle: ButtonStyle {
     var kind: ButtonKind = .primary

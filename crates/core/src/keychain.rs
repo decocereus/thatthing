@@ -9,13 +9,14 @@
 //!
 //! Every other platform uses the disabled store.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{bail, Context, Result};
 use engram_protocol::EngramConfig;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{VaultPaths, save_config};
+use crate::config::expand_tilde;
+use crate::fs_util::{atomic_write, FileLock, SymlinkPolicy};
 
 /// Environment variable that selects the secret store (see the module docs).
 pub const KEYCHAIN_BACKEND_ENV: &str = "ENGRAM_KEYCHAIN_BACKEND";
@@ -53,7 +54,7 @@ impl SecretStore {
         };
         if let Some(path) = value.strip_prefix("file:") {
             let path = path.trim();
-            return if path.is_empty() { Self::Disabled } else { Self::File(PathBuf::from(path)) };
+            return if path.is_empty() { Self::Disabled } else { Self::File(expand_tilde(path)) };
         }
         match value.to_ascii_lowercase().as_str() {
             "keychain" | "macos" | "default" => Self::platform_default(),
@@ -73,59 +74,55 @@ impl SecretStore {
     /// Store the sync token for `(vault_id, device_id)`, replacing any earlier one. `Ok(false)`
     /// when this store is disabled, so the caller keeps the token in `engram.toml`.
     pub fn store_sync_token(&self, vault_id: &str, device_id: &str, token: &str) -> Result<bool> {
-        if !self.is_enabled() {
-            return Ok(false);
-        }
-        let account = sync_account(vault_id, device_id)?;
-        check_token(token)?;
         match self {
             Self::Disabled => Ok(false),
             Self::File(path) => {
+                let account = sync_account(vault_id, device_id)?;
+                check_token(token)?;
                 let _lock = lock_file_store(path)?;
                 let mut map = read_file_store(path)?;
                 map.insert(file_key(&account), token.to_string());
                 write_file_store(path, &map)?;
                 Ok(true)
             }
-            Self::MacKeychain => mac::store(&account, token),
+            Self::MacKeychain => {
+                let account = sync_account(vault_id, device_id)?;
+                check_token(token)?;
+                mac::store(&account, token)
+            }
         }
     }
 
     /// The stored sync token for `(vault_id, device_id)`, if any.
     pub fn load_sync_token(&self, vault_id: &str, device_id: &str) -> Result<Option<String>> {
-        if !self.is_enabled() {
-            return Ok(None);
-        }
-        let account = sync_account(vault_id, device_id)?;
         match self {
             Self::Disabled => Ok(None),
-            Self::File(path) => Ok(read_file_store(path)?.remove(&file_key(&account))),
-            Self::MacKeychain => mac::load(&account),
+            Self::File(path) => {
+                let account = sync_account(vault_id, device_id)?;
+                Ok(read_file_store(path)?.remove(&file_key(&account)))
+            }
+            Self::MacKeychain => mac::load(&sync_account(vault_id, device_id)?),
         }
     }
 
     /// Whether a sync token is stored for `(vault_id, device_id)`. Never reads the secret itself.
     pub fn has_sync_token(&self, vault_id: &str, device_id: &str) -> Result<bool> {
-        if !self.is_enabled() {
-            return Ok(false);
-        }
-        let account = sync_account(vault_id, device_id)?;
         match self {
             Self::Disabled => Ok(false),
-            Self::File(path) => Ok(read_file_store(path)?.contains_key(&file_key(&account))),
-            Self::MacKeychain => mac::exists(&account),
+            Self::File(path) => {
+                let account = sync_account(vault_id, device_id)?;
+                Ok(read_file_store(path)?.contains_key(&file_key(&account)))
+            }
+            Self::MacKeychain => mac::exists(&sync_account(vault_id, device_id)?),
         }
     }
 
     /// Remove the sync token for `(vault_id, device_id)`. Removing a missing token is not an error.
     pub fn delete_sync_token(&self, vault_id: &str, device_id: &str) -> Result<()> {
-        if !self.is_enabled() {
-            return Ok(());
-        }
-        let account = sync_account(vault_id, device_id)?;
         match self {
             Self::Disabled => Ok(()),
             Self::File(path) => {
+                let account = sync_account(vault_id, device_id)?;
                 let _lock = lock_file_store(path)?;
                 let mut map = read_file_store(path)?;
                 if map.remove(&file_key(&account)).is_some() {
@@ -133,12 +130,12 @@ impl SecretStore {
                 }
                 Ok(())
             }
-            Self::MacKeychain => mac::delete(&account),
+            Self::MacKeychain => mac::delete(&sync_account(vault_id, device_id)?),
         }
     }
 
-    /// The bearer token for `cfg`'s sync vault: this store first, then a legacy
-    /// `sync.auth_token` still in `engram.toml`.
+    /// The bearer token for `cfg`'s sync vault: this store first, then `sync.auth_token` in
+    /// `engram.toml` (used when no secret store is available).
     pub fn resolve_sync_token(&self, cfg: &EngramConfig) -> Option<String> {
         let stored = cfg
             .sync
@@ -147,54 +144,12 @@ impl SecretStore {
             .and_then(|vault| self.load_sync_token(vault, &cfg.device_id).ok().flatten());
         stored.or_else(|| cfg.sync.auth_token.clone()).filter(|t| !t.trim().is_empty())
     }
-
-    /// Move a plaintext `sync.auth_token` out of `engram.toml` into this store. Returns whether it
-    /// moved. The token is removed from `engram.toml` only after the store has it, under the
-    /// cross-process config lock after reloading the latest `engram.toml`.
-    pub fn migrate_legacy_sync_token(&self, paths: &VaultPaths, cfg: &mut EngramConfig) -> Result<bool> {
-        if cfg.sync.vault_id.is_none() || cfg.sync.auth_token.is_none() {
-            return Ok(false);
-        }
-        let _file_lock = crate::lock_config(paths)?;
-        let mut latest = crate::load_config(paths)?;
-        let (Some(vault), Some(token)) = (latest.sync.vault_id.clone(), latest.sync.auth_token.clone()) else {
-            *cfg = latest;
-            return Ok(false);
-        };
-        if !self.store_sync_token(&vault, &latest.device_id, &token)? {
-            return Ok(false);
-        }
-        latest.sync.auth_token = None;
-        save_config(paths, &latest)?;
-        *cfg = latest;
-        Ok(true)
-    }
-}
-
-/// [`SecretStore::store_sync_token`] on the store `ENGRAM_KEYCHAIN_BACKEND` selects.
-pub fn store_sync_token(vault_id: &str, device_id: &str, token: &str) -> Result<bool> {
-    SecretStore::from_env().store_sync_token(vault_id, device_id, token)
-}
-
-/// [`SecretStore::load_sync_token`] on the store `ENGRAM_KEYCHAIN_BACKEND` selects.
-pub fn load_sync_token(vault_id: &str, device_id: &str) -> Result<Option<String>> {
-    SecretStore::from_env().load_sync_token(vault_id, device_id)
-}
-
-/// [`SecretStore::delete_sync_token`] on the store `ENGRAM_KEYCHAIN_BACKEND` selects.
-pub fn delete_sync_token(vault_id: &str, device_id: &str) -> Result<()> {
-    SecretStore::from_env().delete_sync_token(vault_id, device_id)
-}
-
-/// [`SecretStore::resolve_sync_token`] on the store `ENGRAM_KEYCHAIN_BACKEND` selects.
-pub fn resolve_sync_token(cfg: &EngramConfig) -> Option<String> {
-    SecretStore::from_env().resolve_sync_token(cfg)
 }
 
 /// The Keychain account for a device in a vault: `<vault_id>:<device_id>`.
 ///
-/// Both parts are passed to `security -i` inside double quotes, so control characters, quotes
-/// and backslashes are rejected rather than escaped.
+/// Both parts are passed to `security -i` inside double quotes, so control characters, quotes,
+/// backslashes, and `:` (delimiter) are rejected rather than escaped.
 pub fn sync_account(vault_id: &str, device_id: &str) -> Result<String> {
     for (what, part) in [("vault id", vault_id), ("device id", device_id)] {
         let part = part.trim();
@@ -204,7 +159,7 @@ pub fn sync_account(vault_id: &str, device_id: &str) -> Result<String> {
         if part.len() > MAX_ACCOUNT_PART_BYTES {
             bail!("sync {what} is too long");
         }
-        if part.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\' | '`')) {
+        if part.chars().any(|c| c.is_control() || matches!(c, ':' | '"' | '\'' | '\\' | '`')) {
             bail!("sync {what} contains characters the Keychain account cannot hold");
         }
     }
@@ -223,21 +178,10 @@ fn check_token(token: &str) -> Result<()> {
     Ok(())
 }
 
-fn lock_file_store(path: &Path) -> Result<fs::File> {
+fn lock_file_store(path: &Path) -> Result<FileLock> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("secrets");
-    let lock_path = parent.join(format!(".{name}.lock"));
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&lock_path).with_context(|| format!("failed to open {}", lock_path.display()))?;
-    file.lock().with_context(|| format!("failed to lock {}", lock_path.display()))?;
-    Ok(file)
+    FileLock::acquire(&parent.join(format!(".{name}.lock")))
 }
 
 fn file_key(account: &str) -> String {
@@ -255,38 +199,14 @@ fn read_file_store(path: &Path) -> Result<BTreeMap<String, String>> {
 
 /// Write the file store atomically with mode `0600`.
 fn write_file_store(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     let bytes = serde_json::to_vec_pretty(map)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("secrets");
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut opts = fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).with_context(|| format!("failed to create {}", tmp.display()))?;
-        if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("failed to write {}", path.display()));
-        }
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        anyhow!("failed to replace {}: {e}", path.display())
-    })
+    atomic_write(path, &bytes, Some(0o600), SymlinkPolicy::Reject)
 }
 
 /// `/usr/bin/security` calls. The token only ever travels on stdin or stdout, never in argv.
 mod mac {
     use super::{MAX_SECURITY_CMD_BYTES, SYNC_TOKEN_SERVICE};
-    use anyhow::{Context, Result, anyhow, bail};
+    use anyhow::{anyhow, bail, Context, Result};
     use std::io::{Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
@@ -447,16 +367,55 @@ mod tests {
     }
 
     #[test]
-    fn disabled_store_keeps_nothing() {
-        let store = SecretStore::Disabled;
-        assert!(!store.store_sync_token("v", "d", "tok").unwrap());
-        assert_eq!(store.load_sync_token("v", "d").unwrap(), None);
-        assert!(!store.has_sync_token("v", "d").unwrap());
-        store.delete_sync_token("v", "d").unwrap();
+    fn accounts_and_tokens_that_could_escape_quoting_are_rejected() {
+        assert_eq!(sync_account(" v1 ", "dev").unwrap(), "v1:dev");
+        for (vault, device) in [("", "d"), ("v", " "), ("v:1", "d"), ("v", "d:1"), ("v\"x", "d"), ("v", "d\nadd-generic-password"), ("v\\", "d"), ("v'", "d")] {
+            assert!(sync_account(vault, device).is_err(), "{vault:?} {device:?}");
+        }
+        assert!(sync_account(&"v".repeat(MAX_ACCOUNT_PART_BYTES + 1), "d").is_err());
+        // Multi-byte UTF-8 token exceeding byte limit (even if char count is smaller) is rejected.
+        let multibyte = "é".repeat(MAX_TOKEN_BYTES / 2 + 1);
+        assert!(multibyte.chars().count() < MAX_TOKEN_BYTES);
+        assert!(check_token(&multibyte).is_err());
+        assert!(check_token(&"a".repeat(MAX_TOKEN_BYTES + 1)).is_err());
+
+        let tmp = TempDir::new().unwrap();
+        let store = file_store(&tmp);
+        for bad in ["", "has space", "quote\"d", "new\nline", "back\\slash"] {
+            let err = store.store_sync_token("v", "d", bad).unwrap_err().to_string();
+            assert!(bad.is_empty() || !err.contains(bad), "errors never echo the token: {err}");
+        }
+        assert!(!tmp.path().join("keychain.json").exists());
+    }
+
+    fn sync_cfg(vault: Option<&str>, config_token: Option<&str>) -> EngramConfig {
+        EngramConfig {
+            version: 1,
+            vault_dir: "/tmp/unused".into(),
+            device_id: "dev-a".into(),
+            device_name: "test".into(),
+            spaces: vec![],
+            decisions: Default::default(),
+            sync: engram_protocol::SyncConfig {
+                vault_id: vault.map(str::to_string),
+                auth_token: config_token.map(str::to_string),
+                ..Default::default()
+            },
+            embeddings: Default::default(),
+            mcp_http_token: None,
+            agent_bridge: Default::default(),
+            video_transcription: Default::default(),
+        }
     }
 
     #[test]
-    fn file_store_round_trips_with_private_permissions() {
+    fn file_store_round_trips_and_disabled_is_noop() {
+        let disabled = SecretStore::Disabled;
+        assert!(!disabled.store_sync_token("v", "d", "tok").unwrap());
+        assert_eq!(disabled.load_sync_token("v", "d").unwrap(), None);
+        assert!(!disabled.has_sync_token("v", "d").unwrap());
+        disabled.delete_sync_token("v", "d").unwrap();
+
         let tmp = TempDir::new().unwrap();
         let store = file_store(&tmp);
         assert_eq!(store.load_sync_token("vault-1", "dev-a").unwrap(), None);
@@ -478,70 +437,17 @@ mod tests {
     }
 
     #[test]
-    fn accounts_and_tokens_that_could_escape_quoting_are_rejected() {
-        assert_eq!(sync_account(" v1 ", "dev").unwrap(), "v1:dev");
-        for (vault, device) in [("", "d"), ("v", " "), ("v\"x", "d"), ("v", "d\nadd-generic-password"), ("v\\", "d"), ("v'", "d")] {
-            assert!(sync_account(vault, device).is_err(), "{vault:?} {device:?}");
-        }
-        assert!(sync_account(&"v".repeat(MAX_ACCOUNT_PART_BYTES + 1), "d").is_err());
-        // Multi-byte UTF-8 token exceeding byte limit (even if char count is smaller) is rejected.
-        let multibyte = "é".repeat(MAX_TOKEN_BYTES / 2 + 1);
-        assert!(multibyte.chars().count() < MAX_TOKEN_BYTES);
-        assert!(check_token(&multibyte).is_err());
-        assert!(check_token(&"a".repeat(MAX_TOKEN_BYTES + 1)).is_err());
-
+    fn resolve_prefers_the_store_then_config_token() {
         let tmp = TempDir::new().unwrap();
         let store = file_store(&tmp);
-        for bad in ["", "has space", "quote\"d", "new\nline", "back\\slash"] {
-            let err = store.store_sync_token("v", "d", bad).unwrap_err().to_string();
-            assert!(bad.is_empty() || !err.contains(bad), "errors never echo the token: {err}");
-        }
-        assert!(!tmp.path().join("keychain.json").exists());
-    }
-
-    fn sync_cfg(vault: Option<&str>, legacy: Option<&str>) -> EngramConfig {
-        let tmp = TempDir::new().unwrap();
-        let mut cfg = crate::init_vault(tmp.path(), vec![]).unwrap();
-        cfg.device_id = "dev-a".into();
-        cfg.sync.vault_id = vault.map(str::to_string);
-        cfg.sync.auth_token = legacy.map(str::to_string);
-        cfg
-    }
-
-    #[test]
-    fn resolve_prefers_the_store_then_the_legacy_config_token() {
-        let tmp = TempDir::new().unwrap();
-        let store = file_store(&tmp);
-        let cfg = sync_cfg(Some("v1"), Some("eng_legacy"));
-        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_legacy"));
+        let cfg = sync_cfg(Some("v1"), Some("eng_config"));
+        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_config"));
         store.store_sync_token("v1", "dev-a", "eng_keychain").unwrap();
         assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_keychain"));
-        assert_eq!(SecretStore::Disabled.resolve_sync_token(&cfg).as_deref(), Some("eng_legacy"));
+        assert_eq!(SecretStore::Disabled.resolve_sync_token(&cfg).as_deref(), Some("eng_config"));
         assert_eq!(store.resolve_sync_token(&sync_cfg(None, None)), None);
-        // An unreadable store still falls back to the legacy token.
+        // An unreadable store still falls back to the config token.
         fs::write(tmp.path().join("keychain.json"), "not json").unwrap();
-        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_legacy"));
-    }
-
-    #[test]
-    fn legacy_token_migrates_out_of_engram_toml() {
-        let vault = TempDir::new().unwrap();
-        let mut cfg = crate::init_vault(vault.path(), vec![]).unwrap();
-        let paths = VaultPaths::from_root(vault.path());
-        cfg.sync.vault_id = Some("v1".into());
-        cfg.sync.auth_token = Some("eng_plaintext".into());
-        save_config(&paths, &cfg).unwrap();
-
-        assert!(!SecretStore::Disabled.migrate_legacy_sync_token(&paths, &mut cfg).unwrap());
-        assert!(fs::read_to_string(&paths.config_file).unwrap().contains("eng_plaintext"));
-
-        let secrets = TempDir::new().unwrap();
-        let store = file_store(&secrets);
-        assert!(store.migrate_legacy_sync_token(&paths, &mut cfg).unwrap());
-        assert_eq!(cfg.sync.auth_token, None);
-        let toml = fs::read_to_string(&paths.config_file).unwrap();
-        assert!(!toml.contains("eng_plaintext") && !toml.contains("auth_token"), "{toml}");
-        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_plaintext"));
-        assert!(!store.migrate_legacy_sync_token(&paths, &mut cfg).unwrap(), "nothing left to move");
+        assert_eq!(store.resolve_sync_token(&cfg).as_deref(), Some("eng_config"));
     }
 }

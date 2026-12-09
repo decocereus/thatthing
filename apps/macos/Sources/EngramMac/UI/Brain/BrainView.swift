@@ -20,7 +20,8 @@ struct BrainView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                TimelineView(.animation(paused: false)) { timeline in
+                let paused = scene.graph == nil || scene.graph?.totalCaptures == 0 || (Motion.reduceMotion && scene.isSettled)
+                TimelineView(.animation(paused: paused)) { timeline in
                     Canvas { context, size in
                         draw(&context, size: size, now: timeline.date)
                     }
@@ -71,8 +72,8 @@ struct BrainView: View {
         guard let g = scene.graph else { return }
         let proj = scene.step(size: size, at: now)
         let alpha = scene.levelAlpha
-        let captures = g.nodes.filter(\.isCapture)
-        let areas = g.nodes.filter { !$0.isCapture && $0.itemCount > 0 }
+        let captures = scene.captures
+        let areas = scene.areas
         let n = max(8, g.totalCaptures)
         // Dots are big while the brain is young and shrink as it fills in.
         let growth = min(1, log(Double(n) / 8) / log(2000.0 / 8))
@@ -80,16 +81,32 @@ struct BrainView: View {
         let hoverArea = scene.hoveredArea
 
         var points: [String: (CGPoint, CGFloat)] = [:]
+        points.reserveCapacity(captures.count)
         var placed: [String: (CGPoint, CGFloat, Double)] = [:]
+        placed.reserveCapacity(g.nodes.count + g.crossAreaAnchors.count)
         for node in g.nodes {
             placed[node.id] = proj.project(node.x, node.y, node.z)
         }
+        // Include cross-area anchors in `placed` (clamped to the canvas edge) so zoomed-in
+        // cross-area edges actually render to their edge anchor instead of being skipped.
+        let anchorInset: CGFloat = 40
+        var anchorPositions: [(CrossAreaAnchor, CGPoint)] = []
+        anchorPositions.reserveCapacity(g.crossAreaAnchors.count)
+        for anchor in g.crossAreaAnchors {
+            let p = proj.project(anchor.x, anchor.y, anchor.z)
+            let clamped = CGPoint(
+                x: min(size.width - anchorInset, max(anchorInset, p.0.x)),
+                y: min(size.height - 54, max(52, p.0.y))
+            )
+            anchorPositions.append((anchor, clamped))
+            placed["space:\(anchor.space)"] = (clamped, p.1, p.2)
+        }
 
         // Links: thin hairlines; across areas a little stronger.
-        let nodeArea = Dictionary(uniqueKeysWithValues: g.nodes.map { ($0.id, scene.areaKey($0)) })
+        let nodeArea = scene.nodeArea
         for edge in g.edges {
             guard let a = placed[edge.source], let b = placed[edge.target] else { continue }
-            let betweenAreas = !edge.source.hasPrefix("space:") || !edge.target.hasPrefix("space:") ? false : true
+            let betweenAreas = edge.source.hasPrefix("space:") && edge.target.hasPrefix("space:")
             // At rest only area-to-area links show. Links between saves appear for what is hovered.
             let touchesHover = scene.hoveredNode.map { $0 == edge.source || $0 == edge.target } ?? false
                 || hoverArea.map { nodeArea[edge.source] == $0 || nodeArea[edge.target] == $0 } ?? false
@@ -160,18 +177,16 @@ struct BrainView: View {
             let rect = CGRect(x: at.x - sz.width / 2, y: at.y - sz.height / 2, width: sz.width, height: sz.height)
             var halo = ctx
             halo.opacity = alpha
+            let haloText = ctx.resolve(Text(area.label + "  \(area.itemCount)").font(Typeface.geist(12.5, weight: 500)).foregroundColor(Palette.ground))
             for dx in [-1.5, 0, 1.5] { for dy in [-1.5, 0, 1.5] where dx != 0 || dy != 0 {
-                halo.draw(ctx.resolve(Text(area.label + "  \(area.itemCount)").font(Typeface.geist(12.5, weight: 500)).foregroundColor(Palette.ground)), in: rect.offsetBy(dx: dx, dy: dy))
+                halo.draw(haloText, in: rect.offsetBy(dx: dx, dy: dy))
             } }
             halo.draw(resolved, in: rect)
             labels[area.id] = rect
         }
 
         // Areas linked from outside, pinned to the edge they lie toward.
-        for anchor in g.crossAreaAnchors {
-            let p = proj.project(anchor.x, anchor.y, anchor.z).0
-            let inset: CGFloat = 40
-            let clamped = CGPoint(x: min(size.width - inset, max(inset, p.x)), y: min(size.height - 54, max(52, p.y)))
+        for (anchor, clamped) in anchorPositions {
             let text = ctx.resolve(Text("\(anchor.label) \u{2197}").font(Typeface.geist(11.5, weight: 500)).foregroundColor(Palette.text3))
             var a = ctx
             a.opacity = alpha
@@ -252,7 +267,7 @@ struct BrainView: View {
     private var stats: String {
         guard let g = scene.graph else { return "" }
         let saves = "\(g.totalCaptures.formatted()) \(g.totalCaptures == 1 ? "save" : "saves")"
-        let areas = g.nodes.filter { !$0.isCapture && $0.itemCount > 0 }.count
+        let areas = scene.areas.count
         if g.root == "brain" { return "\(saves) · \(areas) \(areas == 1 ? "area" : "areas")" }
         return areas > 0 ? "\(saves) · \(areas) \(areas == 1 ? "group" : "groups")" : saves
     }
@@ -278,12 +293,11 @@ struct BrainView: View {
 
     /// The card for the hovered dot or area (.pop).
     private func popover(in size: CGSize) -> AnyView? {
-        guard let g = scene.graph else { return nil }
-        if let id = scene.hoveredNode, let node = g.nodes.first(where: { $0.id == id }), let p = scene.projected[id] {
+        if let id = scene.hoveredNode, let node = scene.nodesByID[id], let p = scene.projected[id] {
             return AnyView(NodeCard(node: node, app: app).position(cardPosition(near: p.point, in: size, width: 220, height: 110)))
         }
-        if let key = scene.hoveredArea, let area = g.nodes.first(where: { $0.id == key }), let rect = scene.areaLabels[key] {
-            return AnyView(AreaCard(area: area, captures: g.nodes.filter { scene.areaKey($0) == key && $0.isCapture }, app: app)
+        if let key = scene.hoveredArea, let area = scene.nodesByID[key], let rect = scene.areaLabels[key] {
+            return AnyView(AreaCard(area: area, captures: scene.captures.filter { scene.nodeArea[$0.id] == key }, app: app)
                 .position(cardPosition(near: CGPoint(x: rect.midX, y: rect.maxY), in: size, width: 180, height: 120)))
         }
         return nil
@@ -299,9 +313,8 @@ struct BrainView: View {
     // MARK: - Input
 
     private func click(at p: CGPoint) {
-        guard let g = scene.graph else { return }
         let hit = scene.hit(p)
-        if let id = hit.node, let node = g.nodes.first(where: { $0.id == id }) {
+        if let id = hit.node, let node = scene.nodesByID[id] {
             if node.isCapture {
                 app.reveal(captureID: node.id)
             } else {
@@ -309,14 +322,14 @@ struct BrainView: View {
             }
             return
         }
-        if let key = hit.area, let node = g.nodes.first(where: { $0.id == key }), node.hasChildren || node.itemCount > 0 {
+        if let key = hit.area, let node = scene.nodesByID[key], node.hasChildren || node.itemCount > 0 {
             scene.enter(node) { app.brainRoot = $0 }
         }
     }
 
     private func pinchEnded() {
         defer { magnify = 1 }
-        if magnify > 1.3, let key = scene.hoveredArea, let node = scene.graph?.nodes.first(where: { $0.id == key }) {
+        if magnify > 1.3, let key = scene.hoveredArea, let node = scene.nodesByID[key] {
             scene.enter(node) { app.brainRoot = $0 }
         } else if magnify < 0.8, let crumbs = scene.graph?.breadcrumbs, crumbs.count >= 2 {
             app.brainRoot = crumbs[crumbs.count - 2].root

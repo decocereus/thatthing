@@ -9,7 +9,7 @@ enum ShellMetrics {
 /// The main window's root: a 42pt bar with centred pill tabs over the current tab.
 struct MainShell: View {
     @ObservedObject var app: AppModel
-    @ObservedObject var client: DaemonClient
+    let client: DaemonClient
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,7 +37,7 @@ struct MainShell: View {
 
 private struct TitleBar: View {
     @ObservedObject var app: AppModel
-    @ObservedObject var client: DaemonClient
+    let client: DaemonClient
 
     var body: some View {
         ZStack {

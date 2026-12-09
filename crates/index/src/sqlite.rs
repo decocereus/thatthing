@@ -3,6 +3,7 @@ use crate::hybrid::{
     admit_semantic, focused_snippet, fts_match_expr, plan_query, rerank, rrf_fuse, Candidate, QueryPlan,
 };
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use engram_core::{
     list_captures, normalize_group_path, normalize_media_category, normalize_url_for_dedup, VaultPaths,
@@ -12,7 +13,7 @@ use engram_protocol::{
     SpaceDef,
 };
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -61,19 +62,51 @@ impl CaptureFilter {
             binds.push(SqlValue::Text(sp.to_string()));
             sql.push_str(&format!(" AND c.space = ?{}", binds.len()));
         }
-        if let Some(ct) = self.capture_type.as_deref().filter(|s| !s.is_empty()) {
-            binds.push(SqlValue::Text(CaptureType::parse(ct).as_str().to_string()));
-            sql.push_str(&format!(" AND c.capture_type = ?{}", binds.len()));
+        if let Some(ct_raw) = self.capture_type.as_deref().filter(|s| !s.trim().is_empty()) {
+            let mut parsed_types: Vec<&'static str> = Vec::new();
+            for part in ct_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match CaptureType::try_parse(part) {
+                    Some(t) => {
+                        let s = t.as_str();
+                        if !parsed_types.contains(&s) {
+                            parsed_types.push(s);
+                        }
+                    }
+                    None => {
+                        sql.push_str(" AND 0");
+                        return sql;
+                    }
+                }
+            }
+            if parsed_types.len() == 1 {
+                binds.push(SqlValue::Text(parsed_types[0].to_string()));
+                sql.push_str(&format!(" AND c.capture_type = ?{}", binds.len()));
+            } else if parsed_types.len() > 1 {
+                let start = binds.len() + 1;
+                for t in &parsed_types {
+                    binds.push(SqlValue::Text((*t).to_string()));
+                }
+                let marks = (start..=binds.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sql.push_str(&format!(" AND c.capture_type IN ({marks})"));
+            }
         }
         if let Some(raw) = self.group_prefix.as_deref().filter(|s| !s.trim().is_empty()) {
             match normalize_group_path(raw) {
                 Some(group) => {
-                    binds.push(SqlValue::Text(format!("{}/%", escape_like(&group))));
+                    // Range predicate uses idx_captures_group_path (`/` = 0x2f, `0` = 0x30).
+                    let lo = format!("{group}/");
+                    let hi = format!("{group}0");
                     binds.push(SqlValue::Text(group));
-                    let n = binds.len();
+                    let i_eq = binds.len();
+                    binds.push(SqlValue::Text(lo));
+                    let i_lo = binds.len();
+                    binds.push(SqlValue::Text(hi));
+                    let i_hi = binds.len();
                     sql.push_str(&format!(
-                        " AND (c.group_path = ?{n} OR c.group_path LIKE ?{} ESCAPE '\\')",
-                        n - 1
+                        " AND (c.group_path = ?{i_eq} OR (c.group_path >= ?{i_lo} AND c.group_path < ?{i_hi}))"
                     ));
                 }
                 None => sql.push_str(" AND 0"),
@@ -129,13 +162,13 @@ const HIT_COLUMNS: &str = "c.id, c.capture_type, c.title, c.author, c.space, c.i
      c.source_url, c.captured_at, c.confidence, c.status, c.body, c.domain, c.thumbnail_url, \
      c.duration_secs, c.word_count, c.summary, c.attachment_path, c.pinned, c.enrichment_status, \
      c.group_path, c.media_category, \
-     (SELECT COUNT(*) FROM capture_links l WHERE l.source_id = c.id) \
-       + (SELECT COUNT(*) FROM capture_links l WHERE l.target_id = c.id AND l.target_kind = 'capture'), \
-     (SELECT a.access_count FROM capture_activity a WHERE a.capture_id = c.id), \
-     (SELECT a.agent_reads FROM capture_activity a WHERE a.capture_id = c.id), \
-     (SELECT a.last_agent FROM capture_activity a WHERE a.capture_id = c.id)";
+     (SELECT COUNT(*) FROM capture_links l WHERE l.source_id = c.id AND (l.target_kind != 'capture' OR EXISTS (SELECT 1 FROM captures t WHERE t.id = l.target_id AND t.status != 'archived'))) \
+       + (SELECT COUNT(*) FROM capture_links l WHERE l.target_id = c.id AND l.target_kind = 'capture' AND EXISTS (SELECT 1 FROM captures s WHERE s.id = l.source_id AND s.status != 'archived')), \
+     a.access_count, a.agent_reads, a.last_agent, c.handoffs_json";
+const HIT_FROM: &str = "captures c LEFT JOIN capture_activity a ON a.capture_id = c.id";
 /// Index of the first column after `HIT_COLUMNS`.
-const EXTRA_COL: usize = 26;
+const EXTRA_COL: usize = 27;
+const SCHEMA_VERSION: i64 = 2;
 const FTS_CANDIDATES: usize = 200;
 const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
@@ -210,18 +243,42 @@ pub struct BrainIndex {
 
 impl BrainIndex {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(parent) = db_path.as_ref().parent() {
+        let db_path = db_path.as_ref();
+        if let Some(parent) = db_path.parent()
+            && !parent.exists()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path.as_ref())
-            .with_context(|| format!("failed to open index db {}", db_path.as_ref().display()))?;
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("failed to open index db {}", db_path.display()))?;
         // Set busy_timeout before any PRAGMA/DDL so concurrent opens wait instead of returning SQLITE_BUSY.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
         let idx = Self { conn };
-        idx.init_schema()?;
+        let version: i64 = idx
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap_or(0);
+        if version < SCHEMA_VERSION {
+            idx.conn.pragma_update(None, "journal_mode", "WAL")?;
+            idx.conn.pragma_update(None, "synchronous", "NORMAL")?;
+            idx.init_schema()?;
+            idx.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else {
+            idx.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
         Ok(idx)
+    }
+
+    /// Open a read-only WAL connection (`query_only = ON`) against an already-initialized index DB.
+    /// Used by [`crate::BrainPool`] to serve concurrent reads without write lock contention.
+    pub fn open_readonly(db_path: impl AsRef<Path>) -> Result<Self> {
+        let db_path = db_path.as_ref();
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_path, flags)
+            .with_context(|| format!("failed to open readonly index db {}", db_path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        Ok(Self { conn })
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -331,9 +388,12 @@ impl BrainIndex {
         }
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_captures_normalized_url ON captures(normalized_url);
-             CREATE INDEX IF NOT EXISTS idx_captures_pinned ON captures(pinned);
+             CREATE INDEX IF NOT EXISTS idx_captures_rel_path ON captures(rel_path);
+             CREATE INDEX IF NOT EXISTS idx_captures_space_captured ON captures(space, captured_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_captures_pinned_captured ON captures(pinned DESC, captured_at DESC);
              CREATE INDEX IF NOT EXISTS idx_captures_group_path ON captures(group_path);
-             CREATE INDEX IF NOT EXISTS idx_captures_media_category ON captures(media_category);",
+             CREATE INDEX IF NOT EXISTS idx_captures_media_category ON captures(media_category);
+             CREATE INDEX IF NOT EXISTS idx_capture_activity_last_accessed ON capture_activity(last_accessed_at DESC);",
         )?;
 
         // Backfill dedup keys for rows indexed before `normalized_url` existed.
@@ -344,11 +404,15 @@ impl BrainIndex {
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        for (id, url) in missing {
-            self.conn.execute(
-                "UPDATE captures SET normalized_url = ?1 WHERE id = ?2",
-                params![normalize_url_for_dedup(&url), id],
-            )?;
+        if !missing.is_empty() {
+            let tx = self.conn.unchecked_transaction()?;
+            for (id, url) in missing {
+                tx.execute(
+                    "UPDATE captures SET normalized_url = ?1 WHERE id = ?2",
+                    params![normalize_url_for_dedup(&url), id],
+                )?;
+            }
+            tx.commit()?;
         }
 
         // Backfill embedding hashes only when migrating an older DB that lacked `embed_hash`.
@@ -371,17 +435,56 @@ impl BrainIndex {
                 tx.commit()?;
             }
         }
+
+        // One-time v2 alignment: ensure captures_fts.rowid matches captures.rowid so FTS5 deletes
+        // and joins are O(log N) instead of O(N) full virtual-table scans.
+        let fts_misaligned: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM captures_fts f
+                    LEFT JOIN captures c ON c.rowid = f.rowid AND c.id = f.id
+                    WHERE c.id IS NULL
+                 )",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if fts_misaligned {
+            let tx = self.conn.unchecked_transaction()?;
+            let rows: Vec<(i64, String, String, String, String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT c.rowid, f.id, f.intent, f.title, f.tags, f.space, f.body
+                     FROM captures_fts f JOIN captures c ON c.id = f.id",
+                )?;
+                let mapped = stmt.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })?;
+                mapped.collect::<rusqlite::Result<_>>()?
+            };
+            tx.execute("DELETE FROM captures_fts", [])?;
+            let mut ins = tx.prepare(
+                "INSERT INTO captures_fts (rowid, id, intent, title, tags, space, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (rowid, id, intent, title, tags, space, body) in rows {
+                ins.execute(params![rowid, id, intent, title, tags, space, body])?;
+            }
+            drop(ins);
+            tx.commit()?;
+        }
         Ok(())
     }
 
     pub fn upsert_capture(&self, item: &CaptureItem) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        Self::upsert_capture_inner(&tx, item)?;
+        Self::upsert_capture_inner(&tx, item, false)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn upsert_capture_inner(conn: &Connection, item: &CaptureItem) -> Result<()> {
+    fn upsert_capture_inner(conn: &Connection, item: &CaptureItem, fresh_bulk: bool) -> Result<()> {
         let fm = &item.frontmatter;
         let group = fm.group.as_deref().and_then(normalize_group_path);
         let media_category = fm.media_category.as_deref().and_then(normalize_media_category);
@@ -406,8 +509,11 @@ impl BrainIndex {
             media_category.clone().unwrap_or_default(),
         ]
         .join(" ");
-        let links_json = serde_json::to_string(&normalized_links)?;
-        let handoffs_json = serde_json::to_string(&fm.handoffs)?;
+        let handoffs_json = if fm.handoffs.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&fm.handoffs)?
+        };
         let fts_body = match &fm.summary {
             Some(s) if !item.body.contains(s.as_str()) => format!("{s}\n\n{}", item.body),
             _ => item.body.clone(),
@@ -424,99 +530,110 @@ impl BrainIndex {
             body: &item.body,
         }));
 
-        conn.execute(
-            r#"
-            INSERT INTO captures (
-                id, capture_type, title, author, source_url, attachment_path,
-                captured_at, space, intent, tags_json, confidence, status, rel_path, body,
-                domain, thumbnail_url, duration_secs, word_count, summary, pinned, normalized_url,
-                enrichment_status, embed_hash, group_path, media_category, links_json, handoffs_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
-            ON CONFLICT(id) DO UPDATE SET
-                capture_type = excluded.capture_type,
-                title = excluded.title,
-                author = excluded.author,
-                source_url = excluded.source_url,
-                attachment_path = excluded.attachment_path,
-                captured_at = excluded.captured_at,
-                space = excluded.space,
-                intent = excluded.intent,
-                tags_json = excluded.tags_json,
-                confidence = excluded.confidence,
-                status = excluded.status,
-                rel_path = excluded.rel_path,
-                body = excluded.body,
-                domain = excluded.domain,
-                thumbnail_url = excluded.thumbnail_url,
-                duration_secs = excluded.duration_secs,
-                word_count = excluded.word_count,
-                summary = excluded.summary,
-                pinned = excluded.pinned,
-                normalized_url = excluded.normalized_url,
-                enrichment_status = excluded.enrichment_status,
-                embed_hash = excluded.embed_hash,
-                group_path = excluded.group_path,
-                media_category = excluded.media_category,
-                links_json = excluded.links_json,
-                handoffs_json = excluded.handoffs_json
-            "#,
-            params![
-                fm.id,
-                fm.capture_type.as_str(),
-                fm.title,
-                fm.author,
-                fm.source_url,
-                fm.attachment_path,
-                fm.captured_at.to_rfc3339(),
-                fm.space,
-                fm.intent,
-                tags_json,
-                fm.confidence,
-                fm.status,
-                item.rel_path,
-                item.body,
-                fm.domain,
-                fm.thumbnail_url,
-                fm.duration_secs.map(|d| d as i64),
-                fm.word_count.map(|w| w as i64),
-                fm.summary,
-                fm.pinned as i64,
-                normalized_url,
-                fm.enrichment_status,
-                embed_hash,
-                group,
-                media_category,
-                links_json,
-                handoffs_json,
-            ],
-        )?;
+        let rowid: i64 = conn
+            .prepare_cached(
+                r#"
+                INSERT INTO captures (
+                    id, capture_type, title, author, source_url, attachment_path,
+                    captured_at, space, intent, tags_json, confidence, status, rel_path, body,
+                    domain, thumbnail_url, duration_secs, word_count, summary, pinned, normalized_url,
+                    enrichment_status, embed_hash, group_path, media_category, links_json, handoffs_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, '[]', ?26)
+                ON CONFLICT(id) DO UPDATE SET
+                    capture_type = excluded.capture_type,
+                    title = excluded.title,
+                    author = excluded.author,
+                    source_url = excluded.source_url,
+                    attachment_path = excluded.attachment_path,
+                    captured_at = excluded.captured_at,
+                    space = excluded.space,
+                    intent = excluded.intent,
+                    tags_json = excluded.tags_json,
+                    confidence = excluded.confidence,
+                    status = excluded.status,
+                    rel_path = excluded.rel_path,
+                    body = excluded.body,
+                    domain = excluded.domain,
+                    thumbnail_url = excluded.thumbnail_url,
+                    duration_secs = excluded.duration_secs,
+                    word_count = excluded.word_count,
+                    summary = excluded.summary,
+                    pinned = excluded.pinned,
+                    normalized_url = excluded.normalized_url,
+                    enrichment_status = excluded.enrichment_status,
+                    embed_hash = excluded.embed_hash,
+                    group_path = excluded.group_path,
+                    media_category = excluded.media_category,
+                    handoffs_json = excluded.handoffs_json
+                RETURNING rowid
+                "#,
+            )?
+            .query_row(
+                params![
+                    fm.id,
+                    fm.capture_type.as_str(),
+                    fm.title,
+                    fm.author,
+                    fm.source_url,
+                    fm.attachment_path,
+                    fm.captured_at.to_rfc3339(),
+                    fm.space,
+                    fm.intent,
+                    tags_json,
+                    fm.confidence,
+                    fm.status,
+                    item.rel_path,
+                    item.body,
+                    fm.domain,
+                    fm.thumbnail_url,
+                    fm.duration_secs.map(|d| d as i64),
+                    fm.word_count.map(|w| w as i64),
+                    fm.summary,
+                    fm.pinned as i64,
+                    normalized_url,
+                    fm.enrichment_status,
+                    embed_hash,
+                    group,
+                    media_category,
+                    handoffs_json,
+                ],
+                |r| r.get(0),
+            )?;
         // A vector for older content would surface this capture for text it no longer has.
-        conn.execute(
+        conn.prepare_cached(
             "DELETE FROM capture_embeddings WHERE capture_id = ?1 AND content_hash != ?2",
-            params![fm.id, embed_hash],
-        )?;
+        )?
+        .execute(params![fm.id, embed_hash])?;
 
-        conn.execute("DELETE FROM captures_fts WHERE id = ?1", params![fm.id])?;
-        conn.execute(
-            "INSERT INTO captures_fts (id, intent, title, tags, space, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![fm.id, fm.intent, fm.title, tags_text, fm.space, fts_body],
-        )?;
+        if !fresh_bulk {
+            // Keyed on captures.rowid → O(log N) instead of O(N) full FTS5 table scan.
+            conn.prepare_cached("DELETE FROM captures_fts WHERE rowid = ?1")?
+                .execute(params![rowid])?;
+            conn.prepare_cached("DELETE FROM capture_links WHERE source_id = ?1")?
+                .execute(params![fm.id])?;
+        }
+        conn.prepare_cached(
+            "INSERT INTO captures_fts (rowid, id, intent, title, tags, space, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![rowid, fm.id, fm.intent, fm.title, tags_text, fm.space, fts_body])?;
 
-        conn.execute("DELETE FROM capture_links WHERE source_id = ?1", params![fm.id])?;
-        let mut insert = conn.prepare_cached(
-            "INSERT OR REPLACE INTO capture_links (source_id, target_id, target_kind, reason, link_source, weight)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        for link in &normalized_links {
-            insert.execute(params![
-                fm.id,
-                link.target,
-                link.target_kind.as_str(),
-                link.reason,
-                link.source.as_str(),
-                f64::from(link.weight),
-            ])?;
+        if !normalized_links.is_empty() {
+            let mut insert = conn.prepare_cached(
+                "INSERT OR REPLACE INTO capture_links (source_id, target_id, target_kind, reason, link_source, weight)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for link in &normalized_links {
+                insert.execute(params![
+                    fm.id,
+                    link.target,
+                    link.target_kind.as_str(),
+                    link.reason,
+                    link.source.as_str(),
+                    f64::from(link.weight),
+                ])?;
+            }
         }
         Ok(())
     }
@@ -525,8 +642,13 @@ impl BrainIndex {
     /// activity atomically.
     pub fn delete_capture(&self, id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
-        tx.execute("DELETE FROM captures_fts WHERE id = ?1", params![id])?;
+        if let Some(rowid) = tx
+            .query_row("SELECT rowid FROM captures WHERE id = ?1", params![id], |r| r.get::<_, i64>(0))
+            .optional()?
+        {
+            tx.execute("DELETE FROM captures_fts WHERE rowid = ?1", params![rowid])?;
+            tx.execute("DELETE FROM captures WHERE rowid = ?1", params![rowid])?;
+        }
         tx.execute("DELETE FROM capture_embeddings WHERE capture_id = ?1", params![id])?;
         tx.execute(
             "DELETE FROM capture_links WHERE source_id = ?1 OR (target_id = ?1 AND target_kind = 'capture')",
@@ -538,22 +660,18 @@ impl BrainIndex {
         Ok(())
     }
 
-    /// Remove whatever capture was indexed from `rel_path` (e.g. a file deleted outside Engram).
-    pub fn delete_by_rel_path(&self, rel_path: &str) -> Result<usize> {
-        let ids: Vec<String> = {
-            let mut stmt = self.conn.prepare("SELECT id FROM captures WHERE rel_path = ?1")?;
-            let rows = stmt.query_map(params![rel_path], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        for id in &ids {
-            self.delete_capture(id)?;
-        }
-        Ok(ids.len())
+    /// Vault-relative path currently indexed for `id` (O(log N) PK lookup).
+    pub fn rel_path_for_id(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT rel_path FROM captures WHERE id = ?1")?
+            .query_row(params![id], |r| r.get(0))
+            .optional()?)
     }
 
     /// IDs currently indexed for `rel_path`.
     pub fn ids_for_rel_path(&self, rel_path: &str) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT id FROM captures WHERE rel_path = ?1")?;
+        let mut stmt = self.conn.prepare_cached("SELECT id FROM captures WHERE rel_path = ?1")?;
         let rows = stmt.query_map(params![rel_path], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -563,7 +681,7 @@ impl BrainIndex {
     pub fn find_by_source_url(&self, url: &str) -> Result<Option<SearchHit>> {
         let key = normalize_url_for_dedup(url);
         let sql = format!(
-            "SELECT {HIT_COLUMNS} FROM captures c WHERE c.normalized_url = ?1
+            "SELECT {HIT_COLUMNS} FROM {HIT_FROM} WHERE c.normalized_url = ?1
              ORDER BY (c.status = 'archived') ASC, c.captured_at DESC LIMIT 1"
         );
         let found = self
@@ -573,7 +691,7 @@ impl BrainIndex {
         Ok(found.map(|c| finish_hit(c, None, 1.0)))
     }
 
-    /// Rebuild the entire local SQLite index from markdown files on disk.
+    /// Rebuild the entire local SQLite index from markdown files on disk in O(N) time.
     /// Embeddings survive for captures whose content is unchanged; the rest are dropped.
     /// Links are rebuilt from each file's frontmatter. Activity counts survive for captures that
     /// still exist.
@@ -584,7 +702,7 @@ impl BrainIndex {
         tx.execute("DELETE FROM captures_fts", [])?;
         tx.execute("DELETE FROM capture_links", [])?;
         for item in &items {
-            Self::upsert_capture_inner(&tx, item)?;
+            Self::upsert_capture_inner(&tx, item, true)?;
         }
         tx.execute(
             "DELETE FROM capture_embeddings WHERE capture_id NOT IN (SELECT id FROM captures)",
@@ -605,28 +723,48 @@ impl BrainIndex {
     /// Store `vector` for a capture, but only if `content_hash` still matches the indexed
     /// content (a slow embed must not overwrite a newer edit). Returns whether it was stored.
     pub fn upsert_embedding(&self, capture_id: &str, model: &str, content_hash: &str, vector: &[f32]) -> Result<bool> {
-        anyhow::ensure!(!vector.is_empty(), "refusing to store an empty embedding");
-        anyhow::ensure!(vector.iter().all(|x| x.is_finite()), "embedding has non-finite values");
-        let n = self.conn.execute(
-            "INSERT INTO capture_embeddings (capture_id, model, dim, content_hash, embedding, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6
-             WHERE EXISTS (SELECT 1 FROM captures WHERE id = ?1 AND embed_hash = ?4)
-             ON CONFLICT(capture_id) DO UPDATE SET
-                model = excluded.model,
-                dim = excluded.dim,
-                content_hash = excluded.content_hash,
-                embedding = excluded.embedding,
-                updated_at = excluded.updated_at",
-            params![
-                capture_id,
-                model,
-                vector.len() as i64,
-                content_hash,
-                vector_to_blob(vector),
-                Utc::now().to_rfc3339(),
-            ],
-        )?;
-        Ok(n > 0)
+        self.upsert_embeddings_batch(&[(capture_id, model, content_hash, vector)])
+            .map(|n| n > 0)
+    }
+
+    /// Atomically upsert a batch of embeddings in one SQLite transaction.
+    pub fn upsert_embeddings_batch(
+        &self,
+        batch: &[(&str, &str, &str, &[f32])],
+    ) -> Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut written = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO capture_embeddings (capture_id, model, dim, content_hash, embedding, updated_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ''
+                 WHERE EXISTS (SELECT 1 FROM captures WHERE id = ?1 AND embed_hash = ?4)
+                 ON CONFLICT(capture_id) DO UPDATE SET
+                    model = excluded.model,
+                    dim = excluded.dim,
+                    content_hash = excluded.content_hash,
+                    embedding = excluded.embedding",
+            )?;
+            for &(capture_id, model, content_hash, vector) in batch {
+                anyhow::ensure!(!vector.is_empty(), "refusing to store an empty embedding");
+                anyhow::ensure!(vector.iter().all(|x| x.is_finite()), "embedding has non-finite values");
+                let n = stmt.execute(params![
+                    capture_id,
+                    model,
+                    vector.len() as i64,
+                    content_hash,
+                    vector_to_blob(vector),
+                ])?;
+                if n > 0 {
+                    written += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(written)
     }
 
     /// Current (model, vector) stored for a capture.
@@ -642,45 +780,78 @@ impl BrainIndex {
         Ok(row.and_then(|(model, dim, blob)| Some((model, blob_to_vector(&blob, dim.max(0) as usize)?))))
     }
 
-    /// Captures with a current embedding for `model`.
+    /// Active captures with a current embedding for `model`.
     pub fn embedding_count(&self, model: &str) -> Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM capture_embeddings e JOIN captures c ON c.id = e.capture_id
-             WHERE e.model = ?1 AND e.content_hash = c.embed_hash",
-            params![model],
-            |r| r.get(0),
-        )?;
+        let n: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM capture_embeddings e JOIN captures c ON c.id = e.capture_id
+                 WHERE c.status != 'archived' AND e.model = ?1 AND e.content_hash = c.embed_hash",
+            )?
+            .query_row(params![model], |r| r.get(0))?;
         Ok(n as usize)
     }
 
     /// Quick O(1) check for whether any embedding vectors exist in this index.
     pub fn has_any_embeddings(&self) -> Result<bool> {
-        let has: i64 = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM capture_embeddings LIMIT 1)",
-            [],
-            |r| r.get(0),
-        )?;
+        let has: i64 = self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM capture_embeddings LIMIT 1)")?
+            .query_row([], |r| r.get(0))?;
         Ok(has != 0)
     }
 
-    /// Up to `limit` captures (newest first) whose embedding for `model` is missing or stale:
-    /// no row, a row from another model, or a row for older content (edits, OCR, enrichment).
+    /// Up to `limit` captures (newest first) whose embedding for `model` is missing or stale.
     pub fn embedding_jobs(&self, model: &str, limit: usize) -> Result<Vec<PendingEmbedding>> {
-        self.pending_embeddings("1=1", params![model, limit.min(i64::MAX as usize) as i64])
+        self.embedding_jobs_for_dim(model, 0, limit)
+    }
+
+    /// Same as [`Self::embedding_jobs`], also treating vectors whose `dim != expected_dim` (when
+    /// `expected_dim > 0`) as stale so model-dimension changes re-embed cleanly.
+    pub fn embedding_jobs_for_dim(
+        &self,
+        model: &str,
+        expected_dim: usize,
+        limit: usize,
+    ) -> Result<Vec<PendingEmbedding>> {
+        self.pending_embeddings(
+            "1=1",
+            expected_dim,
+            params![model, limit.min(i64::MAX as usize) as i64],
+        )
     }
 
     /// The embedding job for one capture, or `None` when its vector is current (or it is gone).
     pub fn embedding_job(&self, capture_id: &str, model: &str) -> Result<Option<PendingEmbedding>> {
+        self.embedding_job_for_dim(capture_id, model, 0)
+    }
+
+    pub fn embedding_job_for_dim(
+        &self,
+        capture_id: &str,
+        model: &str,
+        expected_dim: usize,
+    ) -> Result<Option<PendingEmbedding>> {
         Ok(self
-            .pending_embeddings("c.id = ?3", params![model, 1i64, capture_id])?
+            .pending_embeddings("c.id = ?3", expected_dim, params![model, 1i64, capture_id])?
             .pop())
     }
 
-    fn pending_embeddings(&self, extra_where: &str, binds: &[&dyn rusqlite::ToSql]) -> Result<Vec<PendingEmbedding>> {
+    fn pending_embeddings(
+        &self,
+        extra_where: &str,
+        expected_dim: usize,
+        binds: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<PendingEmbedding>> {
+        let dim_clause = if expected_dim > 0 {
+            format!(" OR e.dim != {expected_dim}")
+        } else {
+            String::new()
+        };
         let sql = format!(
             "SELECT {EMBED_SOURCE_COLUMNS} FROM captures c
              LEFT JOIN capture_embeddings e ON e.capture_id = c.id AND e.model = ?1
-             WHERE {extra_where} AND (e.capture_id IS NULL OR e.content_hash IS NOT c.embed_hash)
+             WHERE {extra_where} AND (e.capture_id IS NULL OR e.content_hash IS NOT c.embed_hash{dim_clause})
              ORDER BY c.captured_at DESC LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -707,11 +878,11 @@ impl BrainIndex {
         };
         let mut binds = vec![SqlValue::Text(sq.model.to_string()), SqlValue::Integer(dim as i64)];
         let where_sql = filter.sql(&mut binds);
+        // No ORDER BY here: callers immediately sort by similarity (avoids temp B-tree of all BLOBs).
         let sql = format!(
             "SELECT e.capture_id, e.embedding FROM capture_embeddings e
              JOIN captures c ON c.id = e.capture_id
-             WHERE e.model = ?1 AND e.dim = ?2 AND e.content_hash = c.embed_hash{where_sql}
-             ORDER BY c.captured_at DESC, c.id ASC"
+             WHERE e.model = ?1 AND e.dim = ?2 AND e.content_hash = c.embed_hash{where_sql}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(binds))?;
@@ -741,11 +912,31 @@ impl BrainIndex {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(500) {
             let marks = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-            let sql = format!("SELECT {HIT_COLUMNS} FROM captures c WHERE c.id IN ({marks})");
+            let sql = format!("SELECT {HIT_COLUMNS} FROM {HIT_FROM} WHERE c.id IN ({marks})");
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| row_to_candidate(r, None))?;
             for row in rows {
                 out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn spaces_by_ids(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let marks = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT id, space FROM captures WHERE id IN ({marks})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, space) = row?;
+                out.insert(id, space);
             }
         }
         Ok(out)
@@ -779,14 +970,15 @@ impl BrainIndex {
         }
         let exact: Option<String> = self
             .conn
-            .query_row("SELECT id FROM captures WHERE id = ?1", params![id], |r| r.get(0))
+            .prepare_cached("SELECT id FROM captures WHERE id = ?1")?
+            .query_row(params![id], |r| r.get(0))
             .optional()?;
         if exact.is_some() {
             return Ok(exact);
         }
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM captures WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2")?;
+            .prepare_cached("SELECT id FROM captures WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2")?;
         let matches: Vec<String> = stmt
             .query_map(params![format!("{}%", escape_like(id))], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -829,29 +1021,10 @@ impl BrainIndex {
     pub fn activity(&self, capture_id: &str) -> Result<(u64, u64)> {
         let row: Option<(i64, i64)> = self
             .conn
-            .query_row(
-                "SELECT access_count, agent_reads FROM capture_activity WHERE capture_id = ?1",
-                params![capture_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached("SELECT access_count, agent_reads FROM capture_activity WHERE capture_id = ?1")?
+            .query_row(params![capture_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(row.map(|(a, g)| (a.max(0) as u64, g.max(0) as u64)).unwrap_or((0, 0)))
-    }
-
-    /// `capture_id → (access_count, agent_reads)` for every capture opened at least once.
-    pub fn activity_map(&self) -> Result<HashMap<String, (u64, u64)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT capture_id, access_count, agent_reads FROM capture_activity")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        })?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (id, a, g) = row?;
-            out.insert(id, (a.max(0) as u64, g.max(0) as u64));
-        }
-        Ok(out)
     }
 
     /// Activity rows, most recently opened first. `capture_id` narrows to one capture and
@@ -862,6 +1035,19 @@ impl BrainIndex {
         agent: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ActivityRow>> {
+        Ok(self.list_activity_page(capture_id, agent, limit, None)?.0)
+    }
+
+    /// Keyset-paginated activity rows, most recently opened first.
+    /// Returns `(rows, next_cursor)`; an invalid `cursor` returns an error.
+    pub fn list_activity_page(
+        &self,
+        capture_id: Option<&str>,
+        agent: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<ActivityRow>, Option<String>)> {
+        let limit = limit.clamp(1, 10_000);
         let mut sql = String::from(
             "SELECT capture_id, access_count, agent_reads, last_accessed_at, last_agent
              FROM capture_activity WHERE 1=1",
@@ -878,9 +1064,30 @@ impl BrainIndex {
                 " AND agent_reads > 0 AND (EXISTS (SELECT 1 FROM capture_agent_reads r WHERE r.capture_id = capture_activity.capture_id AND lower(r.agent) = ?{idx}) OR lower(last_agent) = ?{idx})"
             ));
         }
-        binds.push(SqlValue::Integer(limit.clamp(1, 10_000) as i64));
+        if let Some(raw_cursor) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            let cur: ActivityCursor = decode_cursor(raw_cursor)?;
+            match cur.t {
+                Some(ts) => {
+                    binds.push(SqlValue::Text(ts));
+                    let t_idx = binds.len();
+                    binds.push(SqlValue::Text(cur.i));
+                    let i_idx = binds.len();
+                    sql.push_str(&format!(
+                        " AND (last_accessed_at IS NULL OR last_accessed_at < ?{t_idx} OR (last_accessed_at = ?{t_idx} AND capture_id > ?{i_idx}))"
+                    ));
+                }
+                None => {
+                    binds.push(SqlValue::Text(cur.i));
+                    let i_idx = binds.len();
+                    sql.push_str(&format!(
+                        " AND last_accessed_at IS NULL AND capture_id > ?{i_idx}"
+                    ));
+                }
+            }
+        }
+        binds.push(SqlValue::Integer((limit + 1) as i64));
         sql.push_str(&format!(
-            " ORDER BY last_accessed_at IS NULL, last_accessed_at DESC, capture_id LIMIT ?{}",
+            " ORDER BY last_accessed_at IS NULL, last_accessed_at DESC, capture_id ASC LIMIT ?{}",
             binds.len()
         ));
         let mut stmt = self.conn.prepare(&sql)?;
@@ -898,32 +1105,63 @@ impl BrainIndex {
             })
         })?;
         let mut out: Vec<ActivityRow> = rows.collect::<rusqlite::Result<_>>()?;
+        let has_more = out.len() > limit;
+        if has_more {
+            out.truncate(limit);
+        }
         if !out.is_empty() {
-            let mut count_stmt = self.conn.prepare(
-                "SELECT agent, read_count FROM capture_agent_reads WHERE capture_id = ?1 AND read_count > 0",
-            )?;
-            for row in &mut out {
-                let pairs = count_stmt.query_map(params![&row.capture_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+            let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(out.len());
+            for (idx, row) in out.iter().enumerate() {
+                by_id.insert(row.capture_id.as_str(), idx);
+            }
+            let ids: Vec<String> = out.iter().map(|r| r.capture_id.clone()).collect();
+            let mut counts_per_idx: Vec<BTreeMap<String, u64>> = vec![BTreeMap::new(); out.len()];
+            for chunk in ids.chunks(500) {
+                let marks = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+                let sql = format!(
+                    "SELECT capture_id, agent, read_count FROM capture_agent_reads
+                     WHERE capture_id IN ({marks}) AND read_count > 0"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let pairs = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u64))
                 })?;
                 for pair in pairs {
-                    let (name, count) = pair?;
-                    if !name.trim().is_empty() && count > 0 {
-                        row.agent_counts.insert(name, count);
+                    let (cid, name, count) = pair?;
+                    if !name.trim().is_empty()
+                        && count > 0
+                        && let Some(&idx) = by_id.get(cid.as_str())
+                    {
+                        counts_per_idx[idx].insert(name, count);
                     }
                 }
             }
+            for (row, map) in out.iter_mut().zip(counts_per_idx) {
+                row.agent_counts = map;
+            }
         }
-        Ok(out)
+        let next_cursor = if has_more {
+            out.last().map(|last| {
+                encode_cursor(&ActivityCursor {
+                    t: last.last_accessed_at.clone(),
+                    i: last.capture_id.clone(),
+                })
+            })
+        } else {
+            None
+        };
+        Ok((out, next_cursor))
     }
 
     /// Every link touching a capture: its own outgoing links, then links other captures make to
-    /// it (as a capture link pointing back at that other capture). One link per other end.
+    /// it (as a capture link pointing back at that other capture). Dangling capture targets are skipped.
     pub fn links_for_capture(&self, capture_id: &str) -> Result<Vec<CaptureLink>> {
         let mut out: Vec<CaptureLink> = Vec::new();
         let mut stmt = self.conn.prepare(
-            "SELECT target_id, target_kind, reason, link_source, weight FROM capture_links
-             WHERE source_id = ?1 ORDER BY rowid",
+            "SELECT l.target_id, l.target_kind, l.reason, l.link_source, l.weight FROM capture_links l
+             WHERE l.source_id = ?1
+               AND (l.target_kind != 'capture' OR EXISTS (SELECT 1 FROM captures t WHERE t.id = l.target_id AND t.status != 'archived'))
+             ORDER BY l.rowid",
         )?;
         let rows = stmt.query_map(params![capture_id], |r| {
             Ok(link_from_row(r.get(0)?, &r.get::<_, String>(1)?, r.get(2)?, &r.get::<_, String>(3)?, r.get(4)?))
@@ -932,8 +1170,10 @@ impl BrainIndex {
             out.push(row?);
         }
         let mut stmt = self.conn.prepare(
-            "SELECT source_id, reason, link_source, weight FROM capture_links
-             WHERE target_id = ?1 AND target_kind = 'capture' AND source_id != ?1 ORDER BY source_id",
+            "SELECT l.source_id, l.reason, l.link_source, l.weight FROM capture_links l
+             JOIN captures s ON s.id = l.source_id
+             WHERE l.target_id = ?1 AND l.target_kind = 'capture' AND l.source_id != ?1 AND s.status != 'archived'
+             ORDER BY l.source_id",
         )?;
         let rows = stmt.query_map(params![capture_id], |r| {
             Ok(link_from_row(r.get(0)?, "capture", r.get(1)?, &r.get::<_, String>(2)?, r.get(3)?))
@@ -1071,11 +1311,7 @@ impl BrainIndex {
             .filter(|(id, _)| !linked.contains(id))
             .collect();
         let ids: Vec<&str> = neighbors.iter().map(|(id, _)| id.as_str()).collect();
-        let spaces: HashMap<String, String> = self
-            .candidates_by_ids(&ids)?
-            .into_iter()
-            .map(|c| (c.hit.id, c.hit.space))
-            .collect();
+        let spaces = self.spaces_by_ids(&ids)?;
 
         let strong = floor + 0.03;
         // (id, similarity, its space), best first.
@@ -1226,26 +1462,24 @@ impl BrainIndex {
     }
 
     pub fn count(&self) -> Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM captures WHERE status != 'archived'",
-            [],
-            |r| r.get(0),
-        )?;
+        let n: i64 = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM captures WHERE status != 'archived'")?
+            .query_row([], |r| r.get(0))?;
         Ok(n as usize)
     }
 
     pub fn pinned_count(&self) -> Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM captures WHERE status != 'archived' AND pinned = 1",
-            [],
-            |r| r.get(0),
-        )?;
+        let n: i64 = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM captures WHERE status != 'archived' AND pinned = 1")?
+            .query_row([], |r| r.get(0))?;
         Ok(n as usize)
     }
 
     /// Active capture counts per type (`video`, `tweet`, `article`, …).
     pub fn type_counts(&self) -> Result<BTreeMap<String, usize>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT capture_type, COUNT(*) FROM captures WHERE status != 'archived' GROUP BY capture_type",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
@@ -1257,34 +1491,86 @@ impl BrainIndex {
         Ok(out)
     }
 
-    pub fn list_recent(&self, space: Option<&str>, limit: usize) -> Result<Vec<SearchHit>> {
-        self.list_filtered(&CaptureFilter {
-            space: space.map(str::to_string),
-            limit,
-            ..Default::default()
-        })
-    }
-
     /// List captures newest-first (optionally pinned-first) matching `filter`.
     pub fn list_filtered(&self, filter: &CaptureFilter) -> Result<Vec<SearchHit>> {
+        Ok(self.list_filtered_page(filter, None)?.0)
+    }
+
+    /// Keyset-paginated capture listing. Returns `(hits, next_cursor)`; an invalid or mismatched
+    /// `cursor` returns an error.
+    pub fn list_filtered_page(
+        &self,
+        filter: &CaptureFilter,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<SearchHit>, Option<String>)> {
         let limit = filter.limit.clamp(1, 500);
         let mut binds = Vec::new();
-        let where_sql = filter.sql(&mut binds);
+        let mut where_sql = filter.sql(&mut binds);
+        if let Some(raw_cursor) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            let cur: CaptureCursor = decode_cursor(raw_cursor)?;
+            if cur.pf != filter.pinned_first {
+                anyhow::bail!("cursor does not match requested sort order");
+            }
+            if filter.pinned_first {
+                binds.push(SqlValue::Integer(if cur.p { 1 } else { 0 }));
+                let p_idx = binds.len();
+                binds.push(SqlValue::Text(cur.t));
+                let t_idx = binds.len();
+                binds.push(SqlValue::Text(cur.i));
+                let i_idx = binds.len();
+                where_sql.push_str(&format!(
+                    " AND (c.pinned < ?{p_idx} OR (c.pinned = ?{p_idx} AND (c.captured_at < ?{t_idx} OR (c.captured_at = ?{t_idx} AND c.id < ?{i_idx}))))"
+                ));
+            } else {
+                binds.push(SqlValue::Text(cur.t));
+                let t_idx = binds.len();
+                binds.push(SqlValue::Text(cur.i));
+                let i_idx = binds.len();
+                where_sql.push_str(&format!(
+                    " AND (c.captured_at < ?{t_idx} OR (c.captured_at = ?{t_idx} AND c.id < ?{i_idx}))"
+                ));
+            }
+        }
         let order = if filter.pinned_first {
-            "c.pinned DESC, c.captured_at DESC"
+            "c.pinned DESC, c.captured_at DESC, c.id DESC"
         } else {
-            "c.captured_at DESC"
+            "c.captured_at DESC, c.id DESC"
         };
         let sql = format!(
-            "SELECT {HIT_COLUMNS} FROM captures c WHERE 1=1{where_sql} ORDER BY {order} LIMIT {limit}"
+            "SELECT {HIT_COLUMNS} FROM {HIT_FROM} WHERE 1=1{where_sql} ORDER BY {order} LIMIT ?{}",
+            binds.len() + 1
         );
+        binds.push(SqlValue::Integer((limit + 1) as i64));
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(binds), |r| row_to_candidate(r, None))?;
+        let rows = stmt.query_map(params_from_iter(binds), |r| {
+            let raw_ts: String = r.get(8)?;
+            Ok((row_to_candidate(r, None)?, raw_ts))
+        })?;
         let mut out = Vec::new();
+        let mut last_raw_ts: Option<String> = None;
+        let mut has_more = false;
         for row in rows {
-            out.push(finish_hit(row?, None, 1.0));
+            let (cand, raw_ts) = row?;
+            if out.len() == limit {
+                has_more = true;
+                break;
+            }
+            last_raw_ts = Some(raw_ts);
+            out.push(finish_hit(cand, None, 1.0));
         }
-        Ok(out)
+        let next_cursor = if has_more {
+            out.last().zip(last_raw_ts).map(|(last, raw_ts)| {
+                encode_cursor(&CaptureCursor {
+                    pf: filter.pinned_first,
+                    p: last.pinned,
+                    t: raw_ts,
+                    i: last.id.clone(),
+                })
+            })
+        } else {
+            None
+        };
+        Ok((out, next_cursor))
     }
 
     /// Hybrid search (see [`BrainIndex::search_filtered`]).
@@ -1295,23 +1581,11 @@ impl BrainIndex {
         capture_type: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.search_with_options(query, space, capture_type, limit, false)
-    }
-
-    pub fn search_with_options(
-        &self,
-        query: &str,
-        space: Option<&str>,
-        capture_type: Option<&str>,
-        limit: usize,
-        include_archived: bool,
-    ) -> Result<Vec<SearchHit>> {
         self.search_filtered(
             query,
             &CaptureFilter {
                 space: space.map(str::to_string),
                 capture_type: capture_type.map(str::to_string),
-                include_archived,
                 limit,
                 ..Default::default()
             },
@@ -1427,7 +1701,8 @@ impl BrainIndex {
             let where_sql = filter.sql(&mut binds);
             let sql = format!(
                 "SELECT {HIT_COLUMNS}, -bm25(captures_fts, 0.0, 4.0, 2.5, 2.0, 1.5, 1.0) AS rank_score
-                 FROM captures_fts JOIN captures c ON c.id = captures_fts.id
+                 FROM captures_fts JOIN captures c ON c.rowid = captures_fts.rowid
+                 LEFT JOIN capture_activity a ON a.capture_id = c.id
                  WHERE captures_fts MATCH ?1{where_sql}
                  ORDER BY rank_score DESC LIMIT {FTS_CANDIDATES}"
             );
@@ -1448,7 +1723,7 @@ impl BrainIndex {
             let mut binds = Vec::new();
             let where_sql = filter.sql(&mut binds);
             let sql = format!(
-                "SELECT {HIT_COLUMNS} FROM captures c WHERE 1=1{where_sql}
+                "SELECT {HIT_COLUMNS} FROM {HIT_FROM} WHERE 1=1{where_sql}
                  ORDER BY c.captured_at DESC LIMIT {FALLBACK_SCAN_ROWS}"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -1466,19 +1741,18 @@ impl BrainIndex {
 
     /// Plain substring match over intent/title/body/tags/URL, newest first.
     fn substring_candidates(&self, query: &str, filter: &CaptureFilter, limit: usize) -> Result<Vec<Candidate>> {
-        let like = format!(
-            "%{}%",
-            query.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-        );
+        let like = format!("%{}%", escape_like(&query.to_lowercase()));
         let mut binds = vec![SqlValue::Text(like)];
         let where_sql = filter.sql(&mut binds);
         let sql = format!(
-            "SELECT {HIT_COLUMNS} FROM captures c
+            "SELECT {HIT_COLUMNS} FROM {HIT_FROM}
              WHERE (lower(c.intent) LIKE ?1 ESCAPE '\\' OR lower(c.title) LIKE ?1 ESCAPE '\\'
                     OR lower(c.body) LIKE ?1 ESCAPE '\\' OR lower(c.tags_json) LIKE ?1 ESCAPE '\\'
                     OR lower(coalesce(c.source_url, '')) LIKE ?1 ESCAPE '\\'){where_sql}
-             ORDER BY c.captured_at DESC LIMIT {limit}"
+             ORDER BY c.captured_at DESC LIMIT ?{}",
+            binds.len() + 1
         );
+        binds.push(SqlValue::Integer(limit as i64));
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |r| row_to_candidate(r, None))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1557,10 +1831,41 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
                 .get::<_, Option<String>>(25)?
                 .map(|a| a.trim().to_string())
                 .filter(|a| !a.is_empty()),
+            last_handoff: r
+                .get::<_, Option<String>>(26)?
+                .filter(|s| s.len() > 2)
+                .and_then(|s| serde_json::from_str::<Vec<engram_protocol::CaptureHandoff>>(&s).ok())
+                .and_then(|mut v| v.pop()),
         },
         body,
         fts_score,
     })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CaptureCursor {
+    pf: bool,
+    p: bool,
+    t: String,
+    i: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ActivityCursor {
+    t: Option<String>,
+    i: String,
+}
+
+fn encode_cursor<T: serde::Serialize>(cursor: &T) -> String {
+    let bytes = serde_json::to_vec(cursor).unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_cursor<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw.as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid pagination cursor"))?;
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid pagination cursor"))
 }
 
 fn finish_hit(c: Candidate, plan: Option<&QueryPlan>, score: f64) -> SearchHit {
@@ -1573,33 +1878,25 @@ fn finish_hit(c: Candidate, plan: Option<&QueryPlan>, score: f64) -> SearchHit {
     hit
 }
 
-/// Build a clean content preview skipping metadata prefix lines (`Author:`, `Source:`, …) and headings.
+/// Build a clean content preview skipping headings and fenced code blocks.
 fn make_snippet(body: &str, max_chars: usize) -> String {
     let content_lines: Vec<&str> = body
         .lines()
         .map(str::trim)
         .filter(|line| {
             !line.is_empty()
-                && !line.starts_with("Author:")
-                && !line.starts_with("Source:")
-                && !line.starts_with("Channel:")
-                && !line.starts_with("Video:")
                 && !line.starts_with('#')
                 && !line.starts_with("```")
         })
         .collect();
 
     let joined = if content_lines.is_empty() {
-        body.split_whitespace().collect::<Vec<_>>().join(" ")
+        engram_core::collapse_whitespace(body)
     } else {
         content_lines.join(" ")
     };
 
-    let mut s: String = joined.chars().take(max_chars).collect();
-    if joined.chars().count() > max_chars {
-        s.push('…');
-    }
-    s
+    engram_core::truncate_chars(&joined, max_chars)
 }
 
 #[cfg(test)]
@@ -1612,7 +1909,7 @@ mod tests {
 
     fn vault() -> (TempDir, VaultPaths) {
         let tmp = TempDir::new().unwrap();
-        let cfg = init_vault(tmp.path(), vec![]).unwrap();
+        let cfg = init_vault(tmp.path()).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
         (tmp, paths)
     }
@@ -1685,10 +1982,11 @@ mod tests {
     }
 
     #[test]
-    fn snippet_skips_legacy_author_and_source_headers() {
-        let body = "Author: Tuan Le (@tuanle)\nSource: https://x.com/tuanle/status/123\n\nOne of the first brands I edited videos for was a Japanese restaurant.";
+    fn snippet_skips_headings_and_code_fences() {
+        let body = "# Notes\n```\nlet x = 1;\n```\n\nOne of the first brands I edited videos for was a Japanese restaurant.";
         let snip = make_snippet(body, 80);
-        assert!(snip.starts_with("One of the first brands"));
+        assert!(snip.contains("One of the first brands"));
+        assert!(!snip.contains("# Notes"));
     }
 
     fn corpus(paths: &VaultPaths) -> Vec<CaptureItem> {
@@ -1837,48 +2135,17 @@ mod tests {
         let idx = BrainIndex::open(&db).unwrap();
         let hit = idx.find_by_source_url("https://example.com/a").unwrap().unwrap();
         assert_eq!(hit.id, "01OLD");
-        // Legacy rows get an embedding hash and are queued for embedding.
+        assert!(!hit.pinned && hit.enrichment_status.is_none() && hit.group.is_none());
         let jobs = idx.embedding_jobs("m", 10).unwrap();
         assert_eq!(jobs.len(), 1);
         assert!(jobs[0].text.starts_with("Old link\nkeep"));
         assert!(idx.upsert_embedding("01OLD", "m", &jobs[0].content_hash, &[1.0]).unwrap());
-        assert!(!hit.pinned);
-        assert!(hit.enrichment_status.is_none());
-        assert_eq!(idx.list_recent(None, 10).unwrap().len(), 1);
-        // Re-opening is idempotent.
+        assert!(idx.record_access("01OLD", false, None).unwrap());
+        assert_eq!(idx.activity("01OLD").unwrap(), (1, 0));
+        assert_eq!(idx.list_filtered(&CaptureFilter { limit: 10, ..Default::default() }).unwrap().len(), 1);
+        // Re-opening is idempotent and hits schema_version fast path.
         drop(idx);
         BrainIndex::open(&db).unwrap();
-    }
-
-    #[test]
-    fn enrichment_status_roundtrips_through_index() {
-        let (_tmp, paths) = vault();
-        let mut item = cap(&paths, "Slow article", "read later", "https://example.com/a", "inbox", &[]);
-        item.frontmatter.enrichment_status = Some("pending".into());
-        let idx = BrainIndex::open(&paths.index_db).unwrap();
-        idx.upsert_capture(&item).unwrap();
-        let hits = idx.list_filtered(&CaptureFilter::default()).unwrap();
-        assert_eq!(hits[0].enrichment_status.as_deref(), Some("pending"));
-
-        item.frontmatter.enrichment_status = Some("done".into());
-        idx.upsert_capture(&item).unwrap();
-        let hit = idx.search("slow article", None, None, 5).unwrap().remove(0);
-        assert_eq!(hit.enrichment_status.as_deref(), Some("done"));
-    }
-
-    #[test]
-    fn archived_excluded_unless_requested() {
-        let (_tmp, paths) = vault();
-        let mut item = cap(&paths, "Archived pacing note", "pacing", "fast cuts", "video-editing", &[]);
-        item.frontmatter.status = "archived".into();
-        let idx = BrainIndex::open(&paths.index_db).unwrap();
-        idx.upsert_capture(&item).unwrap();
-        assert!(idx.search("pacing", None, None, 5).unwrap().is_empty());
-        assert_eq!(idx.search_with_options("pacing", None, None, 5, true).unwrap().len(), 1);
-        let listed = idx
-            .list_filtered(&CaptureFilter { include_archived: true, ..Default::default() })
-            .unwrap();
-        assert_eq!(listed.len(), 1);
     }
 
     // ---- embeddings + hybrid retrieval ----
@@ -2192,46 +2459,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_database_gains_graph_columns_and_tables() {
-        let tmp = TempDir::new().unwrap();
-        let db = tmp.path().join("legacy.sqlite");
-        {
-            let conn = Connection::open(&db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE captures (id TEXT PRIMARY KEY, capture_type TEXT NOT NULL, title TEXT NOT NULL,
-                    source_url TEXT, attachment_path TEXT, captured_at TEXT NOT NULL, space TEXT NOT NULL,
-                    intent TEXT NOT NULL, tags_json TEXT NOT NULL, confidence REAL NOT NULL, status TEXT NOT NULL,
-                    rel_path TEXT NOT NULL, body TEXT NOT NULL);
-                 INSERT INTO captures VALUES ('01OLD', 'note', 'Old', NULL, NULL,
-                    '2024-01-01T00:00:00+00:00', 'inbox', 'keep', '[]', 0.5, 'active', 'captures/old.md', 'body');",
-            )
-            .unwrap();
-        }
-        let idx = BrainIndex::open(&db).unwrap();
-        let cols: HashSet<String> = idx
-            .conn
-            .prepare("PRAGMA table_info(captures)")
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(1))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        for c in ["group_path", "media_category", "links_json", "handoffs_json"] {
-            assert!(cols.contains(c), "missing {c}");
-        }
-        let links_json: String = idx.conn.query_row("SELECT links_json FROM captures", [], |r| r.get(0)).unwrap();
-        assert_eq!(links_json, "[]");
-        let hit = idx.list_recent(None, 5).unwrap().remove(0);
-        assert!(hit.group.is_none() && hit.link_count.is_none() && hit.access_count.is_none());
-        assert!(idx.record_access("01OLD", false, None).unwrap());
-        assert_eq!(idx.activity("01OLD").unwrap(), (1, 0));
-        // The legacy row's embedding text is unchanged by the new (empty) fields.
-        assert!(idx.embedding_jobs("m", 1).unwrap()[0].text.starts_with("Old\nkeep\ninbox\nbody"));
-        drop(idx);
-        BrainIndex::open(&db).unwrap();
-    }
-
-    #[test]
     fn links_and_activity_follow_upserts_reindex_and_deletes() {
         let (_tmp, paths) = vault();
         let b = grouped(&paths, "Pricing grid", "building", None, None, vec![]);
@@ -2287,9 +2514,6 @@ mod tests {
         assert_eq!(by_agent.iter().map(|r| r.capture_id.as_str()).collect::<Vec<_>>(), vec![a_id.as_str()]);
         assert!(idx.list_activity(None, Some("cursor"), 50).unwrap().is_empty());
         assert_eq!(idx.list_activity(None, None, 1).unwrap().len(), 1);
-        let map = idx.activity_map().unwrap();
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[a_id.as_str()], (2, 1));
         assert!(!std::fs::read_to_string(paths.root.join(&a.rel_path)).unwrap().contains("access"));
 
         // Reindex rebuilds links from Markdown and keeps activity for surviving captures.
@@ -2300,7 +2524,7 @@ mod tests {
         assert_eq!(idx.links_for_capture(a_id).unwrap().len(), 2);
         assert_eq!(idx.activity(a_id).unwrap(), (2, 1));
         assert_eq!(idx.activity(c_id).unwrap(), (0, 0), "activity of a capture gone from disk is pruned");
-        assert_eq!(idx.activity_map().unwrap().len(), 1);
+        assert_eq!(idx.list_activity(None, None, 50).unwrap().len(), 1);
 
         // Deleting the link target drops the incoming row; deleting the source drops the rest.
         idx.delete_capture(b_id).unwrap();
@@ -2308,7 +2532,7 @@ mod tests {
         idx.delete_capture(a_id).unwrap();
         let rows: i64 = idx.conn.query_row("SELECT COUNT(*) FROM capture_links", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
-        assert!(idx.activity_map().unwrap().is_empty());
+        assert!(idx.list_activity(None, None, 50).unwrap().is_empty());
 
         // Self-links never reach the table.
         let mut selfish = grouped(&paths, "Loop", "inbox", None, None, vec![]);

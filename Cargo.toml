@@ -9,6 +9,7 @@ members = [
     "crates/mcp",
     "crates/agent-bridge",
     "crates/server",
+    "crates/daemon",
     "crates/cli",
 ]
 
@@ -26,6 +27,7 @@ engram-index = { path = "crates/index" }
 engram-sync = { path = "crates/sync" }
 engram-mcp = { path = "crates/mcp" }
 engram-agent-bridge = { path = "crates/agent-bridge" }
+engram-daemon = { path = "crates/daemon" }
 
 anyhow = "1"
 thiserror = "2"
@@ -50,11 +52,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 axum = { version = "0.8", features = ["macros"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
-notify = "7"
 notify-debouncer-mini = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

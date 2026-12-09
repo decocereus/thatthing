@@ -5,11 +5,63 @@ use engram_protocol::{
     PullChangesResponse, PushCommitRequest, PushCommitResponse, RegisterDeviceRequest,
     RegisterDeviceResponse, SyncEntryMeta,
 };
-use rusqlite::{params, Connection, OptionalExtension};
-use sqlx::{PgPool, Row};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use sqlx::{postgres::PgRow, PgPool, Row};
 use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
+
+fn map_sqlite_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncEntryMeta> {
+    let updated_raw: String = r.get(8)?;
+    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    Ok(SyncEntryMeta {
+        rel_path: r.get(0)?,
+        rev: r.get(1)?,
+        blob_key: r.get(2)?,
+        ciphertext_hash: r.get(3)?,
+        plaintext_hash: r.get(4)?,
+        size_bytes: r.get::<_, i64>(5)? as u64,
+        deleted: r.get::<_, i64>(6)? != 0,
+        device_id: r.get(7)?,
+        updated_at,
+    })
+}
+
+fn map_pg_entry(r: &PgRow) -> SyncEntryMeta {
+    SyncEntryMeta {
+        rel_path: r.get("rel_path"),
+        rev: r.get("rev"),
+        blob_key: r.get("blob_key"),
+        ciphertext_hash: r.get("ciphertext_hash"),
+        plaintext_hash: r.get("plaintext_hash"),
+        size_bytes: r.get::<i64, _>("size_bytes") as u64,
+        deleted: r.get("deleted"),
+        device_id: r.get("device_id"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn is_commit_conflict(server_entry: &SyncEntryMeta, req: &PushCommitRequest) -> bool {
+    server_entry.rev != req.base_rev && server_entry.plaintext_hash != req.plaintext_hash
+}
+
+fn committed_meta(req: PushCommitRequest, rev: i64, updated_at: DateTime<Utc>) -> PushCommitResponse {
+    PushCommitResponse::Committed {
+        entry: SyncEntryMeta {
+            rel_path: req.rel_path,
+            rev,
+            blob_key: req.blob_key,
+            ciphertext_hash: req.ciphertext_hash,
+            plaintext_hash: req.plaintext_hash,
+            size_bytes: req.size_bytes,
+            deleted: req.deleted,
+            device_id: req.device_id,
+            updated_at,
+        },
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AuthContext {
@@ -45,6 +97,8 @@ impl SqliteMetadataStore {
         let conn = Connection::open(path.as_ref())
             .with_context(|| format!("failed to open server db {}", path.as_ref().display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS vaults (
@@ -142,8 +196,9 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn pull_changes(&self, vault_id: &str, since_rev: i64) -> Result<PullChangesResponse> {
-        let conn = self.conn.lock().unwrap();
-        let latest_rev: i64 = conn
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let latest_rev: i64 = tx
             .query_row(
                 "SELECT latest_rev FROM vaults WHERE vault_id = ?1",
                 params![vault_id],
@@ -152,31 +207,15 @@ impl MetadataStore for SqliteMetadataStore {
             .optional()?
             .unwrap_or(0);
 
-        let mut stmt = conn.prepare(
-            "SELECT rel_path, rev, blob_key, ciphertext_hash, plaintext_hash, size_bytes, deleted, device_id, updated_at
-             FROM entries WHERE vault_id = ?1 AND rev > ?2 ORDER BY rev ASC",
-        )?;
-        let rows = stmt.query_map(params![vault_id, since_rev], |r| {
-            let updated_raw: String = r.get(8)?;
-            let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            Ok(SyncEntryMeta {
-                rel_path: r.get(0)?,
-                rev: r.get(1)?,
-                blob_key: r.get(2)?,
-                ciphertext_hash: r.get(3)?,
-                plaintext_hash: r.get(4)?,
-                size_bytes: r.get::<_, i64>(5)? as u64,
-                deleted: r.get::<_, i64>(6)? != 0,
-                device_id: r.get(7)?,
-                updated_at,
-            })
-        })?;
-        let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row?);
-        }
+        let entries = {
+            let mut stmt = tx.prepare(
+                "SELECT rel_path, rev, blob_key, ciphertext_hash, plaintext_hash, size_bytes, deleted, device_id, updated_at
+                 FROM entries WHERE vault_id = ?1 AND rev > ?2 ORDER BY rev ASC",
+            )?;
+            stmt.query_map(params![vault_id, since_rev], map_sqlite_entry)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
 
         Ok(PullChangesResponse {
             latest_rev,
@@ -190,36 +229,19 @@ impl MetadataStore for SqliteMetadataStore {
         req: PushCommitRequest,
     ) -> Result<PushCommitResponse> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing: Option<SyncEntryMeta> = tx
             .query_row(
                 "SELECT rel_path, rev, blob_key, ciphertext_hash, plaintext_hash, size_bytes, deleted, device_id, updated_at
                  FROM entries WHERE vault_id = ?1 AND rel_path = ?2",
                 params![vault_id, req.rel_path],
-                |r| {
-                    let updated_raw: String = r.get(8)?;
-                    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now());
-                    Ok(SyncEntryMeta {
-                        rel_path: r.get(0)?,
-                        rev: r.get(1)?,
-                        blob_key: r.get(2)?,
-                        ciphertext_hash: r.get(3)?,
-                        plaintext_hash: r.get(4)?,
-                        size_bytes: r.get::<_, i64>(5)? as u64,
-                        deleted: r.get::<_, i64>(6)? != 0,
-                        device_id: r.get(7)?,
-                        updated_at,
-                    })
-                },
+                map_sqlite_entry,
             )
             .optional()?;
 
         if let Some(server_entry) = existing {
-            if server_entry.rev != req.base_rev && server_entry.plaintext_hash != req.plaintext_hash
-            {
+            if is_commit_conflict(&server_entry, &req) {
                 return Ok(PushCommitResponse::Conflict { server_entry });
             }
         }
@@ -267,19 +289,7 @@ impl MetadataStore for SqliteMetadataStore {
         )?;
         tx.commit()?;
 
-        Ok(PushCommitResponse::Committed {
-            entry: SyncEntryMeta {
-                rel_path: req.rel_path,
-                rev: new_rev,
-                blob_key: req.blob_key,
-                ciphertext_hash: req.ciphertext_hash,
-                plaintext_hash: req.plaintext_hash,
-                size_bytes: req.size_bytes,
-                deleted: req.deleted,
-                device_id: req.device_id,
-                updated_at,
-            },
-        })
+        Ok(committed_meta(req, new_rev, updated_at))
     }
 }
 
@@ -413,20 +423,7 @@ impl MetadataStore for PostgresMetadataStore {
 
         tx.commit().await?;
 
-        let entries = rows
-            .into_iter()
-            .map(|r| SyncEntryMeta {
-                rel_path: r.get("rel_path"),
-                rev: r.get("rev"),
-                blob_key: r.get("blob_key"),
-                ciphertext_hash: r.get("ciphertext_hash"),
-                plaintext_hash: r.get("plaintext_hash"),
-                size_bytes: r.get::<i64, _>("size_bytes") as u64,
-                deleted: r.get("deleted"),
-                device_id: r.get("device_id"),
-                updated_at: r.get("updated_at"),
-            })
-            .collect();
+        let entries = rows.iter().map(map_pg_entry).collect();
 
         Ok(PullChangesResponse {
             latest_rev,
@@ -459,19 +456,8 @@ impl MetadataStore for PostgresMetadataStore {
         .await?;
 
         if let Some(r) = existing {
-            let server_entry = SyncEntryMeta {
-                rel_path: r.get("rel_path"),
-                rev: r.get("rev"),
-                blob_key: r.get("blob_key"),
-                ciphertext_hash: r.get("ciphertext_hash"),
-                plaintext_hash: r.get("plaintext_hash"),
-                size_bytes: r.get::<i64, _>("size_bytes") as u64,
-                deleted: r.get("deleted"),
-                device_id: r.get("device_id"),
-                updated_at: r.get("updated_at"),
-            };
-            if server_entry.rev != req.base_rev && server_entry.plaintext_hash != req.plaintext_hash
-            {
+            let server_entry = map_pg_entry(&r);
+            if is_commit_conflict(&server_entry, &req) {
                 tx.rollback().await?;
                 return Ok(PushCommitResponse::Conflict { server_entry });
             }
@@ -517,18 +503,6 @@ impl MetadataStore for PostgresMetadataStore {
 
         tx.commit().await?;
 
-        Ok(PushCommitResponse::Committed {
-            entry: SyncEntryMeta {
-                rel_path: req.rel_path,
-                rev: new_rev,
-                blob_key: req.blob_key,
-                ciphertext_hash: req.ciphertext_hash,
-                plaintext_hash: req.plaintext_hash,
-                size_bytes: req.size_bytes,
-                deleted: req.deleted,
-                device_id: req.device_id,
-                updated_at,
-            },
-        })
+        Ok(committed_meta(req, new_rev, updated_at))
     }
 }

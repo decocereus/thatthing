@@ -6,6 +6,7 @@ import Foundation
 enum Diagnostics {
     static let maxLogBytes: UInt64 = 2 * 1024 * 1024
     private static let queue = DispatchQueue(label: "ai.engram.diagnostics", qos: .utility)
+    private static let isoFormatter = ISO8601DateFormatter()
 
     static var logDirectory: URL {
         if let override = ProcessInfo.processInfo.environment["ENGRAM_LOG_DIR"]?
@@ -17,9 +18,6 @@ enum Diagnostics {
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Engram", isDirectory: true)
     }
-
-    static var daemonLogURL: URL { logDirectory.appendingPathComponent("daemon.log") }
-    static var appLogURL: URL { logDirectory.appendingPathComponent("app.jsonl") }
 
     /// Streams a managed daemon's stdout/stderr through a `Pipe` into `daemon.log`, rotating
     /// mid-stream whenever `daemon.log` would exceed `limit`.
@@ -64,9 +62,8 @@ enum Diagnostics {
     /// Appends one structured JSONL event to `app.jsonl`. Safe from any thread; never blocks UI.
     static func log(_ event: String, level: String = "info", fields: [String: String] = [:], in directory: URL? = nil) {
         let dir = directory ?? logDirectory
-        let ts = ISO8601DateFormatter().string(from: Date())
+        let now = Date()
         var payload: [String: String] = [
-            "ts": ts,
             "level": level,
             "event": event,
         ]
@@ -74,7 +71,9 @@ enum Diagnostics {
             payload[k] = String(v.prefix(300))
         }
         queue.async {
-            writeJSONLine(payload, to: dir.appendingPathComponent("app.jsonl"), dir: dir)
+            var line = payload
+            line["ts"] = isoFormatter.string(from: now)
+            writeJSONLine(line, to: dir.appendingPathComponent("app.jsonl"), dir: dir)
         }
     }
 
