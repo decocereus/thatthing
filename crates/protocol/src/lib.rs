@@ -584,6 +584,16 @@ pub struct CaptureItem {
     pub rel_path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceAnchor {
+    pub line: u32,
+    pub end_line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub id: String,
@@ -635,6 +645,8 @@ pub struct SearchHit {
     pub last_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_handoff: Option<CaptureHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_anchor: Option<SourceAnchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +672,11 @@ pub struct SpaceCount {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureRequest {
+    /// Stable identity of an offline iOS share. Retries must never replace a user's edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_created_at: Option<DateTime<Utc>>,
     pub content: String,
     pub intent: String,
     #[serde(default)]
@@ -913,6 +930,8 @@ pub struct DaemonStatus {
     pub device_id: String,
     pub device_name: String,
     pub capture_count: usize,
+    #[serde(default)]
+    pub revisited_count: usize,
     pub space_counts: Vec<SpaceCount>,
     pub sync: SyncStatusSummary,
     #[serde(default)]
@@ -1014,15 +1033,49 @@ pub struct HarnessStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AskRequest {
     pub query: String,
+    /// A passage explicitly submitted from the floating panel. Restricts retrieval to capture_ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
     #[serde(default)]
     pub harness: Option<String>,
     #[serde(default)]
     pub space: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Ground the answer on these captures (ids or unique prefixes) instead of a search.
+    /// Ground the answer on exactly these captures (ids or unique prefixes) instead of a search.
     #[serde(default)]
     pub capture_ids: Option<Vec<String>>,
+    /// With `capture_ids`, also add captures linked one hop from them, within `space` and `limit`.
+    #[serde(default)]
+    pub include_related: bool,
+    /// Earlier turns of this conversation, oldest first. Only the last [`ASK_HISTORY_TURNS`] are used.
+    #[serde(default)]
+    pub history: Vec<AskTurn>,
+}
+
+pub const ASK_HISTORY_TURNS: usize = 3;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskTurn {
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub answer: String,
+}
+
+impl AskRequest {
+    /// The last [`ASK_HISTORY_TURNS`] non-empty turns, oldest first.
+    pub fn recent_history(&self) -> Vec<&AskTurn> {
+        let mut turns: Vec<&AskTurn> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|t| !t.question.trim().is_empty() || !t.answer.trim().is_empty())
+            .take(ASK_HISTORY_TURNS)
+            .collect();
+        turns.reverse();
+        turns
+    }
 }
 
 /// One server-sent event of `POST /api/ask`. The SSE event name equals `type`.
@@ -1557,5 +1610,37 @@ mod tests {
         assert_eq!(patch.capture_type.as_deref(), Some("article"));
         assert_eq!(patch.links.as_ref().unwrap().len(), 2);
         assert_eq!(patch.links_mode, Some(LinksMode::Merge));
+    }
+
+    #[test]
+    fn ask_request_defaults_and_keeps_the_last_history_turns() {
+        let bare: AskRequest = serde_json::from_str(r#"{"query":"q"}"#).unwrap();
+        assert!(!bare.include_related);
+        assert!(bare.history.is_empty() && bare.recent_history().is_empty());
+
+        let req: AskRequest = serde_json::from_value(serde_json::json!({
+            "query": "which of those?",
+            "include_related": true,
+            "history": [
+                {"question": "q1", "answer": "a1"},
+                {"question": "q2", "answer": "a2"},
+                {"question": "  ", "answer": ""},
+                {"question": "q3"},
+                {"question": "q4", "answer": "a4"}
+            ]
+        }))
+        .unwrap();
+        assert!(req.include_related);
+        let kept: Vec<&str> = req
+            .recent_history()
+            .iter()
+            .map(|t| t.question.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            ["q2", "q3", "q4"],
+            "blank turns skipped, oldest first"
+        );
+        assert_eq!(req.recent_history()[1].answer, "");
     }
 }

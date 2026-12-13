@@ -216,7 +216,7 @@ impl AcpConnection {
             json!({
                 "protocolVersion": ACP_PROTOCOL_VERSION,
                 "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
-                "clientInfo": { "name": "engram", "version": env!("CARGO_PKG_VERSION") },
+                "clientInfo": { "name": "thatthing", "version": env!("CARGO_PKG_VERSION") },
             }),
             None,
         )
@@ -262,10 +262,10 @@ const READ_ONLY_ENGRAM_TOOLS: &[&str] = &[
 fn is_read_only_engram_tool_name(raw: &str, require_prefix: bool) -> bool {
     let candidate = raw.trim().to_ascii_lowercase();
     let prefixed = candidate
-        .strip_prefix("mcp__engram__")
-        .or_else(|| candidate.strip_prefix("engram:"))
-        .or_else(|| candidate.strip_prefix("engram/"))
-        .or_else(|| candidate.strip_prefix("engram."));
+        .strip_prefix("mcp__thatthing__")
+        .or_else(|| candidate.strip_prefix("thatthing:"))
+        .or_else(|| candidate.strip_prefix("thatthing/"))
+        .or_else(|| candidate.strip_prefix("thatthing."));
     let stripped = match (prefixed, require_prefix) {
         (Some(s), _) => s,
         (None, true) => return false,
@@ -290,7 +290,7 @@ fn is_read_only_engram_tool(tool: &Value) -> bool {
 
 fn agent_request_reply(method: &str, params: &Value) -> Result<Value, (i64, String)> {
     if method != "session/request_permission" {
-        return Err((-32601, format!("{method} is not supported by Engram")));
+        return Err((-32601, format!("{method} is not supported by That Thing")));
     }
     let tool = &params["toolCall"];
     let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -415,7 +415,9 @@ pub async fn run_acp_prompt(
                     .iter()
                     .map(|t| json!({ "name": "Authorization", "value": format!("Bearer {t}") }))
                     .collect();
-                vec![json!({ "type": "http", "name": "engram", "url": ep.url, "headers": headers })]
+                vec![
+                    json!({ "type": "http", "name": "thatthing", "url": ep.url, "headers": headers }),
+                ]
             }
             None => Vec::new(),
         };
@@ -498,7 +500,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(think["outcome"]["optionId"], "a1");
-        let spoofed = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","name":"bash","title":"mcp__engram__brain_search"},"options":opts})).unwrap();
+        let spoofed = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","name":"bash","title":"mcp__thatthing__brain_search"},"options":opts})).unwrap();
         assert_eq!(
             spoofed["outcome"]["optionId"], "r1",
             "title must not override explicit tool name"
@@ -509,19 +511,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(edit["outcome"]["optionId"], "r1");
-        let brain = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_search"},"options":opts})).unwrap();
+        let brain = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__thatthing__brain_search"},"options":opts})).unwrap();
         assert_eq!(brain["outcome"]["optionId"], "a1");
-        let profile_get = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_profile_get"},"options":opts})).unwrap();
+        let profile_get = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__thatthing__brain_profile_get"},"options":opts})).unwrap();
         assert_eq!(profile_get["outcome"]["optionId"], "a1");
-        let profile_upd = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_profile_update"},"options":opts})).unwrap();
+        let profile_upd = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__thatthing__brain_profile_update"},"options":opts})).unwrap();
         assert_eq!(
             profile_upd["outcome"]["optionId"], "r1",
             "brain_profile_update must be rejected in Ask"
         );
-        let brain_delete = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__engram__brain_delete"},"options":opts})).unwrap();
+        let brain_delete = agent_request_reply("session/request_permission", &json!({"toolCall":{"kind":"other","title":"mcp__thatthing__brain_delete"},"options":opts})).unwrap();
         assert_eq!(
             brain_delete["outcome"]["optionId"], "r1",
-            "mutating Engram MCP tools must be rejected"
+            "mutating That Thing MCP tools must be rejected"
         );
         let exec_engram = agent_request_reply(
             "session/request_permission",

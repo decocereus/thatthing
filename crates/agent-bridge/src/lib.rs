@@ -29,6 +29,15 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 pub const T3_MCP_URL_ENV: &str = "ENGRAM_T3_MCP_URL";
 pub const SEARCH_PATH_ENV: &str = "ENGRAM_HARNESS_SEARCH_PATH";
 
+/// Which That Thing tools an Ask harness may call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskTools {
+    /// The read-only That Thing MCP tools, when an endpoint is configured.
+    Brain,
+    /// No That Thing MCP endpoint: the answer comes from the prompt's sources alone.
+    None,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
     #[error("unknown harness `{0}`")]
@@ -248,6 +257,19 @@ impl AgentBridge {
         prompt: String,
         tx: mpsc::Sender<AskEvent>,
     ) {
+        self.stream_prompt_with(harness, prompt, AskTools::Brain, tx)
+            .await;
+    }
+
+    /// [`Self::stream_prompt`] with an explicit tool set. [`AskTools::None`] gives the harness no
+    /// That Thing MCP endpoint, so it cannot search beyond the sources in the prompt.
+    pub async fn stream_prompt_with(
+        &self,
+        harness: &HarnessStatus,
+        prompt: String,
+        tools: AskTools,
+        tx: mpsc::Sender<AskEvent>,
+    ) {
         let fail = |f: AskFailure| AskEvent::Error {
             message: f.message,
             auth_required: f.auth_required,
@@ -257,7 +279,7 @@ impl AgentBridge {
                 None
             },
         };
-        let event = match self.invocation(harness, prompt).await {
+        let event = match self.invocation(harness, prompt, tools).await {
             Err(f) => fail(f),
             Ok((inv, backend)) => match backend.run(&inv, &tx).await {
                 Ok(full_text) => AskEvent::Done {
@@ -274,6 +296,7 @@ impl AgentBridge {
         &self,
         harness: &HarnessStatus,
         prompt: String,
+        tools: AskTools,
     ) -> Result<(AskInvocation, Arc<dyn AskBackend>), AskFailure> {
         let backend = self
             .backends
@@ -296,7 +319,10 @@ impl AgentBridge {
             cwd: self.vault_root.clone(),
             path_env: path::child_path_env(&dirs),
             timeout: self.ask_timeout(),
-            mcp: self.mcp.clone(),
+            mcp: match tools {
+                AskTools::Brain => self.mcp.clone(),
+                AskTools::None => None,
+            },
         };
         Ok((inv, backend))
     }

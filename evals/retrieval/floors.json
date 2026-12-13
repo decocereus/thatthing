@@ -1,0 +1,96 @@
+{
+  "modes": {
+    "hybrid-apple": {
+      "classes": {
+        "confusing": {
+          "mrr_min": 0.95,
+          "negative_above_rate_max": 0.05,
+          "top1_min": 0.93,
+          "top5_min": 0.98
+        },
+        "exact": {
+          "mrr_min": 0.95,
+          "top1_min": 0.93,
+          "top5_min": 0.98
+        },
+        "filtered": {
+          "mrr_min": 0.98,
+          "top1_min": 0.98,
+          "top5_min": 0.98
+        },
+        "intent": {
+          "mrr_min": 0.98,
+          "top1_min": 0.98,
+          "top5_min": 0.98
+        },
+        "no_match": {
+          "no_match_fp_rate_max": 0.27
+        },
+        "paraphrase": {
+          "mrr_min": 0.75,
+          "top1_min": 0.68,
+          "top5_min": 0.85
+        },
+        "typo": {
+          "mrr_min": 0.95,
+          "top1_min": 0.95,
+          "top5_min": 0.95
+        }
+      },
+      "overall": {
+        "mrr_min": 0.91,
+        "negative_above_rate_max": 0.05,
+        "no_match_fp_rate_max": 0.27,
+        "top1_min": 0.89,
+        "top5_min": 0.94
+      }
+    },
+    "lexical": {
+      "classes": {
+        "confusing": {
+          "mrr_min": 0.96,
+          "negative_above_rate_max": 0.05,
+          "top1_min": 0.95,
+          "top5_min": 0.98
+        },
+        "exact": {
+          "mrr_min": 0.96,
+          "top1_min": 0.95,
+          "top5_min": 0.98
+        },
+        "filtered": {
+          "mrr_min": 0.98,
+          "top1_min": 0.98,
+          "top5_min": 0.98
+        },
+        "intent": {
+          "mrr_min": 0.98,
+          "top1_min": 0.98,
+          "top5_min": 0.98
+        },
+        "no_match": {
+          "no_match_fp_rate_max": 0.15
+        },
+        "paraphrase": {
+          "mrr_min": 0.67,
+          "top1_min": 0.64,
+          "top5_min": 0.7
+        },
+        "typo": {
+          "mrr_min": 0.95,
+          "top1_min": 0.95,
+          "top5_min": 0.95
+        }
+      },
+      "overall": {
+        "mrr_min": 0.9,
+        "negative_above_rate_max": 0.05,
+        "no_match_fp_rate_max": 0.15,
+        "top1_min": 0.89,
+        "top5_min": 0.91
+      }
+    }
+  },
+  "slack": 0.02,
+  "version": 1
+}

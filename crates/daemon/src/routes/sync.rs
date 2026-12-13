@@ -23,7 +23,7 @@ pub(crate) async fn api_sync(
     let salt = cfg.sync.key_salt_b64.as_deref().ok_or_else(|| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
-            "sync is not configured (run `engram login` first)",
+            "sync is not configured (run `thing login` first)",
         )
     })?;
     let key = if let Some(pass) = req.passphrase.filter(|s| !s.is_empty()) {

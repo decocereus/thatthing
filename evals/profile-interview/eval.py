@@ -295,7 +295,7 @@ def run_live_single_shot(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Evaluate Engram profile interview transcripts."
+        description="Evaluate That Thing profile interview transcripts."
     )
     parser.add_argument(
         "--mode", choices=["fixture", "score", "live"], default="fixture"

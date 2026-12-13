@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "engram-agent-bridge"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "engram-cli"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "engram-core"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "engram-crypto"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "engram-daemon"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "engram-index"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -713,10 +713,11 @@ dependencies = [
 
 [[package]]
 name = "engram-mcp"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "blake3",
+ "chrono",
  "dirs",
  "engram-core",
  "engram-index",
@@ -725,6 +726,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "url",
  "uuid",
@@ -732,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "engram-protocol"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde",
@@ -741,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "engram-server"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -766,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "engram-sync"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -787,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "engram-tunnel"
-version = "0.1.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "axum",

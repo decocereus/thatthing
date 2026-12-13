@@ -5,6 +5,7 @@ pub mod embed;
 pub mod enrich;
 pub mod grouping;
 mod hybrid;
+mod passage;
 pub mod pipeline;
 pub mod pool;
 pub mod sqlite;
@@ -47,5 +48,5 @@ pub use pipeline::{
     update_loaded_capture, validate_capture_patch,
 };
 pub use pool::{BrainPool, BrainReadGuard, BrainWriteGuard};
-pub use sqlite::{BrainIndex, CaptureFilter, PendingEmbedding, SemanticQuery};
+pub use sqlite::{BrainIndex, CaptureFilter, PendingEmbedding, ReindexReport, SemanticQuery};
 pub use vault_store::{PatchError, PatchOutcome, SyncIndexDelta, VaultStore};

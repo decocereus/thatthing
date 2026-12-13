@@ -52,7 +52,7 @@ pub async fn build_state_from_env(
 ) -> anyhow::Result<AppState> {
     let store: Arc<dyn MetadataStore> = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => {
-            tracing::info!("Connecting Engram sync server to Postgres/Neon DATABASE_URL");
+            tracing::info!("Connecting That Thing sync server to Postgres/Neon DATABASE_URL");
             Arc::new(PostgresMetadataStore::connect(&url).await?)
         }
         _ => {

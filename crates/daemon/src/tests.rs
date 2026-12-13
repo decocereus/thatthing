@@ -413,6 +413,42 @@ async fn spaces_add_and_delete_reassigns_to_inbox() {
 }
 
 #[tokio::test]
+async fn recall_finds_an_x_article_by_url_even_with_a_different_saved_title() {
+    let (_tmp, app, _) = test_app();
+    let (_, item) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+        "content":"Companies are now fully bought in", "intent":"Agency pricing",
+        "source_url":"https://twitter.com/author/status/123?s=20", "title":"Old title", "capture_type":"article", "skip_enrich":true
+    }))).await;
+    let (status, _) = send_json(&app, "POST", "/api/capture", Some(serde_json::json!({
+        "content":"> Companies are now fully bought in", "intent":"Separate highlight", "capture_type":"note",
+        "source_url":"https://x.com/author/status/123", "skip_enrich":true
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, hit) = send_json(
+        &app,
+        "POST",
+        "/api/v1/recall/source",
+        Some(serde_json::json!({
+            "url":"https://x.com/author/status/123?t=tracking&s=46"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hit["id"], item["frontmatter"]["id"]);
+    assert_eq!(hit["intent"], "Agency pricing");
+    let (_, other) = send_json(
+        &app,
+        "POST",
+        "/api/v1/recall/source",
+        Some(serde_json::json!({
+            "url":"https://x.com/author/status/124"
+        })),
+    )
+    .await;
+    assert!(other.is_null());
+}
+
+#[tokio::test]
 async fn preview_rejects_non_urls_and_flags_duplicates_offline() {
     let (_tmp, app, _paths) = test_app();
     let (st, _) = send_json(
@@ -1492,7 +1528,13 @@ async fn ask_streams_grounded_sources_then_the_answer() {
     }))
     .await;
 
-    let events = read_ask_stream(&app, serde_json::json!({"query": "cold open hook"})).await;
+    let direct = read_ask_stream(&app, serde_json::json!({"query":"cold open hook"})).await;
+    assert_eq!(direct[0].1["hits"].as_array().unwrap().len(), 1);
+    let events = read_ask_stream(
+        &app,
+        serde_json::json!({"query": "cold open hook", "include_related": true}),
+    )
+    .await;
     let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(kinds, ["sources", "delta", "delta", "done"], "{events:?}");
     let sources = &events[0].1;
@@ -1532,16 +1574,20 @@ async fn ask_streams_grounded_sources_then_the_answer() {
         serde_json::json!({"query": "summarize", "capture_ids": [&pricing[..12], pricing]}),
     )
     .await;
-    let ids: Vec<&str> = events[0].1["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| h["id"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        ids,
+        source_ids(&events),
+        [pricing.as_str()],
+        "deduplicated, exactly the requested captures by default"
+    );
+    let events = read_ask_stream(
+        &app,
+        serde_json::json!({"query": "summarize", "capture_ids": [&pricing], "include_related": true}),
+    )
+    .await;
+    assert_eq!(
+        source_ids(&events),
         [pricing.as_str(), hook.as_str()],
-        "deduplicated, incoming link included"
+        "include_related adds the incoming link"
     );
 
     let (st, _) = send_json(
@@ -1576,6 +1622,165 @@ async fn ask_streams_grounded_sources_then_the_answer() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+fn source_ids(events: &[(String, serde_json::Value)]) -> Vec<String> {
+    assert_eq!(events[0].0, "sources", "{events:?}");
+    events[0].1["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn ask_follow_ups_keep_history_and_stay_scoped() {
+    let bin = TempDir::new().unwrap();
+    mock_claude_cli(bin.path(), bin.path());
+    std::fs::write(bin.path().join("logged_in"), "").unwrap();
+    let (_tmp, app, _paths, _st) = bridge_app(bin.path(), None);
+    let save = |body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let (st, item) = send_json(&app, "POST", "/api/capture", Some(body)).await;
+            assert_eq!(st, StatusCode::OK, "{item}");
+            item["frontmatter"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    let pricing = save(serde_json::json!({
+        "content": "Pricing grid with three tiers", "intent": "pricing", "space": "building", "skip_enrich": true
+    }))
+    .await;
+    let filler =
+        "Later sections cover color grading and audio mixing at length for long form edits. "
+            .repeat(4);
+    let hook = save(serde_json::json!({
+        "content": format!("Cold open hook. {filler}Start on a gimbal push-in."),
+        "intent": "hooks", "space": "video-editing", "skip_enrich": true,
+        "links": [{"target": pricing, "reason": "same pattern"}]
+    }))
+    .await;
+    let teaser = save(serde_json::json!({
+        "content": "Teaser trailer hook: tease the reveal", "intent": "hooks", "space": "video-editing", "skip_enrich": true,
+        "links": [{"target": hook, "reason": "both hooks"}]
+    }))
+    .await;
+    let prompt = || std::fs::read_to_string(bin.path().join("prompt.txt")).unwrap();
+
+    let selection_only = read_ask_stream(
+        &app,
+        serde_json::json!({
+            "query":"pricing", "selection":"Companies are now fully bought in"
+        }),
+    )
+    .await;
+    assert!(source_ids(&selection_only).is_empty());
+    let selected_prompt = prompt();
+    assert!(selected_prompt.contains("Companies are now fully bought in"));
+    assert!(!selected_prompt.contains("brain_get") && !selected_prompt.contains(&pricing));
+
+    let alone = read_ask_stream(&app, serde_json::json!({"query": "which of those?"})).await;
+    assert!(
+        source_ids(&alone).is_empty(),
+        "a bare follow-up matches nothing"
+    );
+    let history = serde_json::json!([
+        {"question": "old one", "answer": "dropped"},
+        {"question": "pricing?", "answer": "Three tiers [1]."},
+        {"question": "x", "answer": "y"},
+        {"question": "what hooks did I save?", "answer": "A cold open [1] and a teaser [2]."}
+    ]);
+    let events = read_ask_stream(
+        &app,
+        serde_json::json!({"query": "which of those?", "history": history, "space": "video-editing"}),
+    )
+    .await;
+    let ids = source_ids(&events);
+    assert!(
+        ids.contains(&hook) && ids.contains(&teaser) && !ids.contains(&pricing),
+        "history finds the topic, space excludes the linked pricing capture: {ids:?}"
+    );
+    let p = prompt();
+    let conv = p.find("<conversation>").expect("conversation in prompt");
+    assert!(conv < p.find("Question: which of those?").unwrap());
+    assert!(
+        p.contains("User: what hooks did I save?\nAssistant: A cold open [1] and a teaser [2].")
+    );
+    assert!(!p.contains("old one"), "only the last three turns are sent");
+    assert!(
+        !p.contains("brain_get"),
+        "Space filters must also constrain the agent"
+    );
+
+    let events = read_ask_stream(
+        &app,
+        serde_json::json!({"query": "which one has a gimbal?", "capture_ids": [&hook, &teaser]}),
+    )
+    .await;
+    assert_eq!(
+        source_ids(&events),
+        [hook.clone(), teaser.clone()],
+        "prior sources exactly, no linked expansion"
+    );
+    let snippet = events[0].1["hits"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snippet.starts_with('…') && snippet.contains("gimbal push-in"),
+        "the snippet is focused on the question, not the opening: {snippet}"
+    );
+    let p = prompt();
+    assert!(p.contains("Answer only from these sources."));
+    assert!(
+        !p.contains("brain_get"),
+        "scoped asks do not point at tools"
+    );
+    assert!(!p.contains(&pricing));
+
+    let events = read_ask_stream(
+        &app,
+        serde_json::json!({
+            "query": "which of those?", "capture_ids": [&teaser], "include_related": true,
+            "space": "video-editing"
+        }),
+    )
+    .await;
+    assert_eq!(
+        source_ids(&events),
+        [teaser.clone(), hook.clone()],
+        "one hop only, inside the space"
+    );
+    let events = read_ask_stream(
+        &app,
+        serde_json::json!({
+            "query": "which of those?", "capture_ids": [&teaser, &hook], "include_related": true,
+            "limit": 2
+        }),
+    )
+    .await;
+    assert_eq!(
+        source_ids(&events),
+        [teaser.clone(), hook.clone()],
+        "the total limit caps related captures"
+    );
+    let events = read_ask_stream(
+        &app,
+        serde_json::json!({"query": "q", "capture_ids": [&pricing, &hook], "space": "building"}),
+    )
+    .await;
+    assert_eq!(
+        source_ids(&events),
+        [pricing],
+        "requested captures outside the space are dropped"
+    );
+    let too_many: Vec<String> = (0..21).map(|_| hook.clone()).collect();
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/ask",
+        Some(serde_json::json!({"query": "q", "capture_ids": too_many})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
 #[derive(Clone, Default)]
@@ -1917,7 +2122,7 @@ async fn unregister_mcp_removes_engram_only_and_rejects_unknown_harnesses() {
         serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
             .unwrap()
     };
-    assert!(read()["mcpServers"]["engram"].is_object());
+    assert!(read()["mcpServers"]["thatthing"].is_object());
 
     let (st, out) = send_json(
         &app,
@@ -1931,7 +2136,7 @@ async fn unregister_mcp_removes_engram_only_and_rejects_unknown_harnesses() {
         (out["unregistered"].as_str(), out["removed"].as_bool()),
         (Some("cursor"), Some(true))
     );
-    assert!(read()["mcpServers"].get("engram").is_none());
+    assert!(read()["mcpServers"].get("thatthing").is_none());
     assert_eq!(read()["mcpServers"]["github"]["command"], "gh-mcp");
 
     let (st, again) = send_json(

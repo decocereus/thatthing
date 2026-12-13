@@ -325,24 +325,25 @@ fn local_asr_hint(asr_cfg: &VideoTranscriptionConfig, cfg: &VideoToolConfig) -> 
     if !asr_cfg.enabled {
         if let Some(m) = status.detected_models.iter().find(|m| m.runtime_ready) {
             format!(
-                "enable Video transcription in Engram Settings -> Vault to transcribe on-device immediately (reusing {} already on this Mac).",
+                "enable Video transcription in That Thing Settings -> Vault to transcribe on-device immediately (reusing {} already on this Mac).",
                 m.name
             )
         } else {
             format!(
-                "enable Video transcription in Engram Settings -> Vault (asks before downloading Cohere Transcribe 2, ~{:.1} GB).",
+                "enable Video transcription in That Thing Settings -> Vault (asks before downloading Cohere Transcribe 2, ~{:.1} GB).",
                 COHERE_DOWNLOAD_SIZE_GB
             )
         }
     } else if !status.ready {
         format!(
-            "finish setting up Video transcription in Engram Settings -> Vault (Cohere Transcribe 2, ~{:.1} GB).",
+            "finish setting up Video transcription in That Thing Settings -> Vault (Cohere Transcribe 2, ~{:.1} GB).",
             COHERE_DOWNLOAD_SIZE_GB
         )
     } else if find_executable("ffmpeg", cfg).is_none() {
-        "install ffmpeg (brew install ffmpeg) so Engram can run local transcription.".to_string()
+        "install ffmpeg (brew install ffmpeg) so That Thing can run local transcription."
+            .to_string()
     } else {
-        "enable Video transcription in Engram Settings -> Vault.".to_string()
+        "enable Video transcription in That Thing Settings -> Vault.".to_string()
     }
 }
 

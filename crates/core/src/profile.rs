@@ -13,12 +13,12 @@ pub const PROFILE_INTERVIEW_VERSION: &str = "v1";
 
 pub const DEFAULT_PROFILE_TEMPLATE: &str = "# About Me\n\n## Focus & Projects\n- \n\n## Tools & Taste\n- \n\n## Communication\n- \n\n## Working Constraints\n- \n";
 
-pub const HARNESS_PROFILE_SNIPPET: &str = "## Engram Personal Context\nWhen my personal background, active projects, preferred tools, or communication style would improve your answer, call `brain_profile_get` from the Engram MCP server first. Only call `brain_profile_update` after showing me the proposed edit and getting my explicit confirmation.";
+pub const HARNESS_PROFILE_SNIPPET: &str = "## That Thing Personal Context\nWhen my personal background, active projects, preferred tools, or communication style would improve your answer, call `brain_profile_get` from the That Thing MCP server first. Only call `brain_profile_update` after showing me the proposed edit and getting my explicit confirmation.";
 
-pub const PROFILE_INTERVIEW_PROMPT_V1: &str = r#"You are helping me build or update my personal context profile in Engram (`~/Engram/profile.md`), which any AI harness connected to Engram can read on demand via `brain_profile_get`.
+pub const PROFILE_INTERVIEW_PROMPT_V1: &str = r#"You are helping me build or update my personal context profile in That Thing (`~/Engram/profile.md`), which any AI harness connected to That Thing can read on demand via `brain_profile_get`.
 
 Follow these rules strictly:
-1. First call `brain_profile_get` to see what Engram already knows so you never re-ask facts I already shared.
+1. First call `brain_profile_get` to see what That Thing already knows so you never re-ask facts I already shared.
 2. Interview me with ONE concise, concrete question per turn (5 to 7 turns total). No multi-part questionnaires, no filler, and no flattery.
 3. Cover these five areas across the interview, skipping any already well-covered:
    - Role and current top priorities
@@ -33,7 +33,7 @@ Follow these rules strictly:
    - `## Tools & Taste`
    - `## Communication`
    - `## Working Constraints`
-6. Show me the full draft and ask for my explicit confirmation (or edits) BEFORE calling `brain_profile_update`. Never write to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, or any file outside Engram's `brain_profile_update` tool.
+6. Show me the full draft and ask for my explicit confirmation (or edits) BEFORE calling `brain_profile_update`. Never write to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, or any file outside That Thing's `brain_profile_update` tool.
 
 Start now by calling `brain_profile_get` and asking your first single question."#;
 
@@ -352,7 +352,7 @@ mod tests {
 
         let saved = save_profile(
             &paths,
-            "# About Me\n\n## Focus & Projects\n- Building Engram\n\n## Communication\n- Concise and direct",
+            "# About Me\n\n## Focus & Projects\n- Building That Thing\n\n## Communication\n- Concise and direct",
         )
         .unwrap();
         assert!(saved.exists);
@@ -365,7 +365,7 @@ mod tests {
         assert!(
             appended
                 .content
-                .contains("- Building Engram\n- Dogfooding macOS app\n\n## Communication"),
+                .contains("- Building That Thing\n- Dogfooding macOS app\n\n## Communication"),
             "{}",
             appended.content
         );

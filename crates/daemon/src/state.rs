@@ -131,8 +131,19 @@ impl VaultIndexSink for VaultStoreIndexSink {
         }
         if self.0.sync_vault_changes(&changed, &removed).is_err() || fallback_reindex {
             let paths = self.0.paths().clone();
-            let _ = self.0.write(|idx| idx.reindex_from_vault(&paths));
+            log_reindex(self.0.write(|idx| idx.reindex_from_vault(&paths)));
         }
+    }
+}
+
+pub(crate) fn log_reindex(result: anyhow::Result<engram_index::ReindexReport>) {
+    match result {
+        Ok(report) => {
+            for line in report.warnings() {
+                tracing::warn!("reindex: {line}");
+            }
+        }
+        Err(e) => tracing::error!("reindex failed, index left unchanged: {e:#}"),
     }
 }
 

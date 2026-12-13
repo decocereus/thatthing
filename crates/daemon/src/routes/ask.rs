@@ -5,11 +5,11 @@ use axum::{
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
 };
-use engram_agent_bridge::build_ask_prompt;
+use engram_agent_bridge::{AskTools, build_ask_prompt};
 use engram_index::CaptureFilter;
 use engram_protocol::{
-    AskEvent, AskRequest, CaptureHandoff, DaemonEventKind, HandoffRequest, HandoffResponse,
-    HarnessStatus, LinkTargetKind, SearchHit,
+    AskEvent, AskRequest, AskTurn, CaptureHandoff, DaemonEventKind, HandoffRequest,
+    HandoffResponse, HarnessStatus, LinkTargetKind, SearchHit,
 };
 use futures_util::{Stream, StreamExt, stream};
 use std::collections::HashSet;
@@ -38,19 +38,67 @@ pub(crate) async fn api_harness_recheck(
     Ok(Json(st.agent_bridge.recheck().await))
 }
 
+const RETRIEVAL_HISTORY_CHARS: usize = 300;
+
+struct AskSources {
+    hits: Vec<SearchHit>,
+    scoped: bool,
+}
+
+/// The search text for a question: the question itself, then the recent earlier questions, so a
+/// short follow-up like "which of those?" still finds the topic it refers to.
+fn retrieval_query(query: &str, history: &[&AskTurn]) -> String {
+    let mut out = query.to_string();
+    for turn in history.iter().rev() {
+        let q = turn.question.trim();
+        if !q.is_empty() {
+            out.push(' ');
+            out.push_str(&engram_core::truncate_chars(q, RETRIEVAL_HISTORY_CHARS));
+        }
+    }
+    out
+}
+
+/// Picks the sources for one question, never more than the request's total limit.
+///
+/// Without `capture_ids` it runs a hybrid search in the requested space, optionally filling any room left
+/// with captures linked one hop from the hits, in the same space. With `capture_ids` the sources are
+/// exactly those captures (those outside a requested space are dropped), carrying query-specific
+/// snippets where the question matches them; linked captures are added only with `include_related`.
 async fn ask_sources(
     st: &DaemonState,
     query: &str,
     req: &AskRequest,
-) -> Result<Vec<SearchHit>, ApiError> {
-    let limit = req
-        .limit
-        .unwrap_or(ASK_DEFAULT_SOURCES)
-        .clamp(1, ASK_MAX_SOURCES);
+    history: &[&AskTurn],
+) -> Result<AskSources, ApiError> {
     let explicit: Option<&Vec<String>> = req.capture_ids.as_ref().filter(|ids| !ids.is_empty());
+    if let Some(ids) = explicit
+        && ids.len() > ASK_MAX_SOURCES
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("at most {ASK_MAX_SOURCES} capture_ids are allowed"),
+        ));
+    }
+    let default_limit = explicit.map_or(ASK_DEFAULT_SOURCES, |ids| {
+        ids.len().max(ASK_DEFAULT_SOURCES)
+    });
+    let limit = req.limit.unwrap_or(default_limit).clamp(1, ASK_MAX_SOURCES);
+    let space = req
+        .space
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let in_space = |h: &SearchHit| space.as_deref().is_none_or(|sp| h.space == sp);
+    let retrieval = retrieval_query(query, history);
+
     let engine = st.semantic().filter(|_| explicit.is_none());
     let vector = match &engine {
-        Some(e) => e.query_vector_within(query, SEARCH_EMBED_TIMEOUT).await,
+        Some(e) => {
+            e.query_vector_within(&retrieval, SEARCH_EMBED_TIMEOUT)
+                .await
+        }
         None => None,
     };
     let semantic = engine
@@ -59,14 +107,8 @@ async fn ask_sources(
         .map(|(e, v)| e.semantic_query(v));
 
     let idx = st.store.pool().read()?;
-    let seeds = match explicit {
+    let mut seeds = match explicit {
         Some(raw_ids) => {
-            if raw_ids.len() > ASK_MAX_SOURCES {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("at most {ASK_MAX_SOURCES} capture_ids are allowed"),
-                ));
-            }
             let mut ids: Vec<String> = Vec::new();
             for raw in raw_ids {
                 let id = idx.resolve_id(raw)?.ok_or_else(|| {
@@ -77,17 +119,31 @@ async fn ask_sources(
                 }
             }
             let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-            idx.hits_by_ids(&refs)?
+            idx.focused_hits_by_ids(&refs, Some(&retrieval))?
+                .into_iter()
+                .filter(&in_space)
+                .collect()
         }
-        None => {
-            let filter = CaptureFilter {
-                space: req.space.clone().filter(|s| !s.trim().is_empty()),
+        None => idx.search_hybrid(
+            &retrieval,
+            &CaptureFilter {
+                space: space.clone(),
                 limit,
                 ..Default::default()
-            };
-            idx.search_hybrid(query, &filter, semantic)?
-        }
+            },
+            semantic,
+        )?,
     };
+    seeds.truncate(limit);
+
+    let expand = req.include_related;
+    let room = limit - seeds.len();
+    if !expand || room == 0 {
+        return Ok(AskSources {
+            hits: seeds,
+            scoped: explicit.is_some() || space.is_some(),
+        });
+    }
     let mut seen: HashSet<String> = seeds.iter().map(|h| h.id.clone()).collect();
     let mut neighbor_ids: Vec<String> = Vec::new();
     for hit in &seeds {
@@ -101,9 +157,12 @@ async fn ask_sources(
     let neighbors = idx
         .hits_by_ids(&refs)?
         .into_iter()
-        .filter(|h| h.status != "archived")
-        .take(limit);
-    Ok(seeds.into_iter().chain(neighbors).collect())
+        .filter(|h| h.status != "archived" && in_space(h))
+        .take(room);
+    Ok(AskSources {
+        hits: seeds.into_iter().chain(neighbors).collect(),
+        scoped: explicit.is_some() || space.is_some(),
+    })
 }
 
 /// `POST /api/ask`: answer a question through the user's own harness, as server-sent events:
@@ -122,8 +181,33 @@ pub(crate) async fn api_ask(
         .agent_bridge
         .select_ask_harness(req.harness.as_deref())
         .await?;
-    let hits = ask_sources(&st, &query, &req).await?;
-    let prompt = build_ask_prompt(&query, &hits);
+    let history = req.recent_history();
+    let selection = req
+        .selection
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if selection.is_some_and(|s| s.chars().count() > 12_000) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "selection exceeds 12000 characters",
+        ));
+    }
+    let AskSources { hits, scoped } =
+        if selection.is_some() && req.capture_ids.as_ref().is_none_or(Vec::is_empty) {
+            AskSources {
+                hits: vec![],
+                scoped: true,
+            }
+        } else {
+            ask_sources(&st, &query, &req, &history).await?
+        };
+    let prompt = build_ask_prompt(&query, &history, &hits, scoped, selection);
+    let tools = if scoped {
+        AskTools::None
+    } else {
+        AskTools::Brain
+    };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<AskEvent>(64);
     let bridge = st.agent_bridge.clone();
@@ -134,7 +218,7 @@ pub(crate) async fn api_ask(
     };
     tokio::spawn(async move {
         if tx.send(sources).await.is_ok() {
-            bridge.stream_prompt(&harness, prompt, tx).await;
+            bridge.stream_prompt_with(&harness, prompt, tools, tx).await;
         }
     });
     let events = stream::unfold(

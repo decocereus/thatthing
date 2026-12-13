@@ -1,7 +1,21 @@
 [
   {
+    "name": "brain_recall",
+    "description": "Find saved references relevant to the current task. Pass a concise task description and optionally a project name to prioritize matching titles, tags and saved intent. No background access to files, clipboard or apps. Do not include credentials or raw workspace contents.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "context": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "project": { "type": "string", "maxLength": 100 },
+        "space": { "type": "string", "description": "Restrict recall to this Space." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 5 }
+      },
+      "required": ["context"]
+    }
+  },
+  {
     "name": "brain_search",
-    "description": "Search the user's personal Engram Second Brain: everything they've saved across apps (videos with transcripts, tweets/threads, X Articles, web articles, screenshots, notes), each with the user's own 'intent' for why it matters. Use this whenever the user refers to something they saved, asks for their inspiration/references/notes on a topic, or when their past captures would ground your answer. Hybrid local search tolerates typos and related concepts. Returns compact cards (title, intent, domain, duration, word count, summary, snippet); call brain_get(id) for full text.",
+    "description": "Search the user's That Thing library: everything they've saved across apps (videos with transcripts, tweets/threads, X Articles, web articles, screenshots, notes), each with the user's own 'intent' for why it matters. Use this whenever the user refers to something they saved, asks for their inspiration/references/notes on a topic, or when their past captures would ground your answer. Hybrid local search tolerates typos and related concepts. Returns compact cards (title, intent, domain, duration, word count, summary, snippet); call brain_get(id) for full text.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -173,17 +187,17 @@
   },
   {
     "name": "brain_profile_get",
-    "description": "Read the user's synced personal context profile (~/Engram/profile.md) across all AI harnesses. Call this when knowing the user's role, active projects, preferred tools, taste, or communication style would improve your answer. If no profile exists yet (or include_interview_prompt=true), also returns the versioned 'Teach Engram about me' interview prompt.",
+    "description": "Read the user's synced personal context profile across all AI harnesses. Call this when knowing the user's role, active projects, preferred tools, taste, or communication style would improve your answer. If no profile exists yet (or include_interview_prompt=true), also returns the versioned 'Teach That Thing about me' interview prompt.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "include_interview_prompt": { "type": "boolean", "default": false, "description": "Include the canonical 'Teach Engram about me' interview prompt even if a profile already exists." }
+        "include_interview_prompt": { "type": "boolean", "default": false, "description": "Include the canonical 'Teach That Thing about me' interview prompt even if a profile already exists." }
       }
     }
   },
   {
     "name": "brain_profile_update",
-    "description": "Save or incrementally update the user's synced personal context profile (~/Engram/profile.md). Always show proposed edits and ask the user for confirmation before calling this tool. Never write to ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md.",
+    "description": "Save or incrementally update the user's synced personal context profile. Always show proposed edits and ask the user for confirmation before calling this tool. Never write to ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -253,7 +267,7 @@
   },
   {
     "name": "setup_status",
-    "description": "Show which AI apps on this Mac (Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, Antigravity) are connected to the user's Engram Second Brain, plus capture totals. Use detail='full' for per-app MCP lists.",
+    "description": "Show which AI apps on this Mac (Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, Antigravity) are connected to the user's That Thing library, plus capture totals. Use detail='full' for per-app MCP lists.",
     "inputSchema": {
       "type": "object",
       "properties": {

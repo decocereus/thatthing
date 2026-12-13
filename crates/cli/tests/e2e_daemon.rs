@@ -366,7 +366,7 @@ async fn live_daemon_e2e_http_and_mcp() {
     assert!(init_resp.headers().contains_key("mcp-session-id"));
     assert_eq!(
         init_resp.json::<Value>().await.unwrap()["result"]["serverInfo"]["name"],
-        "engram"
+        "thatthing"
     );
 
     let tools_json = post_ok(
@@ -1046,7 +1046,14 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
         .to_string();
     let hook = post_ok(&http, format!("{base}/api/capture"), json!({"content": "Cold open hook on motion", "intent": "hooks", "skip_enrich": true, "links": [{"target": neighbor}]}))
         .await["frontmatter"]["id"].as_str().unwrap().to_string();
-    let events = ask_events(&base, json!({"query": "cold open hook"})).await;
+    let direct = ask_events(&base, json!({"query": "cold open hook"})).await;
+    assert_eq!(direct[0].1["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(direct[0].1["hits"][0]["id"], hook);
+    let events = ask_events(
+        &base,
+        json!({"query": "cold open hook", "include_related":true}),
+    )
+    .await;
     assert_eq!(
         events.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
         ["sources", "delta", "done"]

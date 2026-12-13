@@ -309,7 +309,7 @@ mod mac {
     pub(super) fn store(account: &str, token: &str) -> Result<bool> {
         // `-U` replaces an existing item. The command goes over stdin so the token stays out of `ps`.
         let command = format!(
-            "add-generic-password -U -l \"Engram sync\" -s \"{SYNC_TOKEN_SERVICE}\" -a \"{account}\" -w \"{token}\"\n"
+            "add-generic-password -U -l \"That Thing sync\" -s \"{SYNC_TOKEN_SERVICE}\" -a \"{account}\" -w \"{token}\"\n"
         );
         if command.len() > MAX_SECURITY_CMD_BYTES {
             bail!("Keychain command exceeds macOS security line buffer");

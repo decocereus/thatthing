@@ -197,6 +197,21 @@ pub(crate) async fn api_capture(
     Ok(Json(outcome.item))
 }
 
+/// Look up a page without fetching it or sharing the URL with an enrichment provider.
+pub(crate) async fn api_saved_source(
+    State(st): State<DaemonState>,
+    Json(req): Json<PreviewRequest>,
+) -> ApiResult<Option<SearchHit>> {
+    let url = req.url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 16384 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "expected an HTTP(S) URL",
+        ));
+    }
+    Ok(Json(st.store.read(|idx| idx.find_by_source_url(url))?))
+}
+
 pub(crate) async fn api_preview(
     State(st): State<DaemonState>,
     Json(req): Json<PreviewRequest>,

@@ -31,12 +31,12 @@ pub const THREAD_TOOLS: &[&str] = &[
 
 pub fn build_handoff_prompt(instruction: &str, captures: &[CaptureItem]) -> String {
     let mut out = format!(
-        "# Task\n\n{}\n\n# Context from Engram\n\n",
+        "# Task\n\n{}\n\n# Context from That Thing\n\n",
         instruction.trim()
     );
     out.push_str(&format!(
-        "The user handed off {} capture(s) from their Engram second brain. Each excerpt below is \
-         cut short; call Engram's MCP `brain_get` tool with a capture id for its full content.\n",
+        "The user handed off {} capture(s) from their That Thing library. Each excerpt below is \
+         cut short; call That Thing's MCP `brain_get` tool with a capture id for its full content.\n",
         captures.len()
     ));
     for (i, item) in captures.iter().enumerate() {
@@ -241,7 +241,7 @@ impl T3McpClient {
                 json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": { "name": "engram", "version": env!("CARGO_PKG_VERSION") },
+                    "clientInfo": { "name": "thatthing", "version": env!("CARGO_PKG_VERSION") },
                 }),
             )
             .await?;
@@ -440,7 +440,7 @@ pub fn handoff_title(instruction: &str) -> String {
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("Engram handoff");
+        .unwrap_or("That Thing handoff");
     truncate_chars(first, 80)
 }
 

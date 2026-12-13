@@ -10,155 +10,15 @@ const STOPWORDS: &[&str] = &[
     "please", "related", "like", "at", "by", "as", "are", "into",
 ];
 
+// Keep offline expansions narrow. Broader topic similarity comes from embeddings.
 const CONCEPT_GROUPS: &[&[&str]] = &[
-    &[
-        "hook",
-        "hooks",
-        "retention",
-        "pacing",
-        "editing",
-        "edit",
-        "edits",
-        "cuts",
-        "cut",
-        "transitions",
-        "broll",
-        "montage",
-        "timeline",
-        "jumpcut",
-    ],
-    &[
-        "design",
-        "ui",
-        "ux",
-        "interface",
-        "layout",
-        "typography",
-        "figma",
-        "visual",
-        "components",
-        "landing",
-    ],
-    &[
-        "marketing",
-        "growth",
-        "outreach",
-        "sales",
-        "leads",
-        "funnel",
-        "copywriting",
-        "ads",
-        "conversion",
-        "cold",
-        "email",
-        "positioning",
-    ],
-    &[
-        "ai", "agent", "agents", "llm", "llms", "prompt", "prompts", "model", "models", "claude",
-        "gpt", "mcp", "rag",
-    ],
-    &[
-        "code",
-        "coding",
-        "engineering",
-        "programming",
-        "rust",
-        "swift",
-        "typescript",
-        "api",
-        "architecture",
-        "backend",
-        "frontend",
-        "library",
-    ],
-    &[
-        "startup",
-        "startups",
-        "founder",
-        "founders",
-        "fundraising",
-        "product",
-        "pmf",
-        "saas",
-        "launch",
-    ],
-    &[
-        "story",
-        "storytelling",
-        "narrative",
-        "script",
-        "scripts",
-        "scriptwriting",
-        "writing",
-        "copy",
-    ],
-    &[
-        "video", "videos", "youtube", "reel", "reels", "shorts", "tiktok", "clip", "clips", "vlog",
-    ],
-    &[
-        "productivity",
-        "habits",
-        "habit",
-        "focus",
-        "workflow",
-        "systems",
-        "routine",
-    ],
-    &[
-        "health",
-        "fitness",
-        "workout",
-        "nutrition",
-        "sleep",
-        "exercise",
-    ],
-    &[
-        "finance",
-        "investing",
-        "money",
-        "stocks",
-        "budget",
-        "wealth",
-    ],
-    &["recipe", "recipes", "cooking", "food", "meal"],
-    &[
-        "music",
-        "sound",
-        "audio",
-        "sfx",
-        "soundtrack",
-        "sounddesign",
-    ],
-    &[
-        "color",
-        "colour",
-        "grading",
-        "lut",
-        "cinematic",
-        "cinematography",
-        "lighting",
-    ],
-    &[
-        "motion",
-        "animation",
-        "animations",
-        "graphics",
-        "keyframes",
-        "aftereffects",
-        "mograph",
-    ],
-    &[
-        "inspiration",
-        "inspo",
-        "reference",
-        "references",
-        "ideas",
-        "examples",
-    ],
-    &["thread", "tweet", "tweets", "post", "posts"],
-    &[
-        "article", "articles", "essay", "essays", "blog", "reading", "read",
-    ],
+    &["hook", "retention", "pacing"],
+    &["design", "ui", "interface", "typography"],
+    &["video", "shorts", "reels", "clip"],
+    &["color", "colour"],
+    &["inspiration", "inspo", "reference", "ideas"],
+    &["tweet", "post", "thread"],
+    &["article", "essay"],
 ];
 
 #[derive(Debug, Clone)]
@@ -496,6 +356,26 @@ pub(crate) fn rerank(
                 / fuzzy_terms.len() as f64
         };
 
+        // A single incidental word in a multi-word query is weak evidence.
+        // Keep typo and compound matches when several words agree.
+        if plan.terms.len() >= 3
+            && !f.head_text.contains(&plan.phrase)
+            && !c.hit.tags.iter().any(|tag| {
+                plan.terms.iter().any(|t| tag.eq_ignore_ascii_case(t))
+                    && tokenize(&c.hit.title)
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(tag))
+            })
+            && !plan.expansions.iter().any(|e| f.head_tokens.contains(e))
+            && term_stems
+                .iter()
+                .filter(|(s, _)| f.tf.contains_key(s))
+                .count()
+                < 2
+            && fuzzy * (fuzzy_terms.len() as f64) < 1.4
+        {
+            continue;
+        }
         if c.fts_score.is_none() && fuzzy < 0.34 && coverage <= 0.0 {
             continue;
         }
@@ -561,6 +441,11 @@ pub(crate) fn admit_semantic(
         .cloned()
         .collect();
     admitted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Larger pools produce incidental similarities. For semantic-only recall,
+    // require a stronger best match once enough alternatives are available.
+    if lexical.is_empty() && finite_count >= 20 && top < floor + margin * 0.5 {
+        admitted.clear();
+    }
     admitted
 }
 
@@ -589,43 +474,6 @@ pub(crate) fn rrf_fuse(lexical: &[String], semantic: &[(String, f32)]) -> Vec<(S
         .collect();
     fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     fused
-}
-
-pub(crate) fn focused_snippet(body: &str, plan: &QueryPlan, max_chars: usize) -> Option<String> {
-    let lower = body.to_lowercase();
-    let pos = if lower.len() == body.len() {
-        plan.terms
-            .iter()
-            .chain(plan.expansions.iter())
-            .filter(|t| t.chars().count() >= 3)
-            .filter_map(|t| lower.find(t.as_str()))
-            .min()?
-    } else {
-        // Fallback when Unicode lowercasing changes byte length (e.g. Turkish İ / German ẞ).
-        let ascii_lower = body.to_ascii_lowercase();
-        plan.terms
-            .iter()
-            .chain(plan.expansions.iter())
-            .filter(|t| t.chars().count() >= 3)
-            .filter_map(|t| ascii_lower.find(t.as_str()))
-            .min()?
-    };
-    let mut start = pos.saturating_sub(max_chars / 3);
-    while !body.is_char_boundary(start) {
-        start -= 1;
-    }
-    if start > 0
-        && let Some(sp) = body[start..pos].find(char::is_whitespace)
-    {
-        start += sp + 1;
-    }
-    let window: String = body[start..].chars().take(max_chars * 2).collect();
-    let cleaned = engram_core::collapse_whitespace(&window);
-    let mut out = engram_core::truncate_chars(&cleaned, max_chars);
-    if start > 0 {
-        out.insert(0, '…');
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -680,6 +528,19 @@ mod tests {
 
         let pool = sims(&[("a", 0.95), ("b", 0.86)]);
         assert_eq!(admit_semantic(&pool, &none, 0.83, 0.045).len(), 2);
+    }
+
+    #[test]
+    fn weak_semantic_only_matches_in_a_large_pool_need_support() {
+        let mut pool = (0..100).map(|i| (i.to_string(), 0.51)).collect::<Vec<_>>();
+        pool[0].1 = 0.84;
+        assert!(admit_semantic(&pool, &HashSet::new(), 0.83, 0.045).is_empty());
+        assert_eq!(
+            admit_semantic(&pool, &HashSet::from(["0"]), 0.83, 0.045).len(),
+            1
+        );
+        pool[0].1 = 0.90;
+        assert_eq!(admit_semantic(&pool, &HashSet::new(), 0.83, 0.045).len(), 1);
     }
 
     #[test]

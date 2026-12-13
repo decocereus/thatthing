@@ -97,6 +97,7 @@ pub fn build_status(cfg: &EngramConfig, idx: &BrainIndex, sync: &SyncEngine) -> 
         device_id: cfg.device_id.clone(),
         device_name: cfg.device_name.clone(),
         capture_count: idx.count().unwrap_or(0),
+        revisited_count: idx.revisited_count().unwrap_or(0),
         space_counts: idx.space_counts(&cfg.spaces).unwrap_or_default(),
         sync: sync.status_summary(cfg),
         pinned_count: idx.pinned_count().unwrap_or(0),
@@ -218,6 +219,7 @@ fn local_api_routes() -> Router<DaemonState> {
             post(routes::captures::api_capture)
                 .layer(DefaultBodyLimit::max(state::CAPTURE_BODY_LIMIT)),
         )
+        .route("/recall/source", post(routes::captures::api_saved_source))
         .route("/preview", post(routes::captures::api_preview))
         .route(
             "/attachments/{filename}",
@@ -281,14 +283,14 @@ async fn shutdown_signal() {
 pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<String>) -> Result<()> {
     let (paths, cfg) = load_or_init_config(&vault_root)?;
     let _daemon_lock = FileLock::try_acquire(&paths.local_state_dir.join("daemon.lock"))?
-        .context("another Engram daemon is already running for this vault")?;
+        .context("another That Thing daemon is already running for this vault")?;
 
     let addr: SocketAddr = bind.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
 
     let store = Arc::new(VaultStore::open(&vault_root)?);
-    let _ = store.write(|idx| idx.reindex_from_vault(&paths));
+    crate::state::log_reindex(store.write(|idx| idx.reindex_from_vault(&paths)));
 
     let initial_key = match (passphrase, cfg.sync.key_salt_b64.clone()) {
         (Some(pass), Some(salt)) if !pass.is_empty() => {
@@ -359,7 +361,7 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
     let shutdown_tx = state.shutdown.clone();
     let app = build_app(state);
     tracing::info!(
-        "Engram daemon listening on http://{local_addr} (vault: {})",
+        "That Thing daemon listening on http://{local_addr} (vault: {})",
         vault_root.display()
     );
     axum::serve(

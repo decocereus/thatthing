@@ -1,14 +1,14 @@
 use crate::embed::{EmbeddingFields, embedding_hash, embedding_text};
 use crate::hybrid::{
-    Candidate, QueryPlan, admit_semantic, focused_snippet, fts_match_expr, plan_query, rerank,
-    rrf_fuse,
+    Candidate, QueryPlan, admit_semantic, fts_match_expr, plan_query, rerank, rrf_fuse,
 };
+use crate::passage::locate_passage;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use engram_core::{
-    VaultPaths, list_captures, normalize_group_path, normalize_media_category,
-    normalize_url_for_dedup,
+    CaptureScan, CaptureScanIssue, VaultPaths, normalize_group_path, normalize_media_category,
+    normalize_url_for_dedup, scan_captures,
 };
 use engram_protocol::{
     ActivityRow, CaptureItem, CaptureLink, CaptureType, LinkSource, LinkTargetKind, RelatedHit,
@@ -19,8 +19,60 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_ite
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct ReindexReport {
+    pub indexed: usize,
+    pub removed: Vec<String>,
+    pub preserved: Vec<String>,
+    pub issues: Vec<CaptureScanIssue>,
+}
+
+impl ReindexReport {
+    pub fn is_clean(&self) -> bool {
+        self.issues.is_empty() && self.preserved.is_empty()
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.issues.iter().map(ToString::to_string).collect();
+        if !self.preserved.is_empty() {
+            out.push(format!(
+                "kept {} indexed capture(s) whose files could not be read ({}); fix or remove those files, then run `engram reindex`",
+                self.preserved.len(),
+                self.preserved.join(", ")
+            ));
+        }
+        out
+    }
+}
+
+fn prefer_indexed_duplicates(scan: &mut CaptureScan, existing: &HashMap<String, String>) {
+    for dup in &mut scan.duplicates {
+        let id = dup.frontmatter.id.clone();
+        if existing.get(&id) != Some(&dup.rel_path) {
+            continue;
+        }
+        let Some(item) = scan.items.iter_mut().find(|item| item.frontmatter.id == id) else {
+            continue;
+        };
+        std::mem::swap(item, dup);
+        let kept = item.rel_path.clone();
+        let skipped = dup.rel_path.clone();
+        for issue in &mut scan.issues {
+            if issue.id.as_deref() != Some(id.as_str()) {
+                continue;
+            }
+            if issue.rel_path == kept {
+                issue.rel_path = skipped.clone();
+            }
+            issue.message = format!("id {id} is also used by {kept}; indexing that file instead");
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureFilter {
+    /// Apply the caller's Space policy before ranking or pagination, including semantic results.
+    pub allowed_spaces: Option<Vec<String>>,
     pub space: Option<String>,
     pub capture_type: Option<String>,
     pub pinned_only: bool,
@@ -34,6 +86,7 @@ pub struct CaptureFilter {
 impl Default for CaptureFilter {
     fn default() -> Self {
         Self {
+            allowed_spaces: None,
             space: None,
             capture_type: None,
             pinned_only: false,
@@ -54,6 +107,15 @@ impl CaptureFilter {
         }
         if self.pinned_only {
             sql.push_str(" AND c.pinned = 1");
+        }
+        if let Some(allowed) = &self.allowed_spaces {
+            binds.push(SqlValue::Text(
+                serde_json::to_string(allowed).expect("strings always serialize"),
+            ));
+            sql.push_str(&format!(
+                " AND c.space IN (SELECT value FROM json_each(?{}))",
+                binds.len()
+            ));
         }
         if let Some(sp) = self.space.as_deref().filter(|s| !s.is_empty()) {
             binds.push(SqlValue::Text(sp.to_string()));
@@ -698,7 +760,7 @@ impl BrainIndex {
         let key = normalize_url_for_dedup(url);
         let sql = format!(
             "SELECT {HIT_COLUMNS} FROM {HIT_FROM} WHERE c.normalized_url = ?1
-             ORDER BY (c.status = 'archived') ASC, c.captured_at DESC LIMIT 1"
+             ORDER BY (c.status = 'archived') ASC, (c.capture_type = 'note') ASC, c.captured_at DESC LIMIT 1"
         );
         let found = self
             .conn
@@ -707,15 +769,58 @@ impl BrainIndex {
         Ok(found.map(|c| finish_hit(c, None, 1.0)))
     }
 
-    pub fn reindex_from_vault(&self, paths: &VaultPaths) -> Result<usize> {
-        let items = list_captures(paths)?;
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM captures", [])?;
-        tx.execute("DELETE FROM captures_fts", [])?;
-        tx.execute("DELETE FROM capture_links", [])?;
-        for item in &items {
-            Self::upsert_capture_inner(&tx, item, true)?;
+    pub fn reindex_from_vault(&self, paths: &VaultPaths) -> Result<ReindexReport> {
+        let mut scan = scan_captures(paths)?;
+        let existing: HashMap<String, String> = {
+            let mut stmt = self.conn.prepare("SELECT id, rel_path FROM captures")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        prefer_indexed_duplicates(&mut scan, &existing);
+
+        let scanned: HashSet<&str> = scan
+            .items
+            .iter()
+            .map(|item| item.frontmatter.id.as_str())
+            .collect();
+        let mut removed = Vec::new();
+        let mut preserved = Vec::new();
+        for (id, rel_path) in &existing {
+            if scanned.contains(id.as_str()) {
+                continue;
+            }
+            if scan.blocks_removal_of(rel_path) {
+                preserved.push(id.clone());
+            } else {
+                removed.push(id.clone());
+            }
         }
+        removed.sort();
+        preserved.sort();
+
+        let tx = self.conn.unchecked_transaction()?;
+        for id in &removed {
+            tx.execute(
+                "DELETE FROM captures_fts WHERE rowid = (SELECT rowid FROM captures WHERE id = ?1)",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM capture_links WHERE source_id = ?1",
+                params![id],
+            )?;
+        }
+        for item in &scan.items {
+            Self::upsert_capture_inner(&tx, item, false)?;
+        }
+        tx.execute(
+            "DELETE FROM captures_fts WHERE rowid NOT IN (SELECT rowid FROM captures)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM capture_links WHERE source_id NOT IN (SELECT id FROM captures)",
+            [],
+        )?;
         tx.execute(
             "DELETE FROM capture_embeddings WHERE capture_id NOT IN (SELECT id FROM captures)",
             [],
@@ -729,7 +834,13 @@ impl BrainIndex {
             [],
         )?;
         tx.commit()?;
-        Ok(items.len())
+
+        Ok(ReindexReport {
+            indexed: scan.items.len(),
+            removed,
+            preserved,
+            issues: scan.issues,
+        })
     }
 
     pub fn upsert_embedding(
@@ -984,6 +1095,11 @@ impl BrainIndex {
     }
 
     pub fn hits_by_ids(&self, ids: &[&str]) -> Result<Vec<SearchHit>> {
+        self.focused_hits_by_ids(ids, None)
+    }
+
+    pub fn focused_hits_by_ids(&self, ids: &[&str], query: Option<&str>) -> Result<Vec<SearchHit>> {
+        let plan = query.map(plan_query);
         let mut by_id: HashMap<String, Candidate> = self
             .candidates_by_ids(ids)?
             .into_iter()
@@ -992,7 +1108,7 @@ impl BrainIndex {
         Ok(ids
             .iter()
             .filter_map(|id| by_id.remove(*id))
-            .map(|c| finish_hit(c, None, 1.0))
+            .map(|c| finish_hit(c, plan.as_ref(), 1.0))
             .collect())
     }
 
@@ -1059,6 +1175,16 @@ impl BrainIndex {
         }
         tx.commit()?;
         Ok(n > 0)
+    }
+
+    /// Unique saves last opened in the past week, at least seven days after capture.
+    pub fn revisited_count(&self) -> Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM capture_activity a JOIN captures c ON c.id = a.capture_id
+             WHERE a.last_accessed_at >= ?1 AND julianday(a.last_accessed_at) - julianday(c.captured_at) >= 7",
+            [cutoff], |row| row.get(0),
+        )?)
     }
 
     pub fn activity(&self, capture_id: &str) -> Result<(u64, u64)> {
@@ -1921,6 +2047,7 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
                 .filter(|s| s.len() > 2)
                 .and_then(|s| serde_json::from_str::<Vec<engram_protocol::CaptureHandoff>>(&s).ok())
                 .and_then(|mut v| v.pop()),
+            source_anchor: None,
         },
         body,
         fts_score,
@@ -1956,10 +2083,28 @@ fn decode_cursor<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
 fn finish_hit(c: Candidate, plan: Option<&QueryPlan>, score: f64) -> SearchHit {
     let mut hit = c.hit;
     hit.score = score;
-    hit.snippet = plan
-        .and_then(|p| focused_snippet(&c.body, p, SNIPPET_CHARS))
-        .or_else(|| hit.summary.clone().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| make_snippet(&c.body, SNIPPET_CHARS));
+    let located = plan.and_then(|p| {
+        locate_passage(
+            &c.body,
+            p,
+            SNIPPET_CHARS,
+            &hit.capture_type,
+            hit.source_url.as_deref(),
+        )
+    });
+    match located {
+        Some(found) => {
+            hit.snippet = found.snippet;
+            hit.source_anchor = Some(found.anchor);
+        }
+        None => {
+            hit.snippet = hit
+                .summary
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| make_snippet(&c.body, SNIPPET_CHARS));
+        }
+    }
     hit
 }
 
@@ -2055,8 +2200,9 @@ mod tests {
         .unwrap();
 
         let idx = BrainIndex::open(&paths.index_db).unwrap();
-        let count = idx.reindex_from_vault(&paths).unwrap();
-        assert_eq!(count, 2);
+        let report = idx.reindex_from_vault(&paths).unwrap();
+        assert_eq!(report.indexed, 2);
+        assert!(report.is_clean());
 
         let hits = idx
             .search("show me my video editing inspiration", None, None, 5)
@@ -2170,6 +2316,59 @@ mod tests {
         );
 
         assert!(idx.search("zxqv", None, None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_hits_point_at_the_matching_transcript_passage() {
+        let (_tmp, paths) = vault();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut video = cap(
+            &paths,
+            "Hook masterclass",
+            "editing reference",
+            url,
+            "video-editing",
+            &[],
+        );
+        video.frontmatter.capture_type = CaptureType::Video;
+        video.frontmatter.source_url = Some(url.into());
+        video.body = "Hook masterclass — by Editor\n\n## Transcript\n\n[00:00] welcome back\n\n\
+                      [02:05] the zebrafish cold open keeps viewers watching"
+            .into();
+        save_capture_item(&paths, &video).unwrap();
+        let note = cap(
+            &paths,
+            "Plain note",
+            "misc",
+            "Nothing to see here.",
+            "personal",
+            &[],
+        );
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+
+        let hits = idx.search("zebrafish", None, None, 5).unwrap();
+        assert_eq!(hits[0].id, video.frontmatter.id);
+        assert_eq!(
+            hits[0].snippet,
+            "the zebrafish cold open keeps viewers watching"
+        );
+        assert_eq!(
+            hits[0].source_anchor,
+            Some(engram_protocol::SourceAnchor {
+                line: 7,
+                end_line: 7,
+                seconds: Some(125),
+                url: Some(format!("{url}&t=125s")),
+            })
+        );
+        let json = serde_json::to_value(&hits[0]).unwrap();
+        assert_eq!(json["source_anchor"]["seconds"], 125);
+
+        let listed = idx.hits_by_ids(&[note.frontmatter.id.as_str()]).unwrap();
+        assert_eq!(listed[0].source_anchor, None);
+        let json = serde_json::to_value(&listed[0]).unwrap();
+        assert!(json.get("source_anchor").is_none());
     }
 
     #[test]
@@ -2864,6 +3063,231 @@ mod tests {
         );
     }
 
+    fn search_ids(idx: &BrainIndex, query: &str) -> Vec<String> {
+        idx.search(query, None, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect()
+    }
+
+    #[test]
+    fn reindex_keeps_rows_and_history_of_malformed_files_and_prunes_genuine_deletions() {
+        let (_tmp, paths) = vault();
+        let a = cap(
+            &paths,
+            "Quokka pricing page",
+            "pricing",
+            "quokka body",
+            "inbox",
+            &[],
+        );
+        let b = cap(
+            &paths,
+            "Wombat landing",
+            "landing",
+            "wombat body",
+            "inbox",
+            &[],
+        );
+        let c = cap(&paths, "Numbat notes", "notes", "numbat body", "inbox", &[]);
+        let (a_id, b_id, c_id) = (&a.frontmatter.id, &b.frontmatter.id, &c.frontmatter.id);
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        assert!(idx.reindex_from_vault(&paths).unwrap().is_clean());
+        let job = idx.embedding_job(a_id, "m").unwrap().unwrap();
+        assert!(
+            idx.upsert_embedding(a_id, "m", &job.content_hash, &[1.0, 0.0])
+                .unwrap()
+        );
+        assert!(idx.record_access(a_id, true, Some("mcp")).unwrap());
+        assert!(idx.record_access(c_id, false, None).unwrap());
+
+        let a_path = paths.root.join(&a.rel_path);
+        let a_raw = std::fs::read_to_string(&a_path).unwrap();
+        std::fs::write(&a_path, "---\nid: [unterminated\n").unwrap();
+        std::fs::remove_file(paths.root.join(&c.rel_path)).unwrap();
+
+        let report = idx.reindex_from_vault(&paths).unwrap();
+        assert_eq!(report.indexed, 1);
+        assert_eq!(report.preserved, vec![a_id.clone()]);
+        assert_eq!(report.removed, vec![c_id.clone()]);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(
+            report.issues[0].kind,
+            engram_core::CaptureScanIssueKind::Malformed
+        );
+        assert_eq!(report.issues[0].rel_path, a.rel_path);
+        assert!(report.warnings().iter().any(|w| w.contains(&a.rel_path)));
+        assert!(
+            report
+                .warnings()
+                .iter()
+                .any(|w| w.contains("engram reindex"))
+        );
+
+        assert_eq!(search_ids(&idx, "quokka"), vec![a_id.clone()]);
+        assert_eq!(search_ids(&idx, "wombat"), vec![b_id.clone()]);
+        assert!(!search_ids(&idx, "numbat").contains(c_id));
+        let count: i64 = idx
+            .conn
+            .query_row(
+                "SELECT count(*) FROM captures_fts WHERE captures_fts MATCH 'numbat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(idx.activity(a_id).unwrap(), (1, 1));
+        assert!(idx.embedding(a_id).unwrap().is_some());
+        assert_eq!(idx.activity(c_id).unwrap(), (0, 0));
+        assert!(idx.rel_path_for_id(c_id).unwrap().is_none());
+
+        std::fs::write(&a_path, a_raw.replace("quokka body", "quokka repaired")).unwrap();
+        let report = idx.reindex_from_vault(&paths).unwrap();
+        assert!(report.is_clean(), "{:?}", report.warnings());
+        assert_eq!(report.indexed, 2);
+        assert!(report.removed.is_empty());
+        assert_eq!(search_ids(&idx, "repaired"), vec![a_id.clone()]);
+        assert_eq!(idx.activity(a_id).unwrap(), (1, 1));
+
+        std::fs::remove_file(&a_path).unwrap();
+        let report = idx.reindex_from_vault(&paths).unwrap();
+        assert_eq!(report.removed, vec![a_id.clone()]);
+        assert!(search_ids(&idx, "quokka").is_empty());
+        assert_eq!(idx.activity(a_id).unwrap(), (0, 0));
+        assert!(idx.embedding(a_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn reindex_keeps_everything_when_captures_dir_is_missing() {
+        let (_tmp, paths) = vault();
+        let a = cap(
+            &paths,
+            "Quokka pricing page",
+            "pricing",
+            "quokka body",
+            "inbox",
+            &[],
+        );
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        let moved = paths.root.join("captures-away");
+        std::fs::rename(&paths.captures_dir, &moved).unwrap();
+
+        let report = idx.reindex_from_vault(&paths).unwrap();
+        assert_eq!(report.preserved, vec![a.frontmatter.id.clone()]);
+        assert!(report.removed.is_empty());
+        assert_eq!(
+            report.issues[0].kind,
+            engram_core::CaptureScanIssueKind::Walk
+        );
+        assert_eq!(search_ids(&idx, "quokka"), vec![a.frontmatter.id.clone()]);
+
+        std::fs::rename(&moved, &paths.captures_dir).unwrap();
+        assert!(idx.reindex_from_vault(&paths).unwrap().is_clean());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reindex_keeps_rows_under_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, paths) = vault();
+        let a = cap(
+            &paths,
+            "Quokka pricing page",
+            "pricing",
+            "quokka body",
+            "inbox",
+            &[],
+        );
+        let b = cap(
+            &paths,
+            "Wombat landing",
+            "landing",
+            "wombat body",
+            "inbox",
+            &[],
+        );
+        let nested = paths.captures_dir.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let file_name = a.rel_path.rsplit('/').next().unwrap();
+        std::fs::rename(paths.root.join(&a.rel_path), nested.join(file_name)).unwrap();
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        assert!(idx.reindex_from_vault(&paths).unwrap().is_clean());
+        assert_eq!(
+            idx.rel_path_for_id(&a.frontmatter.id).unwrap().as_deref(),
+            Some(format!("captures/nested/{file_name}").as_str())
+        );
+
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listable = std::fs::read_dir(&nested).is_ok();
+        let report = idx.reindex_from_vault(&paths);
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if listable {
+            return;
+        }
+        let report = report.unwrap();
+        assert_eq!(report.preserved, vec![a.frontmatter.id.clone()]);
+        assert!(report.removed.is_empty());
+        assert_eq!(
+            report.issues[0].kind,
+            engram_core::CaptureScanIssueKind::Walk
+        );
+        assert_eq!(report.issues[0].rel_path, "captures/nested");
+        assert_eq!(search_ids(&idx, "quokka"), vec![a.frontmatter.id.clone()]);
+        assert_eq!(search_ids(&idx, "wombat"), vec![b.frontmatter.id.clone()]);
+
+        assert!(idx.reindex_from_vault(&paths).unwrap().is_clean());
+    }
+
+    #[test]
+    fn reindex_keeps_the_indexed_file_when_ids_collide() {
+        let (_tmp, paths) = vault();
+        let a = cap(
+            &paths,
+            "Quokka pricing page",
+            "pricing",
+            "quokka body",
+            "inbox",
+            &[],
+        );
+        let id = a.frontmatter.id.clone();
+        let raw = std::fs::read_to_string(paths.root.join(&a.rel_path)).unwrap();
+        std::fs::rename(
+            paths.root.join(&a.rel_path),
+            paths.captures_dir.join("zz-moved.md"),
+        )
+        .unwrap();
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        assert!(idx.reindex_from_vault(&paths).unwrap().is_clean());
+
+        let copy = paths.captures_dir.join(format!("{id}-copy.md"));
+        std::fs::write(&copy, raw.replace("quokka body", "stale copy body")).unwrap();
+        let report = idx.reindex_from_vault(&paths).unwrap();
+        assert_eq!(report.indexed, 1);
+        assert!(report.removed.is_empty() && report.preserved.is_empty());
+        assert_eq!(report.issues.len(), 1);
+        let issue = &report.issues[0];
+        assert_eq!(issue.kind, engram_core::CaptureScanIssueKind::DuplicateId);
+        assert_eq!(issue.rel_path, format!("captures/{id}-copy.md"));
+        assert!(issue.message.contains("captures/zz-moved.md"));
+        assert_eq!(
+            idx.rel_path_for_id(&id).unwrap().as_deref(),
+            Some("captures/zz-moved.md")
+        );
+        assert_eq!(search_ids(&idx, "quokka"), vec![id.clone()]);
+        assert!(search_ids(&idx, "stale").is_empty());
+
+        std::fs::remove_file(paths.captures_dir.join("zz-moved.md")).unwrap();
+        let report = idx.reindex_from_vault(&paths).unwrap();
+        assert!(report.is_clean());
+        assert_eq!(
+            idx.rel_path_for_id(&id).unwrap().as_deref(),
+            Some(format!("captures/{id}-copy.md").as_str())
+        );
+        assert_eq!(search_ids(&idx, "stale"), vec![id]);
+    }
+
     #[test]
     fn links_and_activity_follow_upserts_reindex_and_deletes() {
         let (_tmp, paths) = vault();
@@ -3435,6 +3859,30 @@ mod tests {
             );
         }
         eprintln!("apple embedder: load {load_ms}ms, {embed_ms:.1}ms per capture");
+    }
+
+    #[test]
+    fn revisits_count_distinct_older_saves_opened_this_week() {
+        let (_tmp, paths) = vault();
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        let mut old = cap(&paths, "Old", "", "older", "inbox", &[]);
+        old.frontmatter.captured_at -= chrono::Duration::days(9);
+        idx.upsert_capture(&old).unwrap();
+        let new = cap(&paths, "New", "", "newer", "inbox", &[]);
+        idx.upsert_capture(&new).unwrap();
+        idx.record_access(&new.frontmatter.id, false, None).unwrap();
+        assert_eq!(idx.revisited_count().unwrap(), 0);
+        idx.record_access(&old.frontmatter.id, true, Some("codex"))
+            .unwrap();
+        idx.record_access(&old.frontmatter.id, false, None).unwrap();
+        assert_eq!(idx.revisited_count().unwrap(), 1);
+        idx.conn
+            .execute(
+                "UPDATE capture_activity SET last_accessed_at = ?1",
+                [(Utc::now() - chrono::Duration::days(8)).to_rfc3339()],
+            )
+            .unwrap();
+        assert_eq!(idx.revisited_count().unwrap(), 0);
     }
 
     #[test]

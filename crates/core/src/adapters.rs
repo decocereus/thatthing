@@ -112,7 +112,9 @@ fn scan_adapter(adapter: &AdapterDef) -> HarnessReport {
         Vec::new()
     };
 
-    let engram_connected = mcps.iter().any(|m| m.name == "engram");
+    let engram_connected = mcps
+        .iter()
+        .any(|m| matches!(m.name.as_str(), "thatthing" | "engram"));
 
     HarnessReport {
         id: adapter.id.clone(),
@@ -363,6 +365,7 @@ fn register_adapter_mcp(
     vault_dir: &str,
 ) -> Result<PathBuf> {
     let mcp_path = &adapter.mcp_path;
+    let profile = adapter.id.as_str();
 
     match adapter.mcp_format {
         "claude_json" | "antigravity_json" => {
@@ -372,16 +375,17 @@ fn register_adapter_mcp(
                 .context("MCP JSON root must be an object")?
                 .entry("mcpServers")
                 .or_insert_with(|| serde_json::json!({}));
-            servers
+            let servers = servers
                 .as_object_mut()
-                .context("mcpServers must be an object")?
-                .insert(
-                    "engram".into(),
-                    serde_json::json!({
-                        "command": engram_bin,
-                        "args": ["--vault", vault_dir, "mcp"]
-                    }),
-                );
+                .context("mcpServers must be an object")?;
+            servers.remove("engram");
+            servers.insert(
+                "thatthing".into(),
+                serde_json::json!({
+                    "command": engram_bin,
+                    "args": ["--vault", vault_dir, "mcp", "--profile", profile]
+                }),
+            );
             atomic_write(
                 mcp_path,
                 serde_json::to_string_pretty(&root)?.as_bytes(),
@@ -396,17 +400,16 @@ fn register_adapter_mcp(
                 .context("OpenCode JSON root must be an object")?
                 .entry("mcp")
                 .or_insert_with(|| serde_json::json!({}));
-            servers
-                .as_object_mut()
-                .context("mcp must be an object")?
-                .insert(
-                    "engram".into(),
-                    serde_json::json!({
-                        "type": "local",
-                        "command": [engram_bin, "--vault", vault_dir, "mcp"],
-                        "enabled": true
-                    }),
-                );
+            let servers = servers.as_object_mut().context("mcp must be an object")?;
+            servers.remove("engram");
+            servers.insert(
+                "thatthing".into(),
+                serde_json::json!({
+                    "type": "local",
+                    "command": [engram_bin, "--vault", vault_dir, "mcp", "--profile", profile],
+                    "enabled": true
+                }),
+            );
             atomic_write(
                 mcp_path,
                 serde_json::to_string_pretty(&root)?.as_bytes(),
@@ -434,8 +437,11 @@ fn register_adapter_mcp(
             args.push("--vault");
             args.push(vault_dir);
             args.push("mcp");
+            args.push("--profile");
+            args.push(profile);
             entry["args"] = toml_edit::value(args);
-            servers.insert("engram", toml_edit::Item::Table(entry));
+            servers.remove("engram");
+            servers.insert("thatthing", toml_edit::Item::Table(entry));
             atomic_write(
                 mcp_path,
                 doc.to_string().as_bytes(),
@@ -487,7 +493,9 @@ fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
             let removed = root
                 .get_mut(key)
                 .and_then(JsonValue::as_object_mut)
-                .is_some_and(|servers| servers.remove("engram").is_some());
+                .is_some_and(|servers| {
+                    servers.remove("thatthing").is_some() | servers.remove("engram").is_some()
+                });
             if removed {
                 atomic_write(
                     path,
@@ -507,7 +515,9 @@ fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
             let removed = doc
                 .get_mut("mcp_servers")
                 .and_then(toml_edit::Item::as_table_like_mut)
-                .is_some_and(|servers| servers.remove("engram").is_some());
+                .is_some_and(|servers| {
+                    servers.remove("thatthing").is_some() | servers.remove("engram").is_some()
+                });
             if removed {
                 atomic_write(
                     path,
@@ -605,6 +615,30 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_updates_the_legacy_server_in_place() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".cursor/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"mcpServers":{"engram":{"command":"legacy"},"other":{"command":"unchanged"}}}"#,
+        )
+        .unwrap();
+        let report = scan_machine_with_home(home.path()).unwrap();
+        assert!(
+            report
+                .harnesses
+                .iter()
+                .any(|h| h.id == HarnessId::Cursor && h.engram_connected)
+        );
+        register_engram_mcp(home.path(), &HarnessId::Cursor, "/bin/thing", "/vault").unwrap();
+        let config = read_json_config(&path).unwrap();
+        assert!(config["mcpServers"].get("engram").is_none());
+        assert_eq!(config["mcpServers"]["thatthing"]["command"], "/bin/thing");
+        assert_eq!(config["mcpServers"]["other"]["command"], "unchanged");
+    }
+
+    #[test]
     fn register_engram_mcp_across_all_builtin_harnesses() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
@@ -619,7 +653,7 @@ mod tests {
         let report = scan_machine_with_home(home).unwrap();
         for h in report.harnesses {
             assert!(
-                h.mcps.iter().any(|m| m.name == "engram"),
+                h.mcps.iter().any(|m| m.name == "thatthing"),
                 "engram MCP missing in {}",
                 h.display_name
             );
@@ -648,12 +682,12 @@ mod tests {
         let read = |p: &str| -> JsonValue {
             serde_json::from_str(&fs::read_to_string(home.join(p)).unwrap()).unwrap()
         };
-        assert!(read(".cursor/mcp.json")["mcpServers"]["engram"].is_object());
+        assert!(read(".cursor/mcp.json")["mcpServers"]["thatthing"].is_object());
         let out = unregister_engram_mcp(home, &HarnessId::Cursor).unwrap();
         assert!(out.removed);
         assert_eq!(out.display_name, "Cursor");
         let cursor = read(".cursor/mcp.json");
-        assert!(cursor["mcpServers"].get("engram").is_none());
+        assert!(cursor["mcpServers"].get("thatthing").is_none());
         assert_eq!(cursor["mcpServers"]["github"]["command"], "gh-mcp");
         assert_eq!(cursor["other"], 1);
         let before = fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
@@ -674,13 +708,17 @@ mod tests {
         )
         .unwrap();
         register_engram_mcp(home, &HarnessId::OpenCode, "/bin/engram", &vault.vault_dir).unwrap();
+        assert_eq!(
+            read(".config/opencode/opencode.json")["mcp"]["thatthing"]["command"][5],
+            "opencode"
+        );
         assert!(
             unregister_engram_mcp(home, &HarnessId::OpenCode)
                 .unwrap()
                 .removed
         );
         let oc = read(".config/opencode/opencode.json");
-        assert!(oc["mcp"].get("engram").is_none());
+        assert!(oc["mcp"].get("thatthing").is_none());
         assert_eq!(
             (oc["mcp"]["linear"]["type"].as_str(), oc["theme"].as_str()),
             (Some("remote"), Some("x"))
@@ -691,7 +729,8 @@ mod tests {
         fs::write(home.join(".codex/config.toml"), original).unwrap();
         register_engram_mcp(home, &HarnessId::Codex, "/bin/engram", &vault.vault_dir).unwrap();
         let registered = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
-        assert!(registered.contains("[mcp_servers.engram]"));
+        assert!(registered.contains("[mcp_servers.thatthing]"));
+        assert!(registered.contains(r#""--profile""#) && registered.contains(r#""codex""#));
         let out = unregister_engram_mcp(home, &HarnessId::Codex).unwrap();
         assert!(out.removed);
         assert!(out.file.ends_with("config.toml"));
@@ -777,7 +816,9 @@ mod tests {
                 .unwrap();
         assert_eq!(cursor["other"], 1);
         assert_eq!(cursor["mcpServers"]["github"]["command"], "gh-mcp");
-        assert_eq!(cursor["mcpServers"]["engram"]["args"][2], "mcp");
+        assert_eq!(cursor["mcpServers"]["thatthing"]["args"][2], "mcp");
+        assert_eq!(cursor["mcpServers"]["thatthing"]["args"][3], "--profile");
+        assert_eq!(cursor["mcpServers"]["thatthing"]["args"][4], "cursor");
 
         let report = scan_machine_with_home(home).unwrap();
         let claude_desktop = report

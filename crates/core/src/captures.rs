@@ -294,7 +294,7 @@ const MAX_BASE64_PAYLOAD_BYTES: usize = (MAX_INLINE_ATTACHMENT_BYTES / 3 + 2) * 
 fn is_tracking_param(host: &str, key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     k.starts_with("utm_")
-        || (k == "s" && host == "x.com")
+        || (matches!(k.as_str(), "s" | "t") && host == "x.com")
         || matches!(
             k.as_str(),
             "fbclid"
@@ -626,7 +626,31 @@ pub fn write_capture_with_status(
         paths.ensure_dirs()?;
     }
 
-    let id = Ulid::new().to_string();
+    let (id, captured_at, _import_lock) = if let Some(raw_id) = &req.mobile_id {
+        let uuid = uuid::Uuid::parse_str(raw_id).context("invalid mobile_id")?;
+        let captured_at = req.mobile_created_at.context("missing mobile_created_at")?;
+        let millis = u64::try_from(captured_at.timestamp_millis())?;
+        if millis >= (1 << 48) {
+            bail!("mobile_created_at is out of range");
+        }
+        let id = Ulid::from_parts(millis, uuid.as_u128()).to_string();
+        let lock = capture_write_lock(paths, &id)?;
+        for entry in fs::read_dir(&paths.captures_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&id) && name.ends_with(".md") && !is_auxiliary_capture_file(&name) {
+                let item = load_capture_file(paths, &entry.path())?;
+                if item.frontmatter.id != id {
+                    bail!("mobile capture filename conflicts with another save");
+                }
+                return Ok(item);
+            }
+        }
+        (id, captured_at, Some(lock))
+    } else {
+        (Ulid::new().to_string(), Utc::now(), None)
+    };
     let source_url = req
         .source_url
         .clone()
@@ -751,7 +775,7 @@ pub fn write_capture_with_status(
         domain: source_url.as_deref().and_then(extract_domain),
         source_url,
         attachment_path: attachment_rel,
-        captured_at: Utc::now(),
+        captured_at,
         space: resolved_space,
         intent: clean_intent,
         tags,
@@ -891,17 +915,144 @@ pub fn is_auxiliary_capture_file(path: &str) -> bool {
     path.contains(".conflict-") || path.contains(".engram-tmp-")
 }
 
-pub fn list_captures(paths: &VaultPaths) -> Result<Vec<CaptureItem>> {
-    if !paths.captures_dir.exists() {
-        return Ok(Vec::new());
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureScanIssueKind {
+    Walk,
+    Unreadable,
+    Malformed,
+    DuplicateId,
+}
+
+impl CaptureScanIssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Walk => "walk",
+            Self::Unreadable => "unreadable",
+            Self::Malformed => "malformed",
+            Self::DuplicateId => "duplicate_id",
+        }
     }
-    let mut items = Vec::new();
-    for entry in WalkDir::new(&paths.captures_dir)
-        .min_depth(1)
-        .max_depth(3)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaptureScanIssue {
+    pub kind: CaptureScanIssueKind,
+    pub rel_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub message: String,
+}
+
+impl CaptureScanIssue {
+    pub fn covers(&self, rel_path: &str) -> bool {
+        match self.kind {
+            CaptureScanIssueKind::DuplicateId => false,
+            CaptureScanIssueKind::Walk => {
+                let dir = self.rel_path.trim_end_matches('/');
+                dir.is_empty()
+                    || rel_path == dir
+                    || rel_path
+                        .strip_prefix(dir)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+            CaptureScanIssueKind::Unreadable | CaptureScanIssueKind::Malformed => {
+                self.rel_path == rel_path
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for CaptureScanIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.kind.as_str(),
+            self.rel_path,
+            self.message
+        )
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CaptureScan {
+    pub items: Vec<CaptureItem>,
+    pub duplicates: Vec<CaptureItem>,
+    pub issues: Vec<CaptureScanIssue>,
+}
+
+impl CaptureScan {
+    pub fn blocks_removal_of(&self, rel_path: &str) -> bool {
+        self.issues.iter().any(|issue| issue.covers(rel_path))
+    }
+}
+
+fn vault_rel(paths: &VaultPaths, path: &Path) -> String {
+    path.strip_prefix(&paths.root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn is_canonical_capture_name(item: &CaptureItem) -> bool {
+    let id = item.frontmatter.id.as_str();
+    let name = item.rel_path.rsplit('/').next().unwrap_or(&item.rel_path);
+    name.strip_prefix(id)
+        .is_some_and(|rest| rest == ".md" || rest.starts_with('-'))
+}
+
+pub fn scan_captures(paths: &VaultPaths) -> Result<CaptureScan> {
+    let mut scan = CaptureScan::default();
+    match fs::metadata(&paths.captures_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            scan.issues.push(CaptureScanIssue {
+                kind: CaptureScanIssueKind::Walk,
+                rel_path: vault_rel(paths, &paths.captures_dir),
+                id: None,
+                message: "captures path is not a directory".into(),
+            });
+            return Ok(scan);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !paths.root.exists() => {
+            bail!("vault root {} does not exist", paths.root.display());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scan.issues.push(CaptureScanIssue {
+                kind: CaptureScanIssueKind::Walk,
+                rel_path: vault_rel(paths, &paths.captures_dir),
+                id: None,
+                message: "captures directory is missing".into(),
+            });
+            return Ok(scan);
+        }
+        Err(e) => {
+            scan.issues.push(CaptureScanIssue {
+                kind: CaptureScanIssueKind::Walk,
+                rel_path: vault_rel(paths, &paths.captures_dir),
+                id: None,
+                message: format!("cannot open captures directory: {e}"),
+            });
+            return Ok(scan);
+        }
+    }
+
+    let mut found = Vec::new();
+    for entry in WalkDir::new(&paths.captures_dir).min_depth(1).max_depth(3) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                let at = e.path().unwrap_or(&paths.captures_dir);
+                scan.issues.push(CaptureScanIssue {
+                    kind: CaptureScanIssueKind::Walk,
+                    rel_path: vault_rel(paths, at),
+                    id: None,
+                    message: format!("cannot list directory entry: {e}"),
+                });
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -909,20 +1060,69 @@ pub fn list_captures(paths: &VaultPaths) -> Result<Vec<CaptureItem>> {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let rel = path
-            .strip_prefix(&paths.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = vault_rel(paths, path);
         if is_auxiliary_capture_file(&rel) {
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(path)
-            && let Ok(item) = parse_capture_markdown(&raw, rel)
-        {
-            items.push(item);
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                scan.issues.push(CaptureScanIssue {
+                    kind: CaptureScanIssueKind::Unreadable,
+                    rel_path: rel,
+                    id: None,
+                    message: format!("cannot read file: {e}"),
+                });
+                continue;
+            }
+        };
+        match parse_capture_markdown(&raw, rel.clone()) {
+            Ok(item) => found.push(item),
+            Err(e) => scan.issues.push(CaptureScanIssue {
+                kind: CaptureScanIssueKind::Malformed,
+                rel_path: rel,
+                id: None,
+                message: format!("cannot parse capture: {e:#}"),
+            }),
         }
     }
+
+    found.sort_by(|a, b| {
+        a.frontmatter
+            .id
+            .cmp(&b.frontmatter.id)
+            .then_with(|| is_canonical_capture_name(b).cmp(&is_canonical_capture_name(a)))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    for item in found {
+        match scan.items.last() {
+            Some(kept) if kept.frontmatter.id == item.frontmatter.id => {
+                scan.issues.push(CaptureScanIssue {
+                    kind: CaptureScanIssueKind::DuplicateId,
+                    rel_path: item.rel_path.clone(),
+                    id: Some(item.frontmatter.id.clone()),
+                    message: format!(
+                        "id {} is also used by {}; indexing that file instead",
+                        item.frontmatter.id, kept.rel_path
+                    ),
+                });
+                scan.duplicates.push(item);
+            }
+            _ => scan.items.push(item),
+        }
+    }
+    scan.items
+        .sort_by_key(|item| std::cmp::Reverse(item.frontmatter.captured_at));
+    Ok(scan)
+}
+
+pub fn list_captures(paths: &VaultPaths) -> Result<Vec<CaptureItem>> {
+    if !paths.captures_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let scan = scan_captures(paths)?;
+    let mut items = scan.items;
+    items.extend(scan.duplicates);
     items.sort_by_key(|item| std::cmp::Reverse(item.frontmatter.captured_at));
     Ok(items)
 }
@@ -1205,6 +1405,26 @@ mod tests {
     }
 
     #[test]
+    fn mobile_retry_keeps_the_original_capture_and_timestamp() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path()).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let mut req = CaptureRequest {
+            mobile_id: Some(uuid::Uuid::new_v4().to_string()),
+            mobile_created_at: Some("2026-03-12T12:34:56Z".parse().unwrap()),
+            content: "on the train".into(),
+            ..Default::default()
+        };
+        let original = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
+        req.content = "a stale retry".into();
+        let replay = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
+        assert_eq!(original.frontmatter.id, replay.frontmatter.id);
+        assert_eq!(Some(replay.frontmatter.captured_at), req.mobile_created_at);
+        assert_eq!(replay.body, "on the train");
+        assert_eq!(list_captures(&paths).unwrap().len(), 1);
+    }
+
+    #[test]
     fn list_captures_ignores_conflict_copies_and_temp_files() {
         let tmp = TempDir::new().unwrap();
         let cfg = init_vault(tmp.path()).unwrap();
@@ -1238,6 +1458,84 @@ mod tests {
             .unwrap();
         assert_eq!(read.rel_path, live.rel_path);
         assert_eq!(read.body, "live body");
+    }
+
+    #[test]
+    fn scan_reports_malformed_unreadable_and_duplicate_captures() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path()).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let req = CaptureRequest {
+            content: "kept body".into(),
+            intent: "kept intent".into(),
+            title: Some("Kept".into()),
+            ..Default::default()
+        };
+        let kept = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
+        let raw = fs::read_to_string(paths.root.join(&kept.rel_path)).unwrap();
+        fs::write(paths.captures_dir.join("zz-copy.md"), &raw).unwrap();
+        fs::write(paths.captures_dir.join("broken.md"), "no frontmatter here").unwrap();
+        fs::write(paths.captures_dir.join("x.conflict-mac-r1-1.md"), "junk").unwrap();
+        fs::write(paths.captures_dir.join(".engram-tmp-9.md"), "junk").unwrap();
+
+        let scan = scan_captures(&paths).unwrap();
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0].rel_path, kept.rel_path);
+        assert_eq!(scan.duplicates.len(), 1);
+        assert_eq!(scan.duplicates[0].rel_path, "captures/zz-copy.md");
+
+        let kinds: Vec<_> = scan
+            .issues
+            .iter()
+            .map(|i| (i.kind, i.rel_path.as_str()))
+            .collect();
+        assert!(kinds.contains(&(CaptureScanIssueKind::Malformed, "captures/broken.md")));
+        assert!(kinds.contains(&(CaptureScanIssueKind::DuplicateId, "captures/zz-copy.md")));
+        assert_eq!(
+            scan.issues.len(),
+            2,
+            "conflict and temp files are not issues"
+        );
+        assert!(scan.blocks_removal_of("captures/broken.md"));
+        assert!(!scan.blocks_removal_of("captures/zz-copy.md"));
+        assert!(!scan.blocks_removal_of(&kept.rel_path));
+
+        assert_eq!(list_captures(&paths).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_reports_unreadable_files_and_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path()).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let locked_file = paths.captures_dir.join("locked.md");
+        fs::write(&locked_file, "---\nid: x\n---\n").unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_dir = paths.captures_dir.join("nested");
+        fs::create_dir(&locked_dir).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let readable = fs::read_to_string(&locked_file).is_ok();
+        let scan = scan_captures(&paths).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+
+        assert!(scan.issues.iter().any(|i| {
+            i.kind == CaptureScanIssueKind::Unreadable && i.rel_path == "captures/locked.md"
+        }));
+        assert!(
+            scan.issues.iter().any(|i| {
+                i.kind == CaptureScanIssueKind::Walk && i.rel_path == "captures/nested"
+            })
+        );
+        assert!(scan.blocks_removal_of("captures/locked.md"));
+        assert!(scan.blocks_removal_of("captures/nested/a.md"));
+        assert!(!scan.blocks_removal_of("captures/nested-other.md"));
     }
 
     fn link(target: &str, source: engram_protocol::LinkSource, weight: f32) -> CaptureLink {

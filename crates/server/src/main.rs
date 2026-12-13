@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Engram sync server listening on http://{addr}");
+    tracing::info!("That Thing sync server listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }

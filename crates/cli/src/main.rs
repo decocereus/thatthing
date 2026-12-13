@@ -1,3 +1,5 @@
+mod agents;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use engram_core::{
@@ -9,8 +11,8 @@ use engram_daemon::{
     VaultStoreIndexSink, build_status, connect_harnesses, resolve_stdio_daemon_url, run_daemon,
 };
 use engram_index::{
-    BrainIndex, CaptureFilter, ClassifyInput, LocalClassifier, SemanticEngine, VaultStore,
-    capture_with_enrichment, enrich_capture_by_id, update_capture,
+    BrainIndex, CaptureFilter, ClassifyInput, LocalClassifier, ReindexReport, SemanticEngine,
+    VaultStore, capture_with_enrichment, enrich_capture_by_id, update_capture,
 };
 use engram_mcp::McpServer;
 use engram_protocol::{CaptureItem, CaptureRequest, CaptureType};
@@ -24,12 +26,13 @@ const CLI_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(
-    name = "engram",
+    name = "thing",
+    bin_name = "thing",
     version,
-    about = "Engram — your local-first Second Brain, connected to every AI app on your Mac"
+    about = "That Thing saves and searches your personal library on this Mac. https://thatthing.app"
 )]
 struct Cli {
-    /// Path to your Engram vault folder (defaults to ~/Engram or $ENGRAM_VAULT)
+    /// Path to your That Thing vault folder (defaults to ~/Engram or $ENGRAM_VAULT)
     #[arg(long, global = true, env = "ENGRAM_VAULT")]
     vault: Option<PathBuf>,
 
@@ -39,7 +42,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize an Engram vault folder
+    /// Initialize a That Thing vault folder
     Init,
     /// Scan installed AI harnesses (Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, Antigravity) for MCP connections
     Scan {
@@ -51,7 +54,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Connect the `engram mcp` server to one or all installed AI apps (alias: `connect`)
+    /// Connect the `thing mcp` server to one or all installed AI apps (alias: `connect`)
     #[command(visible_alias = "connect")]
     RegisterMcp {
         /// claude-desktop, claude-code, cursor, codex, windsurf, opencode, antigravity, or all
@@ -117,13 +120,22 @@ enum Commands {
         reclassify: bool,
     },
     /// Run the fast stdio MCP server (used by Claude Code, Codex, OpenCode, Antigravity, T3 Code)
-    Mcp,
+    Mcp {
+        /// Agent permission profile from .engram/agent-policy.toml; `thing connect` sets this per app
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Set what each AI app may do through MCP and see what agents read
+    Agents {
+        #[command(subcommand)]
+        command: agents::AgentsCommand,
+    },
     /// Print or generate a bearer token for securing the Streamable HTTP `/mcp` endpoint (e.g. for Grok Bot via tunnel)
     McpToken {
         #[arg(long)]
         rotate: bool,
     },
-    /// Connect this device to an Engram sync server
+    /// Connect this device to a That Thing sync server
     Login {
         #[arg(long, default_value = "http://127.0.0.1:47890")]
         server: String,
@@ -151,7 +163,7 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "engram=info,engram_daemon=info".into()),
+                .unwrap_or_else(|_| "engram=info,engram_daemon=info,engram_mcp=warn".into()),
         )
         .init();
 
@@ -161,7 +173,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Init => {
             let cfg = init_vault(&vault_root)?;
-            println!("Initialized Engram vault at {}", cfg.vault_dir);
+            println!("Initialized That Thing vault at {}", cfg.vault_dir);
             println!("  device_id: {}", cfg.device_id);
             println!("  spaces:    {}", cfg.spaces.len());
         }
@@ -177,14 +189,14 @@ async fn main() -> Result<()> {
             let (paths, cfg) = load_or_init_config(&vault_root)?;
             let idx = BrainIndex::open(&paths.index_db)?;
             if idx.count()? == 0 {
-                let _ = idx.reindex_from_vault(&paths);
+                lazy_reindex(&idx, &paths);
             }
             let sync = SyncEngine::new(paths);
             let status = build_status(&cfg, &idx, &sync);
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                println!("Engram v{}", status.version);
+                println!("That Thing v{}", status.version);
                 println!("  Vault:    {}", status.vault_dir);
                 println!("  Device:   {} ({})", status.device_name, status.device_id);
                 println!(
@@ -210,12 +222,12 @@ async fn main() -> Result<()> {
             let results = connect_harnesses(&home, &harness, &bin, &paths.root.to_string_lossy());
             if results.is_empty() {
                 println!(
-                    "No supported AI apps detected. Install one (Claude Desktop, Cursor, …) or name it explicitly, e.g. `engram connect cursor`."
+                    "No supported AI apps detected. Install one (Claude Desktop, Cursor, …) or name it explicitly, e.g. `thing connect cursor`."
                 );
             }
             for r in results {
                 match (&r.file, &r.error) {
-                    (Some(f), _) => println!("Connected Engram to {} ({f})", r.display_name),
+                    (Some(f), _) => println!("Connected That Thing to {} ({f})", r.display_name),
                     (None, Some(e)) => eprintln!("Skipped {}: {e}", r.display_name),
                     _ => {}
                 }
@@ -278,7 +290,7 @@ async fn main() -> Result<()> {
             let has_embeddings = {
                 let idx = BrainIndex::open(&paths.index_db)?;
                 if idx.count()? == 0 {
-                    let _ = idx.reindex_from_vault(&paths);
+                    lazy_reindex(&idx, &paths);
                 }
                 idx.has_any_embeddings()?
             };
@@ -352,7 +364,7 @@ async fn main() -> Result<()> {
             let (paths, cfg) = load_or_init_config(&vault_root)?;
             let idx = BrainIndex::open(&paths.index_db)?;
             if idx.count()? == 0 {
-                let _ = idx.reindex_from_vault(&paths);
+                lazy_reindex(&idx, &paths);
             }
             let counts = idx.space_counts(&cfg.spaces)?;
             if json {
@@ -365,8 +377,16 @@ async fn main() -> Result<()> {
         }
         Commands::Reindex => {
             let (paths, cfg) = load_or_init_config(&vault_root)?;
-            let n = BrainIndex::open(&paths.index_db)?.reindex_from_vault(&paths)?;
+            let report = BrainIndex::open(&paths.index_db)?.reindex_from_vault(&paths)?;
+            let n = report.indexed;
             println!("Reindexed {n} capture(s) into {}", paths.index_db.display());
+            if !report.removed.is_empty() {
+                println!(
+                    "Removed {} capture(s) whose files are gone",
+                    report.removed.len()
+                );
+            }
+            print_reindex_warnings(&report);
             if let Some(engine) = load_semantic(&cfg).await {
                 let model = engine.model_id();
                 match engine.backfill(&paths.index_db).await {
@@ -469,7 +489,8 @@ async fn main() -> Result<()> {
             }
             println!("Enriched {updated} capture(s).");
         }
-        Commands::Mcp => {
+        Commands::Agents { command } => agents::run(&vault_root, command)?,
+        Commands::Mcp { profile } => {
             let pending: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
             let http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -505,7 +526,7 @@ async fn main() -> Result<()> {
                 (http.clone(), vault_root.clone(), pending.clone());
             let (profile_http, profile_vault, profile_pending) =
                 (http, vault_root.clone(), pending.clone());
-            let server = McpServer::new(vault_root)
+            let mut server = McpServer::new(vault_root)
                 .with_read_observer(Arc::new(move |capture_id, agent| {
                     notify(
                         read_http.clone(),
@@ -533,6 +554,9 @@ async fn main() -> Result<()> {
                         None,
                     );
                 }));
+            if let Some(profile) = profile {
+                server = server.with_launch_profile(&profile)?;
+            }
             server.run_stdio().await?;
             let handles = std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner()));
             if !handles.is_empty() {
@@ -562,7 +586,7 @@ async fn main() -> Result<()> {
             println!("Connected device to {server}");
             println!("  vault_id:   {}", reg.vault_id);
             println!("  latest_rev: {}", reg.latest_rev);
-            println!("  next step:  run `engram sync --passphrase <your-passphrase>`");
+            println!("  next step:  run `thing sync --passphrase <your-passphrase>`");
         }
         Commands::Sync { passphrase } => {
             let (paths, cfg) = load_or_init_config(&vault_root)?;
@@ -570,7 +594,7 @@ async fn main() -> Result<()> {
                 .sync
                 .key_salt_b64
                 .as_deref()
-                .context("vault key salt missing (run `engram login` first)")?;
+                .context("vault key salt missing (run `thing login` first)")?;
             let key = VaultKey::derive_from_passphrase(&passphrase, salt)?;
             let store = Arc::new(VaultStore::open(&vault_root)?);
             let engine =
@@ -605,8 +629,21 @@ async fn perform_capture(vault_root: &PathBuf, req: CaptureRequest) -> Result<Ca
     Ok(capture_with_enrichment(&paths, &cfg, req).await?.item)
 }
 
+fn lazy_reindex(idx: &BrainIndex, paths: &VaultPaths) {
+    match idx.reindex_from_vault(paths) {
+        Ok(report) => print_reindex_warnings(&report),
+        Err(e) => eprintln!("warning: reindex failed: {e:#}"),
+    }
+}
+
+fn print_reindex_warnings(report: &ReindexReport) {
+    for line in report.warnings() {
+        eprintln!("warning: {line}");
+    }
+}
+
 fn print_scan_report(report: &engram_protocol::ScanReport) {
-    println!("=== Engram Harness Scan ===");
+    println!("That Thing connected apps");
     for h in &report.harnesses {
         let state = if h.detected {
             if h.engram_connected {

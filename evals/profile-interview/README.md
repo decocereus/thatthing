@@ -1,6 +1,6 @@
 # Profile Interview Eval Harness (`evals/profile-interview/`)
 
-Deterministic + live multi-model evaluation harness for Engram's versioned `"Teach Engram about me"` interview prompt ([prompt_v1.md](./prompt_v1.md)).
+Deterministic + live multi-model evaluation harness for That Thing's versioned `"Teach That Thing about me"` interview prompt ([prompt_v1.md](./prompt_v1.md)).
 
 `crates/core/src/profile.rs` asserts in `cargo test` that `PROFILE_INTERVIEW_PROMPT_V1` stays byte-identical to `prompt_v1.md`.
 

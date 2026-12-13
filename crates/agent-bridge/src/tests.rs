@@ -387,7 +387,7 @@ async fn claude_driver_streams_and_reports_auth_errors() {
     assert!(args.contains("--permission-mode dontAsk"), "{args}");
     assert!(args.contains("--tools "), "{args}");
     assert!(args.contains("--strict-mcp-config"), "{args}");
-    assert!(args.contains("--disallowedTools mcp__engram__brain_capture,mcp__engram__brain_update,mcp__engram__brain_delete,mcp__engram__brain_link,mcp__engram__brain_unlink,mcp__engram__brain_space_create,mcp__engram__brain_space_delete,mcp__engram__brain_profile_update,mcp__engram__brain_video_transcript,mcp__engram__brain_video_frames,Bash,Edit,Write,NotebookEdit"), "{args}");
+    assert!(args.contains("--disallowedTools mcp__thatthing__brain_capture,mcp__thatthing__brain_update,mcp__thatthing__brain_delete,mcp__thatthing__brain_link,mcp__thatthing__brain_unlink,mcp__thatthing__brain_space_create,mcp__thatthing__brain_space_delete,mcp__thatthing__brain_profile_update,mcp__thatthing__brain_video_transcript,mcp__thatthing__brain_video_frames,Bash,Edit,Write,NotebookEdit"), "{args}");
     assert!(
         !args.contains("--mcp-config"),
         "without an MCP endpoint no --mcp-config is passed: {args}"
@@ -411,7 +411,7 @@ async fn claude_driver_streams_and_reports_auth_errors() {
     assert!(args.contains("--strict-mcp-config"), "{args}");
     assert!(args.contains("--mcp-config "), "{args}");
     assert!(
-        args.contains("--allowedTools mcp__engram__brain_search"),
+        args.contains("--allowedTools mcp__thatthing__brain_search"),
         "{args}"
     );
     assert!(
@@ -427,6 +427,21 @@ async fn claude_driver_streams_and_reports_auth_errors() {
         !std::path::Path::new(cfg_path).exists(),
         "temp MCP config cleaned up: {cfg_path}"
     );
+
+    let (tx, rx) = mpsc::channel(16);
+    mcp_bridge
+        .stream_prompt_with(&h, "Question: which of those?".into(), AskTools::None, tx)
+        .await;
+    assert!(matches!(
+        collect(rx).await.last().unwrap(),
+        AskEvent::Done { .. }
+    ));
+    let args = std::fs::read_to_string(state.path().join("args.txt")).unwrap();
+    assert!(
+        !args.contains("--mcp-config") && !args.contains("--allowedTools"),
+        "a scoped ask gets no That Thing MCP tools: {args}"
+    );
+    assert!(args.contains("--strict-mcp-config"), "{args}");
 }
 
 #[tokio::test]
@@ -521,7 +536,7 @@ async fn acp_agent_full_session_streams_chunks() {
         other => panic!("expected done, got {other:?}"),
     }
     let log: Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
-    assert_eq!(log["client"]["name"], "engram");
+    assert_eq!(log["client"]["name"], "thatthing");
     assert_eq!(log["prompt"], "What did I save about hooks?");
     assert_eq!(log["session_new"]["cwd"], state.path().to_str().unwrap());
     assert_eq!(
