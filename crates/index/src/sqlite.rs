@@ -241,10 +241,10 @@ const HIT_COLUMNS: &str = "c.id, c.capture_type, c.title, c.author, c.space, c.i
      c.group_path, c.media_category, \
      (SELECT COUNT(*) FROM capture_links l WHERE l.source_id = c.id AND (l.target_kind != 'capture' OR EXISTS (SELECT 1 FROM captures t WHERE t.id = l.target_id AND t.status != 'archived'))) \
        + (SELECT COUNT(*) FROM capture_links l WHERE l.target_id = c.id AND l.target_kind = 'capture' AND EXISTS (SELECT 1 FROM captures s WHERE s.id = l.source_id AND s.status != 'archived')), \
-     a.access_count, a.agent_reads, a.last_agent, c.handoffs_json";
+     a.access_count, a.agent_reads, a.last_agent, c.handoffs_json, c.capture_key";
 const HIT_FROM: &str = "captures c LEFT JOIN capture_activity a ON a.capture_id = c.id";
-const EXTRA_COL: usize = 27;
-const SCHEMA_VERSION: i64 = 2;
+const EXTRA_COL: usize = 28;
+const SCHEMA_VERSION: i64 = 3;
 const FTS_CANDIDATES: usize = 200;
 const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
@@ -440,6 +440,7 @@ impl BrainIndex {
             ("media_category", "TEXT"),
             ("links_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("handoffs_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("capture_key", "TEXT"),
         ] {
             if !existing.contains(col) {
                 self.conn
@@ -453,6 +454,7 @@ impl BrainIndex {
              CREATE INDEX IF NOT EXISTS idx_captures_space_captured ON captures(space, captured_at DESC);
              CREATE INDEX IF NOT EXISTS idx_captures_pinned_captured ON captures(pinned DESC, captured_at DESC);
              CREATE INDEX IF NOT EXISTS idx_captures_group_path ON captures(group_path);
+             CREATE INDEX IF NOT EXISTS idx_captures_capture_key ON captures(capture_key);
              CREATE INDEX IF NOT EXISTS idx_captures_media_category ON captures(media_category);
              CREATE INDEX IF NOT EXISTS idx_capture_activity_last_accessed ON capture_activity(last_accessed_at DESC);",
         )?;
@@ -606,9 +608,10 @@ impl BrainIndex {
                     id, capture_type, title, author, source_url, attachment_path,
                     captured_at, space, intent, tags_json, confidence, status, rel_path, body,
                     domain, thumbnail_url, duration_secs, word_count, summary, pinned, normalized_url,
-                    enrichment_status, embed_hash, group_path, media_category, links_json, handoffs_json
+                    enrichment_status, embed_hash, group_path, media_category, links_json, handoffs_json,
+                    capture_key
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, '[]', ?26)
+                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, '[]', ?26, ?27)
                 ON CONFLICT(id) DO UPDATE SET
                     capture_type = excluded.capture_type,
                     title = excluded.title,
@@ -634,7 +637,8 @@ impl BrainIndex {
                     embed_hash = excluded.embed_hash,
                     group_path = excluded.group_path,
                     media_category = excluded.media_category,
-                    handoffs_json = excluded.handoffs_json
+                    handoffs_json = excluded.handoffs_json,
+                    capture_key = excluded.capture_key
                 RETURNING rowid
                 "#,
             )?
@@ -666,6 +670,7 @@ impl BrainIndex {
                     group,
                     media_category,
                     handoffs_json,
+                    fm.key,
                 ],
                 |r| r.get(0),
             )?;
@@ -1112,6 +1117,18 @@ impl BrainIndex {
             .collect())
     }
 
+    /// Two devices can each create the same key while offline. The oldest active capture wins.
+    pub fn id_for_key(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM captures WHERE capture_key = ?1
+                 ORDER BY (status = 'archived') ASC, id ASC LIMIT 1",
+            )?
+            .query_row(params![key], |r| r.get(0))
+            .optional()?)
+    }
+
     pub fn resolve_id(&self, id: &str) -> Result<Option<String>> {
         let id = id.trim();
         if id.is_empty() {
@@ -1124,6 +1141,9 @@ impl BrainIndex {
             .optional()?;
         if exact.is_some() {
             return Ok(exact);
+        }
+        if let Some(keyed) = self.id_for_key(id)? {
+            return Ok(Some(keyed));
         }
         let mut stmt = self.conn.prepare_cached(
             "SELECT id FROM captures WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2",
@@ -2048,6 +2068,7 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
                 .and_then(|s| serde_json::from_str::<Vec<engram_protocol::CaptureHandoff>>(&s).ok())
                 .and_then(|mut v| v.pop()),
             source_anchor: None,
+            key: r.get(27)?,
         },
         body,
         fts_score,

@@ -41,8 +41,11 @@ Also write a profile summary under 3,500 characters, using these exact sections:
 Then ask for my explicit OK or edits. Save nothing before I approve.
 
 ## 5. Save after I approve
-- Save each approved note with `brain_capture`: `type: "note"`, a fitting `space` and `group`, an `intent` saying why it matters and when it should resurface, `tags` such as `about-me`, and `author` set to your own name.
-- Connect related notes with `brain_link`, giving a short reason for each link.
+- Save all approved notes and their links with one `brain_capture_batch` call. Give each note `type: "note"`, a fitting `space` and `group`, an `intent` saying why it matters and when it should resurface, `tags` such as `about-me`, and `author` set to your own name.
+- Give each note a short, stable `key`, so a later export updates it instead of adding a copy: `about-me/goals` for a topic, `people/<name>`, `orgs/<name>` or `tools/<name>` for a person, organization, tool or bot.
+- If a note already exists without a key, add one with `brain_update`, then save to that key.
+- In `links`, connect related notes and give a short reason for each.
+- If an item comes back as `conflict`, I edited that note. Merge my text with yours, show me the result, and send it again with `overwrite: true` once I approve.
 - Save the profile summary with `brain_profile_update`. If that tool is missing, or `brain_profile_get` returned `can_update: false`, show me the summary to paste into That Thing under Settings, Profile.
 - Tell me the IDs and titles of what you saved.
 

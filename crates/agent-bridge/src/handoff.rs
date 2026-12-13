@@ -481,6 +481,8 @@ pub(crate) mod tests {
                     weight: 1.0,
                 }],
                 handoffs: vec![],
+                key: None,
+                synced_hash: None,
             },
             body: body.into(),
             rel_path: format!("captures/{id}.md"),

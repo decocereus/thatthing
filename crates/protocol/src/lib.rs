@@ -473,6 +473,12 @@ pub struct CaptureFrontmatter {
     pub links: Vec<CaptureLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<CaptureHandoff>,
+    /// Stable name an agent uses to update this capture in place, e.g. `about-me/bots`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Hash of the text as last written through `key`. A different hash now means someone else edited it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_hash: Option<String>,
 }
 
 fn default_status_active() -> String {
@@ -647,6 +653,8 @@ pub struct SearchHit {
     pub last_handoff: Option<CaptureHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_anchor: Option<SourceAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,6 +728,9 @@ pub struct CaptureRequest {
     pub media_category: Option<String>,
     #[serde(default)]
     pub links: Vec<CaptureLink>,
+    /// Set by the batch save, which checks that the key is free. Clients cannot send it here.
+    #[serde(skip)]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1541,6 +1552,8 @@ pub struct CapturePatchRequest {
     pub links: Option<Vec<CaptureLinkInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links_mode: Option<LinksMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[cfg(test)]

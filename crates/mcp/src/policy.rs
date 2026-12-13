@@ -262,7 +262,11 @@ pub fn classify(tool: &str) -> ToolClass {
         "brain_search" | "brain_recall" | "brain_recent" | "brain_get" | "brain_related"
         | "brain_graph" | "brain_list_spaces" | "setup_status" => ToolClass::Read,
         "brain_video_transcript" | "brain_video_frames" => ToolClass::Video,
-        "brain_capture" | "brain_update" | "brain_link" | "brain_unlink" => ToolClass::Write,
+        "brain_capture"
+        | "brain_capture_batch"
+        | "brain_update"
+        | "brain_link"
+        | "brain_unlink" => ToolClass::Write,
         "brain_delete" => ToolClass::Delete,
         "brain_space_create" => ToolClass::SpaceCreate,
         "brain_space_delete" => ToolClass::SpaceDelete,

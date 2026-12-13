@@ -1,9 +1,10 @@
+use crate::batch::lock_capture_keys;
 use crate::decisions::DecisionEngine;
 use crate::pipeline::{
     CaptureOutcome, SpaceError, analyze_capture_on, apply_auto_links, apply_capture_patch,
     capture_with_enrichment_on, capture_without_enrichment_on, create_space, delete_capture_locked,
-    delete_space, enrich_capture_on, link_capture, read_capture_indexed, unlink_capture,
-    update_capture, validate_capture_patch,
+    delete_space, enrich_capture_on, link_capture, read_capture_indexed, record_replaced_text,
+    remove_capture_history, unlink_capture, update_capture, validate_capture_patch,
 };
 use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
@@ -142,8 +143,14 @@ impl VaultStore {
         id_or_prefix: &str,
         req: &CapturePatchRequest,
         link_source: LinkSource,
+        editor: &str,
     ) -> std::result::Result<PatchOutcome, PatchError> {
         self.write(|idx| {
+            let _keys = req
+                .key
+                .is_some()
+                .then(|| lock_capture_keys(&self.paths))
+                .transpose()?;
             let Some(resolved_id) = idx.resolve_id(id_or_prefix)? else {
                 return Ok(Err(PatchError::NotFound(format!(
                     "capture not found: {id_or_prefix}"
@@ -156,7 +163,9 @@ impl VaultStore {
             let mut changed = false;
             let mut ocr_merged = false;
             let Some(item) = update_capture(&self.paths, idx, &resolved_id, |item| {
+                let before = item.clone();
                 let (c, o) = apply_capture_patch(item, &validated, link_source);
+                record_replaced_text(&self.paths, &before, item, editor)?;
                 changed = c;
                 ocr_merged = o;
                 Ok(c)
@@ -288,6 +297,7 @@ impl VaultStore {
                     if idx.rel_path_for_id(&id)?.as_deref() == Some(norm.as_str()) && !full.exists()
                     {
                         idx.delete_capture(&id)?;
+                        remove_capture_history(&self.paths, &id);
                         delta.removed_ids.push(id);
                     }
                 }
