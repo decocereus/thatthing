@@ -1,78 +1,65 @@
 ---
-import { areas } from "../domain/Areas.ts";
-import { guessArea } from "../domain/Filing.ts";
-import { demoThoughts } from "../scripts/capture.ts";
-import { markDots } from "./mark.ts";
-
-const thought = demoThoughts[0]!;
-const area = guessArea(thought)!;
+import { kinds, examples } from "../domain/Saves";
+import Icon from "./Icon.astro";
+import Mark from "./Mark.astro";
+import LibraryScreen from "./LibraryScreen.astro";
+const glyphs = ["library", "note", "link", "image"] as const;
 ---
 
-<div class="cap" data-capture>
-  <div class="toast" role="status"></div>
-  <div class="panel open" style={`--ac:var(--a${area})`}>
-    <div class="rowi">
-      <span class="mk">
-        <svg viewBox="0 0 100 100" aria-hidden="true">
-          <g class="ring">
-            {markDots.map((dot, index) => (
-              <circle
-                class="rd"
-                cx={dot.cx}
-                cy={dot.cy}
-                r={dot.r}
-                fill="currentColor"
-                style={`--i:${index}`}
-              />
-            ))}
-          </g>
-          <circle class="core" cx="50" cy="50" r="8.5" />
-        </svg>
-      </span>
-      <div class="field">
-        <input
-          class="gh"
-          type="text"
-          value={thought}
-          placeholder="What’s on your mind?"
-          aria-label="Capture a thought"
-          autocomplete="off"
-          autocapitalize="none"
-          spellcheck="false"
-          enterkeyhint="done"
-        />
-        <span class="mir" aria-hidden="true">
-          <span class="mirt">
-            <span class="mirw">{thought}</span>
-            <span class="caret"></span>
-          </span>
-        </span>
+<div class="capture">
+  <aside>
+    <div class="wordmark">
+      <Mark size={26} />
+      That Thing
+    </div>
+    <div class="filters" aria-label="Filter saves" role="group">
+      {kinds.map((kind, i) => (
+        <button type="button" data-kind={kind} aria-pressed={i === 0 ? "true" : "false"}>
+          <Icon name={glyphs[i]!} />
+          {kind}
+        </button>
+      ))}
+    </div>
+    <button class="start-note" type="button" data-new>
+      <Icon name="plus" />
+      New note
+    </button>
+  </aside>
+  <div class="workspace">
+    <div class="tools">
+      <h3 data-title>{kinds[0]}</h3>
+      <button type="button" class="search-shortcut" data-recall>
+        <Icon name="search" />
+        Search your memories…
+      </button>
+      <button type="button" data-new aria-label="New note" class="mobile-add">
+        <Icon name="plus" />
+      </button>
+    </div>
+    <LibraryScreen initial={examples[0]!} />
+    <form data-compose hidden>
+      <input
+        name="title"
+        autocomplete="off"
+        maxlength="80"
+        placeholder="Note title"
+        required
+        aria-label="Note title"
+        pattern=".*\S.*"
+      />
+      <textarea
+        name="body"
+        maxlength="450"
+        aria-label="Note text"
+        placeholder="What do you want to remember?"
+      ></textarea>
+      <div class="compose-actions">
+        <span>Only in this tab</span>
+        <button type="button" data-cancel>
+          Cancel
+        </button>
+        <button type="submit">Save</button>
       </div>
-    </div>
-    <div class="foot">
-      <span>
-        <kbd>↵</kbd>Save
-      </span>
-      <span class="opt">
-        <kbd>esc</kbd>Close
-      </span>
-      <span class="sp"></span>
-      <span>
-        <i class="dot" style={`background:var(--a${area})`}></i>
-        <span class="roll">
-          <span>
-            Filing under <b>{areas[area]!.name}</b>
-          </span>
-        </span>
-      </span>
-    </div>
+    </form>
   </div>
-  <button class="pill" type="button" tabindex="-1">
-    <kbd>⌥ Space</kbd>to capture
-  </button>
 </div>
-
-<script>
-  import { initCapture } from "../scripts/capture.ts";
-  document.querySelectorAll<HTMLElement>("[data-capture]").forEach(initCapture);
-</script>

@@ -1,17 +1,20 @@
 ---
-import { markDots } from "./mark.ts";
-
 interface Props {
   size: number;
 }
 const { size } = Astro.props;
 ---
 
-<span class="mark" style={`width:${size}px;height:${size}px`}>
-  <svg viewBox="0 0 100 100" aria-hidden="true">
-    {markDots.map((dot) => (
-      <circle cx={dot.cx} cy={dot.cy} r={dot.r} fill="currentColor" />
-    ))}
-    <circle cx="50" cy="50" r="8.5" fill="var(--acc)" />
-  </svg>
-</span>
+<svg class="mark" aria-hidden="true" width={size} height={size * 0.72} viewBox="0 0 100 72">
+  <circle class="core" cx="50" cy="14" r="12" fill="var(--sun)" />
+  {[34, 47, 60].map((y, i) => (
+    <path
+      class="wave"
+      d={`M${12 - i * 4} ${y} C30 ${y - 12} 36 ${y + 7} 50 ${y + 7} S70 ${y - 12} ${88 + i * 4} ${y}`}
+      fill="none"
+      stroke="currentColor"
+      stroke-width={4 + i * 0.6}
+      stroke-linecap="round"
+    />
+  ))}
+</svg>

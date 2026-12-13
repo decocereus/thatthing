@@ -1,6 +1,6 @@
-# Engram website
+# That Thing website
 
-The marketing page, built as a static Astro site with about 3 KB of JavaScript.
+The marketing page, built as a static Astro site with TypeScript for the interactive previews.
 
 ## Commands
 
@@ -13,13 +13,14 @@ TypeScript is pinned to 6 because `astro check` does not support TypeScript 7 ye
 ## Layout
 
 - `src/pages/index.astro` is the page, in page order.
-- `src/components/` holds the Astro components. `HeroShot`, `CaptureDemo` and `BrainGrowth` each end with a `<script>` that starts their behaviour.
+- `src/components/` holds the Astro components. `HeroShot`, `Install` and `BrainGrowth` each end with a `<script>` that starts their behaviour.
 - `src/scripts/` holds that behaviour as plain TypeScript working on the DOM.
-- `src/domain/` holds the sample data and pure logic: areas, the brain's dots, the filing guess, the saves in the app window.
-- `src/styles/` is plain CSS. `tokens.css` is the Mac app's Graphite Quiet tokens, `app-window.css` draws the app window, `site.css` is the page, `capture.css` is the capture demo.
+- `src/domain/` holds sample data and the logic for local search, filing, and the library graph.
+- `src/styles/` is plain CSS. `tokens.css` holds the shared palette and type choices, `app-window.css` draws the app window, `site.css` is the page, `capture.css` is the capture demo.
 
-## Rules
+## Design
 
-- No cards. Structure comes from the two guide lines, hairlines, lists and type.
-- Sentences with chips in them stay on one line in the markup. A line break there puts a space before the punctuation.
-- The design source is `docs/design/explorations/engram-website.html`.
+- Follow [That Thing’s brand guide](../../docs/design/brand.md) for type, color, and artwork.
+- Keep sections open. Use hairlines between them and reserve window chrome for product previews.
+- Keep the headline and folder in separate grid columns. Stack them on phones. The tour works entirely in memory and must never send visitor notes to an agent or server.
+- Integration logos in `public/integrations/` come from `@lobehub/icons-static-svg` 1.107.0 with the MIT license in that directory.

@@ -1,116 +1,48 @@
-type SaveKind = "note" | "voice" | "article";
-
-interface RecentSave {
-  readonly kind: SaveKind;
-  readonly title: string;
-  readonly area: string;
-  readonly status: string;
-  readonly byAgent: boolean;
-  readonly time: string;
+export const kinds = ["All Items", "Notes", "Links", "Screenshots"] as const;
+export type Category = (typeof kinds)[number];
+export interface Save {
+  title: string;
+  kind: Exclude<Category, "All Items">;
+  text: string;
+  date: string;
+  why?: string;
+  photo?: boolean;
+  points?: string[];
 }
 
-export const recentSaves: ReadonlyArray<RecentSave> = [
+export const examples: Save[] = [
   {
-    kind: "note",
-    title: "what if the credits run backwards",
-    area: "Spring Film",
-    status: "Codex picked this up",
-    byAgent: true,
-    time: "1:04 am",
+    title: "Hike in the North Cascades",
+    kind: "Notes",
+    date: "Today, 10:24 AM",
+    text: "Trail ideas for a summer trip:",
+    points: ["Maple Pass Loop", "Sahale Arm", "Camp overnight if the weather’s good"],
+    photo: true,
+    why: "Pick a route for our summer trip.",
   },
   {
-    kind: "voice",
-    title: "the intro could just be the sound of the room",
-    area: "Spring Film",
-    status: "2 connections",
-    byAgent: false,
-    time: "12:51 am",
+    title: "A field guide to alpine meadows",
+    kind: "Links",
+    date: "Yesterday",
+    text: "A guide to the wildflowers along the trail at Maple Pass. Look for glacier lilies in early summer.",
+    why: "Bring this along on the hike.",
   },
   {
-    kind: "article",
-    title: "Storytelling in thirty seconds",
-    area: "Instagram",
-    status: "3 connections",
-    byAgent: false,
-    time: "Yesterday",
-  },
-];
-
-export const suggestions: ReadonlyArray<string> = [
-  "Pick up last night’s saves",
-  "What did I save about storytelling?",
-  "Open Spring Film",
-];
-
-interface LibraryKind {
-  readonly name: string;
-  readonly count: string;
-}
-
-export const libraryKinds: ReadonlyArray<LibraryKind> = [
-  { name: "All", count: "1,284" },
-  { name: "Articles", count: "312" },
-  { name: "Videos", count: "96" },
-  { name: "Images", count: "540" },
-  { name: "Notes", count: "301" },
-  { name: "Voice", count: "35" },
-];
-
-export const selectedKind = "Articles";
-
-interface Article {
-  readonly title: string;
-  readonly detail: string;
-  readonly area: string;
-}
-
-export const articles: ReadonlyArray<Article> = [
-  {
-    title: "Storytelling in thirty seconds",
-    detail: "Essay · 8 min read · Yesterday",
-    area: "Instagram",
+    title: "View from the ridge",
+    kind: "Screenshots",
+    date: "Monday",
+    text: "North Cascades, Washington",
+    photo: true,
+    why: "A reference for the opening shot of the film.",
   },
   {
-    title: "Writing captions people finish",
-    detail: "Guide · 5 min read · Sunday",
-    area: "Instagram",
-  },
-  {
-    title: "Notes on natural light interviews",
-    detail: "Blog post · 11 min read · 2 Dec",
-    area: "Spring Film",
-  },
-  {
-    title: "A short history of title sequences",
-    detail: "Essay · 14 min read · 29 Nov",
-    area: "Spring Film",
-  },
-  {
-    title: "Pricing a small studio",
-    detail: "Blog post · 6 min read · 27 Nov",
-    area: "Client work",
-  },
-  { title: "Why first lines matter", detail: "Essay · 4 min read · 21 Nov", area: "Reading" },
-  {
-    title: "The case for shorter edits",
-    detail: "Newsletter · 7 min read · 18 Nov",
-    area: "Reading",
+    title: "Opening credits",
+    kind: "Notes",
+    date: "Sunday",
+    text: "Use the sound of footsteps over the first few titles. Cut to the wide mountain shot when they stop.",
+    why: "Try this in the next film edit.",
   },
 ];
 
-export const openSave = {
-  kind: "Article · 8 min read",
-  title: "Storytelling in thirty seconds",
-  area: "Instagram",
-  savedAt: "Yesterday, 6:40 pm",
-  why: "For the Instagram series. You wanted a tighter way to open each reel.",
-  connections: [
-    "Reel 04 script draft",
-    "Hooks that worked in March",
-    "what if the credits run backwards",
-  ],
-  activity: [
-    { text: "Claude Code read this, today 9:14", byAgent: true },
-    { text: "Used in three draft hooks, 9:20", byAgent: false },
-  ],
-} as const;
+export const searchable = (note: Save) =>
+  [note.title, note.text, note.why, ...(note.points ?? [])].join(" ").toLowerCase();

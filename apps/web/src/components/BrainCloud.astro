@@ -18,7 +18,7 @@ const stageOf = (index: number) => stageSizes.findIndex((size) => index < size);
 <svg class="bs" viewBox={viewBox} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
   <g class="lk">
     {links.map((d) => (
-      <path d={d} fill="none" stroke="var(--tx)" stroke-width=".8" opacity=".16" />
+      <path d={d} fill="none" stroke="var(--ink)" stroke-width=".8" opacity=".16" />
     ))}
   </g>
   {dots.map((dot, index) => (
@@ -27,15 +27,15 @@ const stageOf = (index: number) => stageSizes.findIndex((size) => index < size);
       cx={dot.x}
       cy={dot.y}
       r={dot.radius}
-      fill="var(--tx)"
+      fill={`var(--a${dot.area})`}
       style={`--o:${dot.opacity}`}
     />
   ))}
   <g class="lk">
-    <path d={activeLink} fill="none" stroke="var(--acc)" stroke-width="1.3" />
-    <circle cx={activeFrom.x} cy={activeFrom.y} r="3.2" fill="var(--acc)" />
-    <circle cx={activeTo.x} cy={activeTo.y} r="4.2" fill="var(--acc)" />
-    <circle cx={activeTo.x} cy={activeTo.y} r="9" fill="none" stroke="var(--acc)" opacity=".4" />
+    <path d={activeLink} fill="none" stroke="var(--a3)" stroke-width="1.3" />
+    <circle cx={activeFrom.x} cy={activeFrom.y} r="3.2" fill="var(--a3)" />
+    <circle cx={activeTo.x} cy={activeTo.y} r="4.2" fill="var(--a3)" />
+    <circle cx={activeTo.x} cy={activeTo.y} r="9" fill="none" stroke="var(--a3)" opacity=".4" />
     {anchors.map((anchor, index) => (
       <text
         class:list={[index === litArea && "on"]}

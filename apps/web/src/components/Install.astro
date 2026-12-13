@@ -1,0 +1,62 @@
+---
+import Mark from "./Mark.astro";
+import Icon from "./Icon.astro";
+---
+
+<dialog id="install" aria-labelledby="install-title">
+  <form method="dialog">
+    <button aria-label="Close" class="close">
+      <Icon name="plus" />
+    </button>
+  </form>
+  <Mark size={54} />
+  <h2 id="install-title">Get That Thing</h2>
+  <p>
+    That Thing is in private development. If you have the source, you can build the Mac app locally.
+  </p>
+  <ol>
+    <li>On macOS 14 or later, install Rust, Xcode and cloudflared.</li>
+    <li>In Terminal, run this from the project folder.</li>
+  </ol>
+  <div class="command">
+    <code>./scripts/build-macos-app.sh</code>
+    <button type="button" aria-label="Copy build command">
+      <Icon name="copy" />
+    </button>
+  </div>
+  <span role="status"></span>
+  <p>
+    Open <strong>That Thing.app</strong> in <code>apps/macos</code> to begin.
+  </p>
+</dialog>
+<script>
+  const dialog = document.querySelector<HTMLDialogElement>("#install")!;
+  const status = dialog.querySelector<HTMLElement>("[role=status]")!;
+  const code = dialog.querySelector("code")!;
+  document.querySelectorAll("[data-install]").forEach((button) =>
+    button.addEventListener("click", () => {
+      status.textContent = "";
+      dialog.showModal();
+    }),
+  );
+  dialog.addEventListener("click", (event) => {
+    const r = dialog.getBoundingClientRect();
+    if (
+      event.target === dialog &&
+      (event.clientX < r.left ||
+        event.clientX > r.right ||
+        event.clientY < r.top ||
+        event.clientY > r.bottom)
+    )
+      dialog.close();
+  });
+  dialog.querySelector(".command button")!.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent!);
+      status.textContent = "Build command copied.";
+    } catch {
+      window.getSelection()?.selectAllChildren(code);
+      status.textContent = "Select and copy the command above.";
+    }
+  });
+</script>

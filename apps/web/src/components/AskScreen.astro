@@ -1,66 +1,42 @@
 ---
-import { totalSaves } from "../domain/Areas.ts";
-import { recentSaves, suggestions } from "../domain/Saves.ts";
-import AppWindow from "./AppWindow.astro";
-import Icon from "./Icon.astro";
+import Mark from "./Mark.astro";
+const answers = [
+  [
+    "Which trails did I save?",
+    "You saved Maple Pass Loop and Sahale Arm for your summer trip. Your note also mentions camping overnight if the weather’s good.",
+    "Hike in the North Cascades",
+  ],
+  [
+    "How should the film start?",
+    "You wanted to open with footsteps over the credits. When the sound stops, cut to a wide shot of the mountains.",
+    "Opening credits",
+  ],
+  [
+    "What should I look for at Maple Pass?",
+    "Your field guide mentions glacier lilies in the alpine meadows in early summer.",
+    "A field guide to alpine meadows",
+  ],
+];
 ---
 
-<AppWindow tab="Ask">
-  <div class="ask">
-    <div class="pad">
-      <div class="col">
-        <div class="h c ask-h">What do you need?</div>
-        <div class="box">
-          <div class="ph">Search, ask a question, or save a thought</div>
-          <div class="bf">
-            <span class="chip">
-              <Icon name="plus" />
-              Attach
-            </span>
-            <span class="sp"></span>
-            <span class="mu ho">Hand off to</span>
-            <span class="chip sel">
-              Claude Code
-              <Icon name="chevron" tone="mu3" />
-            </span>
-            <span class="send">
-              <Icon name="up" />
-            </span>
-          </div>
-        </div>
-        <div class="sug">
-          {suggestions.map((text) => (
-            <span class="chip">{text}</span>
-          ))}
-        </div>
-      </div>
-    </div>
-    <div class="sect">
-      <span class="lbl">Recent</span>
-      <span class="lbl">
-        {recentSaves.length} of {totalSaves}
-      </span>
-    </div>
-    <div class="list">
-      {recentSaves.map((save) => (
-        <div class="it">
-          <Icon name={save.kind} tone="mu" />
-          <span class="ti">{save.title}</span>
-          <span class="chip">{save.area}</span>
-          {save.byAgent ? (
-            <span class="stt acc">
-              <i class="dot acc"></i>
-              {save.status}
-            </span>
-          ) : (
-            <span class="stt">
-              <Icon name="link" tone="mu3" />
-              {save.status}
-            </span>
-          )}
-          <span class="tm">{save.time}</span>
-        </div>
-      ))}
-    </div>
+<div class="ask">
+  <Mark size={44} />
+  <h3>Ask about your saves</h3>
+  <div role="group" aria-label="Sample questions">
+    {answers.map(([question], i) => (
+      <button type="button" data-question={i} aria-pressed={i === 0 ? "true" : "false"}>
+        {question}
+      </button>
+    ))}
   </div>
-</AppWindow>
+  <div aria-live="polite">
+    {answers.map(([, answer, source], i) => (
+      <div data-answer hidden={i !== 0}>
+        <p>{answer}</p>
+        <button type="button" data-source={source}>
+          Source · {source} ↗
+        </button>
+      </div>
+    ))}
+  </div>
+</div>

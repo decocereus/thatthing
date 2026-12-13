@@ -1,38 +1,67 @@
 ---
+import CaptureDemo from "./CaptureDemo.astro";
+import LibraryScreen from "./LibraryScreen.astro";
 import AskScreen from "./AskScreen.astro";
 import BrainScreen from "./BrainScreen.astro";
-import LibraryScreen from "./LibraryScreen.astro";
 
 const screens = [
-  { label: "Ask your saves", Screen: AskScreen },
-  { label: "See the brain", Screen: BrainScreen },
-  { label: "Browse the library", Screen: LibraryScreen },
+  {
+    label: "Capture",
+    Screen: CaptureDemo,
+    caption: "Save a thought with ⌥ Space on your Mac. Try adding a note here.",
+  },
+  {
+    label: "Recall",
+    Screen: LibraryScreen,
+    caption: "Search what you saved, including any notes you added in this demo.",
+  },
+  {
+    label: "Ask",
+    Screen: AskScreen,
+    caption: "Choose a sample question to see how an agent uses your saves.",
+  },
+  {
+    label: "Explore",
+    Screen: BrainScreen,
+    caption: "See how ideas connect as your library grows.",
+  },
 ];
 ---
 
-<div class="b-stage" data-hero>
-  <div class="b-tabs" role="tablist" aria-label="App screens">
-    {screens.map((screen, index) => (
-      <button
-        class:list={[index === 0 && "on"]}
-        type="button"
-        role="tab"
-        aria-selected={index === 0 ? "true" : "false"}
-      >
-        {screen.label}
-      </button>
-    ))}
-  </div>
-  <div class="b-shot">
-    {screens.map(({ Screen }, index) => (
-      <div class:list={["scr", index === 0 && "on"]}>
-        <Screen />
+<section id="how" class="tour" aria-labelledby="how-title" data-tour>
+  <div class="wrap">
+    <h2 id="how-title">How it works</h2>
+    <div role="tablist" aria-label="Product tour">
+      {screens.map(({ label }, i) => (
+        <button
+          type="button"
+          role="tab"
+          tabindex={i === 0 ? 0 : -1}
+          id={`step-${i}`}
+          aria-controls={`panel-${i}`}
+          aria-selected={i === 0 ? "true" : "false"}
+        >
+          <span>0{i + 1}</span>
+          {label}
+        </button>
+      ))}
+    </div>
+    {screens.map(({ Screen, caption }, i) => (
+      <div role="tabpanel" id={`panel-${i}`} aria-labelledby={`step-${i}`} hidden={i !== 0}>
+        <div class="window">
+          <div class="lights" aria-hidden="true">
+            <i></i>
+            <i></i>
+            <i></i>
+          </div>
+          <Screen />
+        </div>
+        <p class="caption">{caption}</p>
       </div>
     ))}
   </div>
-</div>
-
+</section>
 <script>
-  import { initHero } from "../scripts/hero.ts";
-  document.querySelectorAll<HTMLElement>("[data-hero]").forEach(initHero);
+  import { initTour } from "../scripts/hero";
+  document.querySelectorAll<HTMLElement>("[data-tour]").forEach(initTour);
 </script>
