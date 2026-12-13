@@ -1,13 +1,15 @@
-//! Private, loopback-only ingress for the macOS app. The tunnel has no vault access.
+//! Private, loopback-only ingress for the macOS app. It reads the daemon's MCP token from the vault
+//! config and nothing else in the vault.
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
-    response::Response,
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::any,
 };
+use engram_core::{VaultPaths, default_vault_dir, load_config};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -23,12 +25,13 @@ use tokio::{
 struct Ingress {
     host: String,
     token: PathBuf,
+    vault: VaultPaths,
     daemon_port: u16,
     client: reqwest::Client,
 }
 
 impl Ingress {
-    fn new(host: String, token: PathBuf, daemon_port: u16) -> Result<Self> {
+    fn new(host: String, token: PathBuf, vault: VaultPaths, daemon_port: u16) -> Result<Self> {
         ensure!(
             !host.is_empty()
                 && host
@@ -44,6 +47,7 @@ impl Ingress {
         Ok(Self {
             host,
             token,
+            vault,
             daemon_port,
             client,
         })
@@ -66,6 +70,16 @@ impl Ingress {
         };
         bool::from(secret.as_bytes().ct_eq(token.as_bytes()))
     }
+
+    fn daemon_token(&self) -> Result<Option<String>> {
+        if !self.vault.config_file.exists() {
+            return Ok(None);
+        }
+        Ok(load_config(&self.vault)?
+            .mcp_http_token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty()))
+    }
 }
 
 async fn read_token(path: &Path) -> Result<String> {
@@ -84,6 +98,38 @@ async fn read_token(path: &Path) -> Result<String> {
         "invalid MCP token"
     );
     Ok(token.to_owned())
+}
+
+fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = serde_json::json!({ "error": code, "message": message });
+    (
+        status,
+        [(header::CACHE_CONTROL, "private, no-store")],
+        axum::Json(body),
+    )
+        .into_response()
+}
+
+fn unauthorized(headers: &HeaderMap) -> Response {
+    let (challenge, code, message) = if headers.contains_key(header::AUTHORIZATION) {
+        (
+            "Bearer error=\"invalid_token\"",
+            "invalid_token",
+            "The bearer token is not valid. Copy the current token from Settings, Agents, Remote MCP.",
+        )
+    } else {
+        (
+            "Bearer",
+            "missing_token",
+            "Send an Authorization: Bearer header.",
+        )
+    };
+    let mut response = error(StatusCode::UNAUTHORIZED, code, message);
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(challenge),
+    );
+    response
 }
 
 fn router(state: Ingress) -> Router {
@@ -105,14 +151,24 @@ async fn forward(State(state): State<Ingress>, req: Request) -> Result<Response,
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     if !state.authorized(&headers).await {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Ok(unauthorized(&headers));
     }
+    let Ok(daemon_token) = state.daemon_token() else {
+        return Ok(error(
+            StatusCode::BAD_GATEWAY,
+            "daemon_config_unreadable",
+            "The tunnel could not read the local daemon's settings.",
+        ));
+    };
 
     // Never relay an arbitrary URL, forwarding header, cookie, or the public bearer to a local process.
     let mut upstream = state.client.request(
         parts.method.clone(),
         format!("http://127.0.0.1:{}/mcp", state.daemon_port),
     );
+    if let Some(token) = daemon_token {
+        upstream = upstream.bearer_auth(token);
+    }
     for key in [
         "accept",
         "content-type",
@@ -136,6 +192,16 @@ async fn forward(State(state): State<Ingress>, req: Request) -> Result<Response,
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if matches!(
+        reply.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        return Ok(error(
+            StatusCode::BAD_GATEWAY,
+            "daemon_rejected_tunnel",
+            "Your token is valid, but the local daemon rejected the tunnel's own credentials.",
+        ));
+    }
     let mut response = Response::builder()
         .status(reply.status())
         .header(header::CACHE_CONTROL, "private, no-store");
@@ -172,7 +238,12 @@ async fn main() -> Result<()> {
     let daemon_port = port(args.next(), 47821)?;
     let listen_port = port(args.next(), 53648)?;
     let metrics_port = port(args.next(), 53649)?;
-    let ingress = Ingress::new(host, dir.join("mcp.token"), daemon_port)?;
+    let ingress = Ingress::new(
+        host,
+        dir.join("mcp.token"),
+        VaultPaths::from_root(default_vault_dir()),
+        daemon_port,
+    )?;
     read_token(&ingress.token).await?;
     let mut terminate = signal(SignalKind::terminate())?;
     let listener = TcpListener::bind(("127.0.0.1", listen_port)).await?;

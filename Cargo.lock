@@ -791,7 +791,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "engram-core",
  "reqwest",
+ "serde_json",
  "subtle",
  "tempfile",
  "tokio",

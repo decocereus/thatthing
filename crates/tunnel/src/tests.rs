@@ -1,5 +1,6 @@
 use super::*;
 use axum::http::Request;
+use engram_core::{init_vault, save_config};
 use std::{fs, os::unix::fs::PermissionsExt};
 use tower::ServiceExt;
 
@@ -21,7 +22,9 @@ fn app(port: u16) -> (tempfile::TempDir, Router) {
     let file = dir.path().join("mcp.token");
     fs::write(&file, TOKEN).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    (dir, router(Ingress::new(HOST.into(), file, port).unwrap()))
+    let vault = VaultPaths::from_root(dir.path().join("vault"));
+    let ingress = Ingress::new(HOST.into(), file, vault, port).unwrap();
+    (dir, router(ingress))
 }
 
 #[tokio::test]
@@ -117,5 +120,63 @@ async fn sessions_stream_and_rotation_revokes_old_credentials() {
     assert_eq!(call(&rotated).await.unwrap().status(), 401);
     fs::remove_file(file).unwrap();
     assert_eq!(call(&rotated).await.unwrap().status(), 401);
+    task.abort();
+}
+
+async fn json(response: Response) -> serde_json::Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn rejected_clients_get_a_bearer_challenge_and_a_json_error() {
+    let (_dir, app) = app(1);
+    let mut missing = request(Method::POST, "/mcp", TOKEN);
+    missing.headers_mut().remove(header::AUTHORIZATION);
+    let wrong = request(Method::POST, "/mcp", "wrong");
+    for (req, challenge, code) in [
+        (missing, "Bearer", "missing_token"),
+        (wrong, "Bearer error=\"invalid_token\"", "invalid_token"),
+    ] {
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], challenge);
+        assert_eq!(json(response).await["error"], code);
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_with_its_own_token_accepts_requests_from_the_tunnel() {
+    const DAEMON_TOKEN: &str = "eng_mcp_fedcba9876543210fedcba9876543210";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (dir, app) = app(listener.local_addr().unwrap().port());
+    let upstream = Router::new().route(
+        "/mcp",
+        any(|headers: HeaderMap| async move {
+            let expected = format!("Bearer {DAEMON_TOKEN}");
+            match headers.get(header::AUTHORIZATION) {
+                Some(value) if value.as_bytes() == expected.as_bytes() => StatusCode::OK,
+                _ => StatusCode::UNAUTHORIZED,
+            }
+        }),
+    );
+    let task = tokio::spawn(axum::serve(listener, upstream).into_future());
+    let call = |token: &str| app.clone().oneshot(request(Method::POST, "/mcp", token));
+
+    let rejected = call(TOKEN).await.unwrap();
+    assert_eq!(rejected.status(), 502);
+    assert!(!rejected.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(json(rejected).await["error"], "daemon_rejected_tunnel");
+
+    let vault = VaultPaths::from_root(dir.path().join("vault"));
+    let mut cfg = init_vault(&vault.root).unwrap();
+    cfg.mcp_http_token = Some(DAEMON_TOKEN.into());
+    save_config(&vault, &cfg).unwrap();
+    assert_eq!(call(TOKEN).await.unwrap().status(), 200);
+    assert_eq!(call(DAEMON_TOKEN).await.unwrap().status(), 401);
+
+    fs::write(&vault.config_file, "not = [toml").unwrap();
+    let unreadable = call(TOKEN).await.unwrap();
+    assert_eq!(unreadable.status(), 502);
+    assert_eq!(json(unreadable).await["error"], "daemon_config_unreadable");
     task.abort();
 }
