@@ -9,7 +9,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use engram_core::{VaultPaths, default_vault_dir, load_config};
+use engram_core::{
+    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, default_vault_dir, load_config,
+    remote_client_for_token,
+};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -28,6 +31,11 @@ struct Ingress {
     vault: VaultPaths,
     daemon_port: u16,
     client: reqwest::Client,
+}
+
+enum Caller {
+    Shared,
+    Named { name: String, token: String },
 }
 
 impl Ingress {
@@ -53,22 +61,23 @@ impl Ingress {
         })
     }
 
-    async fn authorized(&self, headers: &HeaderMap) -> bool {
+    /// The name of the client this token belongs to, and the bearer the daemon should get.
+    async fn identify(&self, headers: &HeaderMap) -> Option<Caller> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let Some((scheme, token)) = values
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-        else {
-            return false;
-        };
+        let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
         if values.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") {
-            return false;
+            return None;
         }
-        let Ok(secret) = read_token(&self.token).await else {
-            return false;
-        };
-        bool::from(secret.as_bytes().ct_eq(token.as_bytes()))
+        if let Ok(secret) = read_token(&self.token).await
+            && bool::from(secret.as_bytes().ct_eq(token.as_bytes()))
+        {
+            return Some(Caller::Shared);
+        }
+        let name = remote_client_for_token(&self.vault, token).ok()??;
+        Some(Caller::Named {
+            name,
+            token: token.to_owned(),
+        })
     }
 
     fn daemon_token(&self) -> Result<Option<String>> {
@@ -150,23 +159,29 @@ async fn forward(State(state): State<Ingress>, req: Request) -> Result<Response,
     if !matches!(parts.method, Method::GET | Method::POST | Method::DELETE) {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    if !state.authorized(&headers).await {
-        return Ok(unauthorized(&headers));
-    }
-    let Ok(daemon_token) = state.daemon_token() else {
-        return Ok(error(
-            StatusCode::BAD_GATEWAY,
-            "daemon_config_unreadable",
-            "The tunnel could not read the local daemon's settings.",
-        ));
+    let (client, bearer) = match state.identify(&headers).await {
+        None => return Ok(unauthorized(&headers)),
+        // The daemon checks a named token itself, because it decides what that client may do.
+        Some(Caller::Named { name, token }) => (name, Some(token)),
+        Some(Caller::Shared) => {
+            let Ok(token) = state.daemon_token() else {
+                return Ok(error(
+                    StatusCode::BAD_GATEWAY,
+                    "daemon_config_unreadable",
+                    "The tunnel could not read the local daemon's settings.",
+                ));
+            };
+            (SHARED_REMOTE_CLIENT.to_owned(), token)
+        }
     };
 
-    // Never relay an arbitrary URL, forwarding header, cookie, or the public bearer to a local process.
+    // Never relay an arbitrary URL, forwarding header, cookie, or the shared public bearer to a local process.
     let mut upstream = state.client.request(
         parts.method.clone(),
         format!("http://127.0.0.1:{}/mcp", state.daemon_port),
     );
-    if let Some(token) = daemon_token {
+    upstream = upstream.header(REMOTE_CLIENT_HEADER, client);
+    if let Some(token) = bearer {
         upstream = upstream.bearer_auth(token);
     }
     for key in [

@@ -94,9 +94,11 @@ struct RemoteTunnel: Sendable {
         try String(contentsOf: bearer, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func configuration() throws -> String {
+    /// MCP settings for a client that accepts JSON. Uses the shared token unless given a named client's token.
+    func configuration(token named: String? = nil) throws -> String {
+        let bearer = try named ?? token()
         let server =
-            ["type": "http", "url": "https://\(try host())/mcp", "headers": ["Authorization": "Bearer \(try token())"]] as [String: Any]
+            ["type": "http", "url": "https://\(try host())/mcp", "headers": ["Authorization": "Bearer \(bearer)"]] as [String: Any]
         let data = try JSONSerialization.data(
             withJSONObject: ["mcpServers": ["thatthing": server]], options: [.prettyPrinted, .withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self)

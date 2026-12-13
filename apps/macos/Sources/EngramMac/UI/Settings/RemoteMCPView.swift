@@ -8,9 +8,13 @@ struct RemoteMCPView: View {
     @State private var error: String?
     @State private var copied: String?
     private let preview: Bool
+    private let vault: String?
+    private let previewClients: [RemoteClient]?
 
-    init(preview: RemoteTunnel.State? = nil) {
+    init(vault: String?, preview: RemoteTunnel.State? = nil, previewClients: [RemoteClient]? = nil) {
+        self.vault = vault
         self.preview = preview != nil
+        self.previewClients = previewClients
         _state = State(initialValue: preview ?? .init())
     }
 
@@ -42,6 +46,9 @@ struct RemoteMCPView: View {
             if let error {
                 Text(error).textStyle(.secondary, Palette.accent).padding(.bottom, 10)
             }
+            if state.configured, let vault {
+                RemoteClientsView(vault: vault, preview: previewClients)
+            }
         }
         .disabled(busy)
         .task {
@@ -62,7 +69,7 @@ struct RemoteMCPView: View {
             Button("Cancel", role: .cancel) {}
             Button("Rotate token", role: .destructive) { perform { try $0.rotate() } }
         } message: {
-            Text("Every remote client will need the new token on its next request.")
+            Text("Every client that uses the shared token will need the new one. Clients with their own token keep working.")
         }
     }
 
@@ -124,7 +131,7 @@ private struct TunnelSetup: View {
             TextField("mcp.thatthing.app", text: $host).accessibilityLabel("Public hostname")
             SecureField("Cloudflare tunnel token", text: $token)
             Text(
-                "That Thing starts the tunnel at login. Anyone with the separate MCP token gets the default agent permissions. Saving replaces any previous token."
+                "That Thing starts the tunnel at login. Anyone with the shared MCP token gets the default agent permissions. Saving replaces any previous token."
             )
             .textStyle(.secondary, Palette.text2).fixedSize(horizontal: false, vertical: true)
             if let error { Text(error).textStyle(.secondary, Palette.accent) }

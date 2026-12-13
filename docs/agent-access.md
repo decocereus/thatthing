@@ -13,8 +13,10 @@ Permissions follow the **launch profile**, not the name the client reports.
   Mac, so a client cannot pick it at runtime.
 - The `clientInfo.name` an MCP client sends, the HTTP `?agent=` query and the `X-That Thing-Agent` header are
   only labels for the activity feed and the audit log. They never choose a profile.
-- A stdio server started without `--profile`, and every connection to the daemon's HTTP `/mcp`
-  endpoint, uses the `default` profile.
+- A remote client with its own token uses the profile with that token's name. See
+  [One token per remote client](#one-token-per-remote-client).
+- A stdio server started without `--profile`, the shared remote token, and any other connection to the
+  daemon's HTTP `/mcp` endpoint use the `default` profile.
 
 Apps connected before this change have no `--profile` in their config. Run `thing connect all` again to
 give each one its own profile.
@@ -44,6 +46,28 @@ in the table above, not the value from `[default]`.
 
 Any tool the policy doesn't name is refused once the file exists. If the file can't be parsed, every
 tool call is refused until it is fixed.
+
+## One token per remote client
+
+Every remote client can use the shared token from Settings, and they all get the `default` permissions. To tell
+clients apart, give each one its own token in **Settings → Agents → Remote clients**, or with the CLI:
+
+```sh
+thing agents token create zuko          # prints the token once
+thing agents set zuko --write on --profile-access write
+thing agents token list                 # when each client was last seen
+thing agents token rotate zuko
+thing agents token revoke zuko
+```
+
+The name is also the permission profile, the name on the edits the client makes, and the profile in the audit log.
+A client can't change it. A name with no entry in the policy file uses `default`, so a new client starts with the
+same access as the shared token. A name you already use for a local app, such as `codex`, shares that app's
+permissions.
+
+Only a hash of each token is kept, in `<vault>/.engram/remote-clients.json`. Rotating or revoking takes effect on
+the next request. The shared token keeps working until you rotate it. `setup_status` lists remote clients with the
+time each was last seen. An agent limited to some Spaces only sees itself there.
 
 ## Profile changes
 

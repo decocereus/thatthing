@@ -11,8 +11,8 @@ use anyhow::Result;
 use engram_core::{
     PROFILE_EXPORT_PROMPT_V1, PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, ProfileEdit,
     ProfileWriteOutcome, VaultPaths, capture_history_dir, edit_profile, find_version,
-    list_versions, load_or_init_config, load_profile, parse_capture_markdown, profile_versions,
-    scan_machine,
+    list_remote_clients, list_versions, load_or_init_config, load_profile, parse_capture_markdown,
+    profile_versions, scan_machine,
 };
 use engram_index::{
     BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter, SemanticEngine, VaultStore,
@@ -938,11 +938,16 @@ impl McpServer {
                         }
                     })
                     .collect();
+                let mut remote = list_remote_clients(&paths)?;
+                if !scope.is_all() {
+                    remote.retain(|c| c.name == policy.profile);
+                }
                 if full {
                     ok_json(json!({
                         "detail": "full",
                         "harnesses": harnesses,
-                        "engram_connected": connected
+                        "engram_connected": connected,
+                        "remote_clients": remote
                     }))
                 } else if !scope.is_all() {
                     ok_json(json!({
@@ -950,6 +955,7 @@ impl McpServer {
                         "harnesses": harnesses,
                         "engram_connected": connected,
                         "detected_but_not_connected": not_connected,
+                        "remote_clients": remote,
                         "agent_profile": policy.profile,
                         "agent_spaces": scope.to_string()
                     }))
@@ -961,6 +967,7 @@ impl McpServer {
                         "harnesses": harnesses,
                         "engram_connected": connected,
                         "detected_but_not_connected": not_connected,
+                        "remote_clients": remote,
                         "brain": { "captures": captures, "pinned": pinned },
                         "hint": "Run `thing connect all` to give every detected app access to the Second Brain. Use detail='full' for per-harness MCP lists."
                     }))
@@ -2506,6 +2513,8 @@ mod tests {
             "key": "about-me/job", "title": "Job", "content": "Works at Acme", "intent": "work context",
             "source": "chat", "confidence": "low", "as_of": "2020-01-31"
         })).await;
+        let got = ok("brain_get", json!({"id": "about-me/job"})).await;
+        assert_eq!(got["item"]["frontmatter"]["fact"]["as_of"], "2020-01-31");
         let first = ok("brain_review", json!({})).await;
         assert_eq!(first["reviewed"], 1);
         assert_eq!(first["stale"][0]["id"], old["id"]);

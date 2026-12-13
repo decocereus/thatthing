@@ -19,6 +19,7 @@ use engram_protocol::{
 };
 use engram_sync::SyncEngine;
 use futures_util::StreamExt;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2957,5 +2958,128 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
     assert_eq!(
         app.clone().oneshot(bearer).await.unwrap().status(),
         StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn named_tokens_pick_their_own_permissions_and_show_when_they_were_seen() {
+    let tmp = TempDir::new().unwrap();
+    let state = test_state(tmp.path().to_path_buf(), None);
+    let paths = VaultPaths::from_root(tmp.path());
+    let app = build_app(state);
+    let zuko = engram_core::create_remote_client(&paths, "zuko").unwrap();
+    std::fs::write(
+        engram_mcp::policy::policy_path(&paths),
+        "[profiles.zuko]\nwrite = true\nprofile = \"write\"\n",
+    )
+    .unwrap();
+
+    let call = async |bearer: Option<&str>, remote: Option<&str>, tool: &str, args: Value| {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
+        let mut req = HttpRequest::post("/mcp?agent=admin")
+            .header("host", "127.0.0.1:47821")
+            .header("content-type", "application/json");
+        if let Some(token) = bearer {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(name) = remote {
+            req = req.header(engram_core::REMOTE_CLIENT_HEADER, name);
+        }
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, headers, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let edit = |text: &str| json!({"content": text});
+
+    // The shared remote token keeps the default, read-only profile.
+    let (status, _, out) = call(None, Some("default"), "brain_profile_update", edit("# Hi")).await;
+    assert!(
+        status.is_success() && out.contains("permission denied"),
+        "{out}"
+    );
+    let (_, _, out) = call(
+        Some(&zuko),
+        Some("zuko"),
+        "brain_profile_update",
+        edit("# One"),
+    )
+    .await;
+    assert!(!out.contains("permission denied"), "{out}");
+    call(
+        Some(&zuko),
+        Some("zuko"),
+        "brain_profile_update",
+        edit("# Two"),
+    )
+    .await;
+    let versions = engram_core::profile_versions(&paths).unwrap();
+    assert_eq!(
+        versions[0].replaced_by, "zuko",
+        "?agent= must not rename it"
+    );
+
+    let (_, _, out) = call(Some(&zuko), Some("zuko"), "setup_status", json!({})).await;
+    let reply: Value = serde_json::from_str(&out).unwrap();
+    let report: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let names: Vec<_> = report["remote_clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["last_seen"].is_string()))
+        .collect();
+    assert_eq!(names, [("default", true), ("zuko", true)]);
+
+    // With a daemon token set, both kinds of token still work and others get a challenge.
+    let mut cfg = engram_core::load_config(&paths).unwrap();
+    cfg.mcp_http_token = Some("eng_mcp_daemon".into());
+    save_config(&paths, &cfg).unwrap();
+    for token in [zuko.as_str(), "eng_mcp_daemon"] {
+        let (status, ..) = call(Some(token), None, "brain_list_spaces", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    engram_core::revoke_remote_client(&paths, "zuko").unwrap();
+    for (token, code) in [
+        (Some(zuko.as_str()), "invalid_token"),
+        (None, "missing_token"),
+    ] {
+        let (status, headers, body) = call(token, None, "brain_list_spaces", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            headers["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .starts_with("Bearer")
+        );
+        assert!(body.contains(code), "{body}");
+    }
+    std::fs::write(paths.local_state_dir.join("remote-clients.json"), "{").unwrap();
+    let (status, ..) = call(Some("eng_mcp_daemon"), None, "brain_list_spaces", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "a damaged list must not block this");
+}
+
+#[tokio::test]
+async fn a_token_revoked_on_the_way_in_is_not_treated_as_a_local_caller() {
+    let tmp = TempDir::new().unwrap();
+    let app = build_app(test_state(tmp.path().to_path_buf(), None));
+    let req = HttpRequest::post("/mcp")
+        .header("host", "127.0.0.1:47821")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer eng_mcp_revoked")
+        .header(engram_core::REMOTE_CLIENT_HEADER, "zuko")
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
     );
 }

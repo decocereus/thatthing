@@ -199,9 +199,16 @@ enum UISnapshotRenderer {
             to: dir.appendingPathComponent("settings-access-dark.png")
         )
         try writeSnapshot(
-            RemoteMCPView(preview: .init(hostname: "mcp.thatthing.app", configured: true, enabled: true, connected: true))
-                .padding(24).frame(width: 544),
-            size: NSSize(width: 544, height: 182),
+            RemoteMCPView(
+                vault: "/tmp", preview: .init(hostname: "mcp.thatthing.app", configured: true, enabled: true, connected: true),
+                previewClients: [
+                    RemoteClient(name: RemoteClient.sharedName, lastSeen: "2026-05-16T09:00:00Z", app: nil),
+                    RemoteClient(name: "zuko", lastSeen: "2026-05-17T10:00:00Z", app: "Grok"),
+                    RemoteClient(name: "iris", lastSeen: nil, app: nil),
+                ]
+            )
+            .padding(24).frame(width: 544),
+            size: NSSize(width: 544, height: 360),
             appearance: .darkAqua,
             backdrop: NSColor(hex: 0x1C1D20),
             to: dir.appendingPathComponent("settings-remote-mcp-dark.png")

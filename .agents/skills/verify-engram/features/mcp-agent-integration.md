@@ -7,6 +7,8 @@ MCP agent integration exposes the user's Second Brain to any AI agent over both 
 - `mcp-http-handshake` negotiates `initialize` over `POST /mcp`, returns `serverInfo.name == "engram"`, `instructions`, and an `Mcp-Session-Id` header, and lists all 8 tools via `tools/list`.
 - `mcp-http-crud-and-dedup` executes `brain_capture` (including URL duplicate rejection unless `allow_duplicate: true`), `brain_update`, `brain_search` (with typo tolerance), `brain_recent` (pinned first), `brain_get`, `brain_list_spaces`, and `brain_delete` (soft archive default vs `permanent: true`).
 - `mcp-http-bearer-auth` enforces HTTP `401` on `POST /mcp` once `engram --vault "$VAULT_DIR" mcp-token` sets a token (including rejecting query-string `?token=<token>`), and succeeds (`200`) only with `Authorization: Bearer <token>`.
+- `mcp-named-remote-clients` runs `target/debug/engram-tunnel` against the isolated daemon with a stub `cloudflared` beside it, `ENGRAM_VAULT` set to the temporary vault and a temporary `HOME`. The shared token keeps the `default` permissions, a token from `engram --vault "$VAULT_DIR" agents token create <name>` gets its own, and a revoked token gets `401` with `WWW-Authenticate: Bearer`.
+- `mcp-keyed-and-batch-saves` sends the same `brain_capture_batch` twice (the second reports everything `unchanged`), then saves one key again and reads the old text with `brain_get` and `include_history: true`.
 - `mcp-stdio-roundtrip` answers newline-delimited JSON-RPC over stdin/stdout via `engram --vault "$VAULT_DIR" mcp` and reads the same isolated vault.
 - `mcp-setup-status` reports detected harnesses and brain counts via `setup_status` without modifying user harness configs.
 

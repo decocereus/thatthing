@@ -17,6 +17,7 @@ engram-sync.workspace = true
 engram-mcp.workspace = true
 engram-daemon.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
