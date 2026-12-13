@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod captures;
 pub mod config;
 pub mod fs_util;
+pub mod history;
 pub mod keychain;
 pub mod profile;
 pub mod secrets;
@@ -27,11 +28,12 @@ pub use config::{
 pub use fs_util::{
     FileLock, SymlinkPolicy, atomic_write, collapse_whitespace, truncate_chars, validate_http_url,
 };
+pub use history::Version;
 pub use keychain::SecretStore;
 pub use profile::{
-    DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, MAX_PROFILE_BYTES,
-    PROFILE_INTERVIEW_PROMPT_V1, PROFILE_INTERVIEW_VERSION, ProfileFileLock, ProfileSnapshot,
-    ProfileWriteOutcome, append_profile_section, load_profile, lock_profile, save_profile,
-    save_profile_checked,
+    DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, MAX_PROFILE_BYTES, PROFILE_EXPORT_PROMPT_V1,
+    PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, PROFILE_INTERVIEW_VERSION, ProfileEdit,
+    ProfileFileLock, ProfileSnapshot, ProfileWriteOutcome, edit_profile, load_profile,
+    lock_profile, profile_versions,
 };
 pub use secrets::{is_secret_key_name, looks_like_secret_value, scrub_mcp_server};

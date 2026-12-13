@@ -1,6 +1,7 @@
 use crate::captures::count_words;
 use crate::config::VaultPaths;
 use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
+use crate::history::{Version, find_version, list_versions, profile_history_dir, record_version};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,11 @@ use std::io::Read;
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
 
 pub const PROFILE_INTERVIEW_VERSION: &str = "v1";
+
+pub const PROFILE_EXPORT_VERSION: &str = "v1";
+
+/// For assistants that already know the user. The interview prompt is for ones that don't.
+pub const PROFILE_EXPORT_PROMPT_V1: &str = include_str!("../prompts/profile_export_v1.md");
 
 pub const DEFAULT_PROFILE_TEMPLATE: &str = "# About Me\n\n## Focus & Projects\n- \n\n## Tools & Taste\n- \n\n## Communication\n- \n\n## Working Constraints\n- \n";
 
@@ -131,56 +137,82 @@ pub enum ProfileWriteOutcome {
     Conflict { current: ProfileSnapshot },
 }
 
-pub fn save_profile(paths: &VaultPaths, raw_content: &str) -> Result<ProfileSnapshot> {
-    let _lock = lock_profile(paths)?;
-    save_profile_locked(paths, raw_content)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileEdit {
+    /// Blank content clears the profile.
+    Replace(String),
+    /// Replaces everything under `## <section>`, adding the section if it is missing. Blank content removes it.
+    ReplaceSection { section: String, content: String },
+    /// Adds one bullet under `## <section>`.
+    AppendBullet { section: String, entry: String },
+    /// Brings back a version listed by `profile_versions`.
+    Restore(String),
 }
 
-pub fn save_profile_checked(
+/// Every profile change goes through here: `editor` is recorded next to the version it replaced, and
+/// `expected_updated_at` (when given) must match the profile on disk or nothing is written.
+pub fn edit_profile(
     paths: &VaultPaths,
-    raw_content: &str,
+    edit: &ProfileEdit,
+    editor: &str,
     expected_updated_at: Option<Option<&str>>,
 ) -> Result<ProfileWriteOutcome> {
     let _lock = lock_profile(paths)?;
-    if let Some(expected) = expected_updated_at {
-        let current = load_profile(paths)?;
-        if current.updated_at.as_deref() != expected {
-            return Ok(ProfileWriteOutcome::Conflict { current });
+    // A file too large or damaged to read can still be replaced outright.
+    let current = match load_profile(paths) {
+        Ok(current) => Some(current),
+        Err(_) if matches!(edit, ProfileEdit::Replace(_)) && expected_updated_at.is_none() => None,
+        Err(e) => return Err(e),
+    };
+    let existing = current.as_ref().map(|c| c.content.as_str()).unwrap_or("");
+    let next = match edit {
+        ProfileEdit::Replace(content) => content.clone(),
+        ProfileEdit::ReplaceSection { section, content } => {
+            replace_section(existing, &clean_section(section)?, content)?
         }
+        ProfileEdit::AppendBullet { section, entry } => {
+            insert_under_section(existing, &clean_section(section)?, &clean_bullet(entry)?)
+        }
+        ProfileEdit::Restore(id) => find_version(&profile_history_dir(paths), id)?.content,
+    };
+    if let (Some(expected), Some(current)) = (expected_updated_at, &current)
+        && current.updated_at.as_deref() != expected
+    {
+        return Ok(ProfileWriteOutcome::Conflict {
+            current: current.clone(),
+        });
+    }
+    if !existing.is_empty() && existing.trim_end() != next.trim_end() {
+        record_version(&profile_history_dir(paths), existing, editor)?;
     }
     Ok(ProfileWriteOutcome::Saved(save_profile_locked(
-        paths,
-        raw_content,
+        paths, &next,
     )?))
 }
 
-pub fn append_profile_section(
-    paths: &VaultPaths,
-    section: &str,
-    entry: &str,
-) -> Result<ProfileSnapshot> {
-    let section = section.trim().trim_start_matches('#').trim();
-    if section.is_empty()
-        || section.contains('\n')
-        || section.contains('\r')
-        || section.chars().count() > 80
-    {
+/// Earlier versions of the profile, newest first.
+pub fn profile_versions(paths: &VaultPaths) -> Result<Vec<Version>> {
+    list_versions(&profile_history_dir(paths))
+}
+
+fn clean_section(raw: &str) -> Result<String> {
+    let section = raw.trim().trim_start_matches('#').trim();
+    if section.is_empty() || section.contains(['\n', '\r']) || section.chars().count() > 80 {
         bail!("section must be a single non-empty heading line (at most 80 characters)");
     }
-    let entry_clean = entry.trim();
-    if entry_clean.is_empty() || entry_clean.contains('\n') || entry_clean.contains('\r') {
+    Ok(section.to_string())
+}
+
+fn clean_bullet(raw: &str) -> Result<String> {
+    let entry = raw.trim();
+    if entry.is_empty() || entry.contains(['\n', '\r']) {
         bail!("entry must be a single non-empty line");
     }
-    let bullet = if entry_clean.starts_with("- ") || entry_clean.starts_with("* ") {
-        entry_clean.to_string()
+    Ok(if entry.starts_with("- ") || entry.starts_with("* ") {
+        entry.to_string()
     } else {
-        format!("- {entry_clean}")
-    };
-
-    let _lock = lock_profile(paths)?;
-    let existing = load_profile(paths)?;
-    let next_content = insert_under_section(&existing.content, section, &bullet);
-    save_profile_locked(paths, &next_content)
+        format!("- {entry}")
+    })
 }
 
 fn save_profile_locked(paths: &VaultPaths, raw_content: &str) -> Result<ProfileSnapshot> {
@@ -268,6 +300,79 @@ fn is_heading_h1_or_h2(line: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
+/// Line range of `## <section>`: the heading's index, and one past the section's last line.
+fn find_section(lines: &[&str], section: &str) -> Option<(usize, usize)> {
+    let target_lower = section.to_ascii_lowercase();
+    let mut in_fence = false;
+    let mut start = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if in_fence {
+            continue;
+        } else if let Some(start) = start {
+            if is_heading_h1_or_h2(line) {
+                return Some((start, i));
+            }
+        } else if is_h2_matching(line, &target_lower) {
+            start = Some(i);
+        }
+    }
+    start.map(|start| (start, lines.len()))
+}
+
+fn replace_section(existing: &str, section: &str, content: &str) -> Result<String> {
+    let content = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut body: Vec<&str> = content.trim().lines().collect();
+    if body
+        .first()
+        .is_some_and(|l| is_h2_matching(l, &section.to_ascii_lowercase()))
+    {
+        body.remove(0);
+    }
+    let mut in_fence = false;
+    for line in &body {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence && is_heading_h1_or_h2(line) {
+            bail!(
+                "section content cannot contain `#` or `##` headings; use mode `replace` to restructure the profile"
+            );
+        }
+    }
+    if in_fence {
+        bail!("section content has an unclosed code fence");
+    }
+    let body = body.join("\n");
+    let body = body.trim();
+
+    let normalized = existing.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let (before, after, heading) = match find_section(&lines, section) {
+        Some((start, end)) => (
+            lines[..start].join("\n"),
+            lines[end..].join("\n"),
+            lines[start].trim().to_string(),
+        ),
+        None => (lines.join("\n"), String::new(), format!("## {section}")),
+    };
+    let before = if before.trim().is_empty() && !body.is_empty() && existing.trim().is_empty() {
+        "# About Me".to_string()
+    } else {
+        before
+    };
+    let block = if body.is_empty() {
+        String::new()
+    } else {
+        format!("{heading}\n{body}")
+    };
+    Ok([before.trim_end(), &block, after.trim()]
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
 fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
     let normalized = existing.replace("\r\n", "\n").replace('\r', "\n");
     if normalized.trim().is_empty() {
@@ -275,63 +380,20 @@ fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
     }
 
     let lines: Vec<&str> = normalized.lines().collect();
-    let target_lower = section.to_ascii_lowercase();
-    let mut in_fence = false;
-    let mut heading_idx = None;
-    for (i, line) in lines.iter().enumerate() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence && is_h2_matching(line, &target_lower) {
-            heading_idx = Some(i);
-            break;
-        }
-    }
-
-    let Some(start) = heading_idx else {
+    let Some((start, end)) = find_section(&lines, section) else {
         return format!("{}\n\n## {section}\n{bullet}\n", normalized.trim_end());
     };
-
-    let mut end = lines.len();
-    in_fence = false;
-    for (i, line) in lines.iter().enumerate().skip(start + 1) {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence && is_heading_h1_or_h2(line) {
-            end = i;
-            break;
-        }
-    }
 
     let mut insert_at = end;
     while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
         insert_at -= 1;
     }
+    let placeholder = insert_at == start + 2 && matches!(lines[start + 1].trim(), "-" | "*");
+    let keep = if placeholder { start + 1 } else { insert_at };
 
-    let replace_placeholder =
-        insert_at == start + 2 && matches!(lines[start + 1].trim(), "-" | "*");
-
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
-    if replace_placeholder {
-        for l in &lines[..start + 1] {
-            out.push((*l).to_string());
-        }
-        out.push(bullet.to_string());
-        for l in &lines[start + 2..] {
-            out.push((*l).to_string());
-        }
-    } else {
-        for l in &lines[..insert_at] {
-            out.push((*l).to_string());
-        }
-        out.push(bullet.to_string());
-        for l in &lines[insert_at..] {
-            out.push((*l).to_string());
-        }
-    }
+    let mut out = lines[..keep].to_vec();
+    out.push(bullet);
+    out.extend(&lines[insert_at..]);
     out.join("\n")
 }
 
@@ -339,6 +401,38 @@ fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn save(paths: &VaultPaths, content: &str) -> Result<ProfileSnapshot> {
+        saved(edit_profile(
+            paths,
+            &ProfileEdit::Replace(content.into()),
+            "app",
+            None,
+        )?)
+    }
+
+    fn append(paths: &VaultPaths, section: &str, entry: &str) -> Result<ProfileSnapshot> {
+        let edit = ProfileEdit::AppendBullet {
+            section: section.into(),
+            entry: entry.into(),
+        };
+        saved(edit_profile(paths, &edit, "Zuko", None)?)
+    }
+
+    fn section(paths: &VaultPaths, section: &str, content: &str) -> Result<String> {
+        let edit = ProfileEdit::ReplaceSection {
+            section: section.into(),
+            content: content.into(),
+        };
+        Ok(saved(edit_profile(paths, &edit, "Zuko", None)?)?.content)
+    }
+
+    fn saved(outcome: ProfileWriteOutcome) -> Result<ProfileSnapshot> {
+        match outcome {
+            ProfileWriteOutcome::Saved(snap) => Ok(snap),
+            ProfileWriteOutcome::Conflict { .. } => bail!("unexpected conflict"),
+        }
+    }
 
     #[test]
     fn profile_load_save_append_and_clear_roundtrip() {
@@ -350,7 +444,7 @@ mod tests {
         assert!(!empty.exists);
         assert!(empty.content.is_empty());
 
-        let saved = save_profile(
+        let saved = save(
             &paths,
             "# About Me\n\n## Focus & Projects\n- Building That Thing\n\n## Communication\n- Concise and direct",
         )
@@ -360,8 +454,7 @@ mod tests {
         assert!(saved.content.ends_with('\n'));
         assert!(saved.word_count >= 8);
 
-        let appended =
-            append_profile_section(&paths, "focus & projects", "Dogfooding macOS app").unwrap();
+        let appended = append(&paths, "focus & projects", "Dogfooding macOS app").unwrap();
         assert!(
             appended
                 .content
@@ -369,15 +462,14 @@ mod tests {
             "{}",
             appended.content
         );
-        let added =
-            append_profile_section(&paths, "Tools & Taste", "Prefers Rust and SwiftUI").unwrap();
+        let added = append(&paths, "Tools & Taste", "Prefers Rust and SwiftUI").unwrap();
         assert!(
             added
                 .content
                 .contains("## Tools & Taste\n- Prefers Rust and SwiftUI")
         );
 
-        let cleared = save_profile(&paths, "   \n").unwrap();
+        let cleared = save(&paths, "   \n").unwrap();
         assert!(!cleared.exists);
         assert!(!paths.profile_file.exists());
     }
@@ -389,26 +481,17 @@ mod tests {
         paths.ensure_dirs().unwrap();
 
         let huge = "x".repeat(MAX_PROFILE_BYTES + 1);
-        assert!(save_profile(&paths, &huge).is_err());
+        assert!(save(&paths, &huge).is_err());
 
-        assert!(
-            append_profile_section(&paths, "Focus & Projects", "ok\n## Injected\n- bad").is_err()
-        );
+        assert!(append(&paths, "Focus & Projects", "ok\n## Injected\n- bad").is_err());
 
-        let first = save_profile(&paths, "# About Me\n- v1").unwrap();
-        let conflict = save_profile_checked(
-            &paths,
-            "# About Me\n- v2",
-            Some(Some("1970-01-01T00:00:00Z")),
-        )
-        .unwrap();
+        let first = save(&paths, "# About Me\n- v1").unwrap();
+        let v2 = ProfileEdit::Replace("# About Me\n- v2".into());
+        let conflict =
+            edit_profile(&paths, &v2, "app", Some(Some("1970-01-01T00:00:00Z"))).unwrap();
         assert!(matches!(conflict, ProfileWriteOutcome::Conflict { .. }));
-        let ok = save_profile_checked(
-            &paths,
-            "# About Me\n- v2",
-            Some(first.updated_at.as_deref()),
-        )
-        .unwrap();
+        assert!(profile_versions(&paths).unwrap().is_empty());
+        let ok = edit_profile(&paths, &v2, "app", Some(first.updated_at.as_deref())).unwrap();
         assert!(matches!(ok, ProfileWriteOutcome::Saved(_)));
 
         #[cfg(unix)]
@@ -418,8 +501,75 @@ mod tests {
             fs::write(&outside, "secret").unwrap();
             std::os::unix::fs::symlink(&outside, &paths.profile_file).unwrap();
             assert!(load_profile(&paths).is_err());
-            assert!(save_profile(&paths, "# About Me").is_err());
+            assert!(save(&paths, "# About Me").is_err());
         }
+    }
+
+    #[test]
+    fn section_edits_touch_only_their_section() {
+        let tmp = TempDir::new().unwrap();
+        let paths = VaultPaths::from_root(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        assert_eq!(
+            section(&paths, "Communication", "- Short answers").unwrap(),
+            "# About Me\n\n## Communication\n- Short answers\n"
+        );
+        save(
+            &paths,
+            "# About Me\nIntro\n\n## Focus & Projects\n- Old\n```\n## not a heading\n```\n\n## Communication\n- Short answers",
+        )
+        .unwrap();
+        assert_eq!(
+            section(
+                &paths,
+                "## focus & projects",
+                "## Focus & Projects\n- New\n### Detail\n- More"
+            )
+            .unwrap(),
+            "# About Me\nIntro\n\n## Focus & Projects\n- New\n### Detail\n- More\n\n## Communication\n- Short answers\n"
+        );
+        assert!(
+            section(&paths, "Tools", "- Rust")
+                .unwrap()
+                .ends_with("- Short answers\n\n## Tools\n- Rust\n")
+        );
+        assert_eq!(
+            section(&paths, "Focus & Projects", " ").unwrap(),
+            "# About Me\nIntro\n\n## Communication\n- Short answers\n\n## Tools\n- Rust\n"
+        );
+        assert!(section(&paths, "Tools", "- ok\n## Smuggled\n- no").is_err());
+        assert!(section(&paths, "Tools", "```\nunclosed").is_err());
+    }
+
+    #[test]
+    fn replaced_versions_are_kept_and_can_be_restored() {
+        let tmp = TempDir::new().unwrap();
+        let paths = VaultPaths::from_root(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        save(&paths, "# About Me\n- v1").unwrap();
+        save(&paths, "# About Me\n- v1\n").unwrap();
+        assert!(profile_versions(&paths).unwrap().is_empty());
+
+        append(&paths, "Tools", "Rust").unwrap();
+        save(&paths, "").unwrap();
+        let versions = profile_versions(&paths).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].replaced_by, "app");
+        assert!(versions[0].content.contains("- Rust"));
+        assert_eq!(versions[1].replaced_by, "Zuko");
+        assert_eq!(versions[1].content, "# About Me\n- v1\n");
+
+        let restore = ProfileEdit::Restore(versions[0].id.clone());
+        let restored = saved(edit_profile(&paths, &restore, "app", None).unwrap()).unwrap();
+        assert_eq!(restored.content, versions[0].content);
+        let missing = ProfileEdit::Restore("nope".into());
+        assert!(edit_profile(&paths, &missing, "app", None).is_err());
+
+        fs::write(&paths.profile_file, "x".repeat(MAX_PROFILE_BYTES + 1)).unwrap();
+        assert!(append(&paths, "Tools", "Swift").is_err());
+        assert!(save(&paths, "# About Me\n- recovered").is_ok());
     }
 
     #[test]

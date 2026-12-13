@@ -187,24 +187,29 @@
   },
   {
     "name": "brain_profile_get",
-    "description": "Read the user's synced personal context profile across all AI harnesses. Call this when knowing the user's role, active projects, preferred tools, taste, or communication style would improve your answer. If no profile exists yet (or include_interview_prompt=true), also returns the versioned 'Teach That Thing about me' interview prompt.",
+    "description": "Read the user's synced personal context profile across all AI harnesses. Call this when knowing the user's role, active projects, preferred tools, taste, or communication style would improve your answer. `can_update` says whether this connection may call brain_profile_update. Two versioned prompts are available: the 'Teach That Thing about me' interview, for assistants that don't know the user yet (returned automatically when the profile is empty), and the export prompt, for assistants that already remember things about the user.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "include_interview_prompt": { "type": "boolean", "default": false, "description": "Include the canonical 'Teach That Thing about me' interview prompt even if a profile already exists." }
+        "include_interview_prompt": { "type": "boolean", "default": false, "description": "Include the 'Teach That Thing about me' interview prompt even if a profile already exists." },
+        "include_export_prompt": { "type": "boolean", "default": false, "description": "Include the export prompt: step-by-step instructions for moving what you already remember about the user into That Thing." },
+        "include_history": { "type": "boolean", "default": false, "description": "List earlier versions of the profile, newest first, with when and by whom each was replaced. Needs can_update." },
+        "version": { "type": "string", "description": "Return the full text of one earlier version instead of the current profile. Needs can_update." }
       }
     }
   },
   {
     "name": "brain_profile_update",
-    "description": "Save or incrementally update the user's synced personal context profile. Always show proposed edits and ask the user for confirmation before calling this tool. Never write to ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md.",
+    "description": "Save or edit the user's synced personal context profile. Prefer 'replace_section' for small changes. Earlier versions are kept and can be restored. Always show proposed edits and ask the user for confirmation before calling this tool. Never write to ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "mode": { "type": "string", "enum": ["replace", "append_section"], "default": "replace", "description": "'replace' writes the full Markdown content (blank clears profile.md); 'append_section' appends one bullet under '## <section>'." },
-        "content": { "type": "string", "description": "Full Markdown profile when mode='replace' (max 64 KiB)." },
-        "section": { "type": "string", "description": "Section heading name (e.g. 'Focus & Projects', 'Tools & Taste', 'Communication') when mode='append_section'." },
-        "entry": { "type": "string", "description": "Concise bullet entry to append when mode='append_section'." }
+        "mode": { "type": "string", "enum": ["replace", "replace_section", "append_section", "restore"], "default": "replace", "description": "'replace' writes the full Markdown content (blank clears the profile); 'replace_section' swaps everything under '## <section>' and leaves the rest alone (blank removes the section); 'append_section' adds one bullet under '## <section>'; 'restore' brings back an earlier version." },
+        "content": { "type": "string", "description": "Full Markdown profile for mode='replace' (max 64 KiB), or the section's new Markdown without its heading for mode='replace_section'." },
+        "section": { "type": "string", "description": "Section heading name (e.g. 'Focus & Projects', 'Tools & Taste', 'Communication') for 'replace_section' and 'append_section'." },
+        "entry": { "type": "string", "description": "Concise bullet to add for mode='append_section'." },
+        "version": { "type": "string", "description": "Version to bring back for mode='restore' (from brain_profile_get include_history=true)." },
+        "expected_updated_at": { "type": "string", "description": "The `updated_at` you got from brain_profile_get. When the profile has changed since, nothing is saved and the current text is returned so you can merge. Always pass it when a profile exists." }
       }
     }
   },

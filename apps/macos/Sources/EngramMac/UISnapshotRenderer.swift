@@ -206,6 +206,21 @@ enum UISnapshotRenderer {
             backdrop: NSColor(hex: 0x1C1D20),
             to: dir.appendingPathComponent("settings-remote-mcp-dark.png")
         )
+        let demoProfile = try JSONDecoder().decode(
+            ProfileResponse.self,
+            from: Data(
+                ##"""
+                {"exists":true,"path":"/tmp/profile.md","content":"# About Me\n\n## Focus & Projects\n- That Thing\n","char_count":44,"word_count":8,
+                "interview_prompt":"Interview","export_prompt":"Export","harness_snippet":"Snippet","template":"# About Me\n"}
+                """##.utf8)
+        )
+        try writeSnapshot(
+            ProfilePane(client: client, preview: demoProfile).padding(24).frame(width: 544),
+            size: NSSize(width: 544, height: 600),
+            appearance: .aqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("settings-profile-light.png")
+        )
         app.settingsPane = .sync
         try writeSnapshot(
             SettingsView(app: app, client: client),

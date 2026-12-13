@@ -9,9 +9,18 @@ struct ProfilePane: View {
     @State private var draft = ""
     @State private var changedExternally = false
     @State private var saving = false
-    @State private var showInterviewPreview = false
     @State private var showSnippetPreview = false
     @State private var feedback: (text: String, ok: Bool)?
+
+    private let preview: Bool
+
+    init(client: DaemonClient, preview: ProfileResponse? = nil) {
+        self.client = client
+        self.preview = preview != nil
+        _profile = State(initialValue: preview)
+        _baseContent = State(initialValue: preview?.content ?? "")
+        _draft = State(initialValue: preview?.content ?? "")
+    }
 
     private var isDirty: Bool {
         draft != baseContent
@@ -19,34 +28,19 @@ struct ProfilePane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SettingRow(
+            PromptRow(
                 title: "Teach That Thing about me",
-                detail: "Paste this interview prompt into any connected agent to build your profile with confirmation."
+                detail: "For an assistant that doesn't know you yet. It interviews you, then asks before saving your profile.",
+                prompt: profile?.interviewPrompt ?? ""
             ) {
-                HStack(spacing: 8) {
-                    Button(showInterviewPreview ? "Hide" : "Preview") {
-                        showInterviewPreview.toggle()
-                    }
-                    .buttonStyle(.outlineSmall)
-                    Button("Copy prompt") {
-                        if let prompt = profile?.interviewPrompt, !prompt.isEmpty {
-                            Clipboard.copy(prompt)
-                            feedback = ("Copied interview prompt (\(profile?.interviewPromptVersion ?? "v1"))", true)
-                        }
-                    }
-                    .buttonStyle(.primarySmall)
-                    .disabled(profile?.interviewPrompt.isEmpty ?? true)
-                }
+                feedback = ("Copied interview prompt (\(profile?.interviewPromptVersion ?? "v1"))", true)
             }
-
-            if showInterviewPreview, let prompt = profile?.interviewPrompt {
-                Text(prompt)
-                    .textStyle(.secondary, Palette.text2)
-                    .textSelection(.enabled)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .ringed(Palette.panel, radius: 10, ring: Palette.line2)
-                    .padding(.bottom, 14)
+            PromptRow(
+                title: "Bring over what an assistant knows",
+                detail: "For an assistant that already remembers you. It drafts notes and a profile, then asks before saving.",
+                prompt: profile?.exportPrompt ?? ""
+            ) {
+                feedback = ("Copied export prompt (\(profile?.exportPromptVersion ?? "v1"))", true)
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -156,7 +150,7 @@ struct ProfilePane: View {
                     .padding(.bottom, 14)
             }
         }
-        .task { await load(initial: true) }
+        .task { if !preview { await load(initial: true) } }
         .onChange(of: client.revision) { _, _ in
             Task { await load(initial: false) }
         }
@@ -211,6 +205,38 @@ struct ProfilePane: View {
             } catch {
                 feedback = ("Couldn't save profile. \(error.localizedDescription)", false)
             }
+        }
+    }
+}
+
+private struct PromptRow: View {
+    let title: String
+    let detail: String
+    let prompt: String
+    let onCopy: () -> Void
+    @State private var showing = false
+
+    var body: some View {
+        SettingRow(title: title, detail: detail) {
+            HStack(spacing: 8) {
+                Button(showing ? "Hide" : "Preview") { showing.toggle() }
+                    .buttonStyle(.outlineSmall)
+                Button("Copy prompt") {
+                    Clipboard.copy(prompt)
+                    onCopy()
+                }
+                .buttonStyle(.primarySmall)
+            }
+            .disabled(prompt.isEmpty)
+        }
+        if showing {
+            Text(prompt)
+                .textStyle(.secondary, Palette.text2)
+                .textSelection(.enabled)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .ringed(Palette.panel, radius: 10, ring: Palette.line2)
+                .padding(.bottom, 14)
         }
     }
 }

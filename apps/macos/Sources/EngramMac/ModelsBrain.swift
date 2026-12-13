@@ -203,6 +203,8 @@ struct ProfileResponse: Decodable, Equatable {
     @LossyInt var wordCount: Int
     @Default<Defaults.PromptV1> var interviewPromptVersion: String
     @Default<Defaults.EmptyString> var interviewPrompt: String
+    @Default<Defaults.PromptV1> var exportPromptVersion: String
+    @Default<Defaults.EmptyString> var exportPrompt: String
     @Default<Defaults.EmptyString> var harnessSnippet: String
     @Default<Defaults.EmptyString> var template: String
     @NonBlank var loadError: String?
@@ -215,6 +217,8 @@ struct ProfileResponse: Decodable, Equatable {
         case wordCount = "word_count"
         case interviewPromptVersion = "interview_prompt_version"
         case interviewPrompt = "interview_prompt"
+        case exportPromptVersion = "export_prompt_version"
+        case exportPrompt = "export_prompt"
         case harnessSnippet = "harness_snippet"
         case template
         case loadError = "load_error"

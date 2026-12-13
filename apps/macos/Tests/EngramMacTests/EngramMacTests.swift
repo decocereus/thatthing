@@ -120,6 +120,8 @@ final class EngramMacTests: XCTestCase {
               "word_count": 7,
               "interview_prompt_version": "v1",
               "interview_prompt": "Call brain_profile_get first.",
+              "export_prompt_version": "v2",
+              "export_prompt": "Export what you know.",
               "harness_snippet": "Use brain_profile_get.",
               "template": "# About Me\\n"
             }
@@ -128,6 +130,8 @@ final class EngramMacTests: XCTestCase {
         XCTAssertTrue(profile.exists)
         XCTAssertEqual(profile.wordCount, 7)
         XCTAssertEqual(profile.interviewPromptVersion, "v1")
+        XCTAssertEqual(profile.exportPromptVersion, "v2")
+        XCTAssertEqual(profile.exportPrompt, "Export what you know.")
         XCTAssertTrue(profile.harnessSnippet.contains("brain_profile_get"))
     }
 

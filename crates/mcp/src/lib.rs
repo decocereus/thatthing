@@ -7,8 +7,9 @@ mod video_asr;
 
 use anyhow::Result;
 use engram_core::{
-    PROFILE_INTERVIEW_PROMPT_V1, VaultPaths, append_profile_section, load_or_init_config,
-    load_profile, save_profile, scan_machine,
+    PROFILE_EXPORT_PROMPT_V1, PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, ProfileEdit,
+    ProfileWriteOutcome, VaultPaths, edit_profile, load_or_init_config, load_profile,
+    profile_versions, scan_machine,
 };
 use engram_index::{
     BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter, SemanticEngine, VaultStore,
@@ -80,7 +81,7 @@ fn clean_agent_name(raw: &str) -> Option<String> {
 const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
 const CAPTURE_EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 
-const SERVER_INSTRUCTIONS: &str = "That Thing is the user's personal library: the videos, posts, articles, screenshots and notes they saved from anywhere, each with their own intent for why it matters, plus their synced personal profile. Call brain_profile_get when knowing the user's background, active projects, preferred tools, or communication style would improve your answer, and only call brain_profile_update after showing proposed changes and getting user confirmation. When the user asks for references for a project, use brain_recall with the task and project name. Search captures (brain_search / brain_recent) whenever the user mentions something they saved, asks for their inspiration, references or notes, or when their own captured knowledge would ground your answer. Save new things with brain_capture when the user asks you to remember a link or idea. Captures live in spaces and nested groups and link to each other: use brain_graph to see how the brain is organized, brain_related to follow connections from one capture, and brain_link to connect ideas you find belong together. For saved videos, use brain_video_transcript (pure-Rust YouTube captions first, zero deps) or brain_video_frames on demand; if either returns status='dependency_missing', ask the user for permission before installing anything and stop gracefully if they decline. A result starting with 'permission denied' means the user limited this app's access (see `thing agents list`); tell them instead of retrying another way.";
+const SERVER_INSTRUCTIONS: &str = "That Thing is the user's personal library: the videos, posts, articles, screenshots and notes they saved from anywhere, each with their own intent for why it matters, plus their synced personal profile. Call brain_profile_get when knowing the user's background, active projects, preferred tools, or communication style would improve your answer, and only call brain_profile_update after showing proposed changes and getting user confirmation. If you already remember things about the user and they want to share that with their other assistants, call brain_profile_get with include_export_prompt=true and follow the prompt it returns. When the user asks for references for a project, use brain_recall with the task and project name. Search captures (brain_search / brain_recent) whenever the user mentions something they saved, asks for their inspiration, references or notes, or when their own captured knowledge would ground your answer. Save new things with brain_capture when the user asks you to remember a link or idea. Captures live in spaces and nested groups and link to each other: use brain_graph to see how the brain is organized, brain_related to follow connections from one capture, and brain_link to connect ideas you find belong together. For saved videos, use brain_video_transcript (pure-Rust YouTube captions first, zero deps) or brain_video_frames on demand; if either returns status='dependency_missing', ask the user for permission before installing anything and stop gracefully if they decline. A result starting with 'permission denied' means the user limited this app's access (see `thing agents list`); tell them instead of retrying another way.";
 
 const MAX_RELATED: u64 = 25;
 
@@ -473,56 +474,8 @@ impl McpServer {
         let scope = policy.scope();
 
         match name {
-            "brain_profile_get" => {
-                let include_prompt = args
-                    .get("include_interview_prompt")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let load_paths = paths.clone();
-                let snap = tokio::task::spawn_blocking(move || load_profile(&load_paths)).await??;
-                let mut out = json!({
-                    "exists": snap.exists, "path": snap.path, "updated_at": snap.updated_at,
-                    "content": snap.content, "char_count": snap.char_count, "word_count": snap.word_count,
-                    "interview_prompt_version": snap.interview_prompt_version,
-                });
-                if !snap.exists || include_prompt {
-                    out["interview_prompt"] = json!(PROFILE_INTERVIEW_PROMPT_V1);
-                }
-                return ok_json(out);
-            }
-            "brain_profile_update" => {
-                let mode = arg_str(&args, "mode").unwrap_or_else(|| "replace".to_string());
-                let save_paths = paths.clone();
-                let snap = match mode.as_str() {
-                    "replace" => {
-                        let content = args
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| anyhow::anyhow!("missing required parameter: content"))?
-                            .to_string();
-                        tokio::task::spawn_blocking(move || save_profile(&save_paths, &content))
-                            .await??
-                    }
-                    "append_section" => {
-                        let (section, entry) =
-                            (req_arg(&args, "section")?, req_arg(&args, "entry")?);
-                        tokio::task::spawn_blocking(move || {
-                            append_profile_section(&save_paths, &section, &entry)
-                        })
-                        .await??
-                    }
-                    other => {
-                        anyhow::bail!("mode must be `replace` or `append_section`, got `{other}`")
-                    }
-                };
-                if let Some(observer) = &self.profile_observer {
-                    observer();
-                }
-                return ok_json(json!({
-                    "updated": true, "exists": snap.exists, "path": snap.path,
-                    "updated_at": snap.updated_at, "char_count": snap.char_count, "word_count": snap.word_count
-                }));
-            }
+            "brain_profile_get" => return profile_get(&paths, &args, policy).await,
+            "brain_profile_update" => return self.profile_update(&paths, &args).await,
             "brain_video_transcript" => {
                 let (capture_id, target) = self.resolve_video_target(&paths, &args, policy)?;
                 touched.extend(capture_id.clone());
@@ -1037,6 +990,47 @@ impl McpServer {
         }
     }
 
+    async fn profile_update(&self, paths: &VaultPaths, args: &Value) -> Result<String> {
+        let edit = match arg_str(args, "mode").as_deref().unwrap_or("replace") {
+            "replace" => ProfileEdit::Replace(raw_arg(args, "content")?),
+            "replace_section" => ProfileEdit::ReplaceSection {
+                section: req_arg(args, "section")?,
+                content: raw_arg(args, "content")?,
+            },
+            "append_section" => ProfileEdit::AppendBullet {
+                section: req_arg(args, "section")?,
+                entry: req_arg(args, "entry")?,
+            },
+            "restore" => ProfileEdit::Restore(req_arg(args, "version")?),
+            other => anyhow::bail!(
+                "mode must be `replace`, `replace_section`, `append_section` or `restore`, got `{other}`"
+            ),
+        };
+        let expected = arg_str(args, "expected_updated_at");
+        let (paths, editor) = (paths.clone(), self.agent());
+        let outcome = tokio::task::spawn_blocking(move || {
+            edit_profile(&paths, &edit, &editor, expected.as_deref().map(Some))
+        })
+        .await??;
+        match outcome {
+            ProfileWriteOutcome::Saved(snap) => {
+                if let Some(observer) = &self.profile_observer {
+                    observer();
+                }
+                ok_json(json!({
+                    "updated": true, "exists": snap.exists, "path": snap.path,
+                    "updated_at": snap.updated_at, "char_count": snap.char_count, "word_count": snap.word_count,
+                    "note": "The text this replaced is kept. List versions with brain_profile_get include_history=true, and bring one back with mode='restore'."
+                }))
+            }
+            ProfileWriteOutcome::Conflict { current } => ok_json(json!({
+                "updated": false, "conflict": true,
+                "note": "The profile changed after you read it, so nothing was saved. Merge your edit into `content`, show the user, and send it again with this `updated_at`.",
+                "updated_at": current.updated_at, "content": current.content
+            })),
+        }
+    }
+
     fn resolve_video_target(
         &self,
         paths: &VaultPaths,
@@ -1098,6 +1092,63 @@ impl McpServer {
             json!({ "removed": !changed.is_empty(), "source_id": source, "target": target, "updated": changed }),
         )
     }
+}
+
+async fn profile_get(paths: &VaultPaths, args: &Value, policy: &EffectivePolicy) -> Result<String> {
+    let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let load_paths = paths.clone();
+    let (snap, versions) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((load_profile(&load_paths)?, profile_versions(&load_paths)?))
+    })
+    .await??;
+    let can_update = policy.check(ToolClass::ProfileWrite).is_ok();
+    if !can_update && (flag("include_history") || arg_str(args, "version").is_some()) {
+        return Err(deny(format!(
+            "agent profile `{}` can read the current profile but not earlier versions, which may hold text the user removed",
+            policy.profile
+        )));
+    }
+    if let Some(id) = arg_str(args, "version") {
+        let version = versions
+            .into_iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| anyhow::anyhow!("no saved profile version `{id}`"))?;
+        return ok_json(json!({ "version": version }));
+    }
+    let mut out = json!({
+        "exists": snap.exists, "path": snap.path, "updated_at": snap.updated_at,
+        "content": snap.content, "char_count": snap.char_count, "word_count": snap.word_count,
+        "can_update": can_update,
+        "version_count": versions.len(),
+        "interview_prompt_version": snap.interview_prompt_version,
+        "export_prompt_version": PROFILE_EXPORT_VERSION,
+    });
+    if !can_update {
+        out["update_note"] = json!(format!(
+            "This connection (`{}`) may read the profile but not change it, so brain_profile_update is unavailable. Show the user the finished text to paste into That Thing under Settings, Profile, or ask them to allow profile changes for `{}` under Settings, Agents.",
+            policy.profile, policy.profile
+        ));
+    }
+    if flag("include_history") {
+        out["versions"] = versions
+            .iter()
+            .map(|v| {
+                json!({
+                    "version": v.id, "replaced_at": v.replaced_at, "replaced_by": v.replaced_by,
+                    "char_count": v.content.chars().count()
+                })
+            })
+            .collect();
+    }
+    if flag("include_export_prompt") {
+        out["export_prompt"] = json!(PROFILE_EXPORT_PROMPT_V1);
+    } else if !snap.exists || flag("include_interview_prompt") {
+        out["interview_prompt"] = json!(PROFILE_INTERVIEW_PROMPT_V1);
+        out["export_hint"] = json!(
+            "Already remember things about this user? Don't interview them. Call brain_profile_get with include_export_prompt=true and follow that instead."
+        );
+    }
+    ok_json(out)
 }
 
 fn scope_filter(policy: &EffectivePolicy, filter: &mut CaptureFilter) -> Result<usize> {
@@ -1301,6 +1352,14 @@ fn ok_json<T: serde::Serialize>(v: T) -> Result<String> {
 
 fn req_arg(args: &Value, key: &str) -> Result<String> {
     arg_str(args, key).ok_or_else(|| anyhow::anyhow!("missing required parameter: {key}"))
+}
+
+/// Like `req_arg`, but blank text is a valid value.
+fn raw_arg(args: &Value, key: &str) -> Result<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("missing required parameter: {key}"))
 }
 
 fn captures_dir_has_files(dir: &std::path::Path) -> bool {
@@ -2198,5 +2257,68 @@ mod tests {
         let md = got["content"].as_str().unwrap();
         assert!(md.contains("- Building That Thing\n- Shipping Wave 3"));
         assert!(md.contains("- Direct and concise"));
+        assert_eq!(got["can_update"], true);
+        assert!(got["update_note"].is_null());
+    }
+
+    #[tokio::test]
+    async fn mcp_profile_sections_conflicts_history_and_export_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let server = McpServer::new(tmp.path().to_path_buf())
+            .offline(true)
+            .with_agent_name("Zuko");
+        let update = async |args: Value| -> Value {
+            let (err, out) = call(&server, 1, "brain_profile_update", args).await;
+            assert!(!err, "{out}");
+            serde_json::from_str(&out).unwrap()
+        };
+        let get = async |args: Value| -> Value {
+            let (err, out) = call(&server, 1, "brain_profile_get", args).await;
+            assert!(!err, "{out}");
+            serde_json::from_str(&out).unwrap()
+        };
+
+        let empty = get(json!({})).await;
+        assert!(empty["export_hint"].is_string());
+        let export = get(json!({"include_export_prompt": true})).await;
+        assert_eq!(export["export_prompt_version"], "v1");
+        assert_eq!(export["export_prompt"], PROFILE_EXPORT_PROMPT_V1);
+        assert!(export["interview_prompt"].is_null());
+
+        let first = update(json!({"content": "# About Me\n\n## Tools\n- Vim"})).await;
+        let second = update(json!({
+            "mode": "replace_section", "section": "Tools", "content": "- Zed",
+            "expected_updated_at": first["updated_at"]
+        }))
+        .await;
+        assert_eq!(second["updated"], true);
+
+        let stale = update(json!({
+            "content": "# About Me\n- clobbered",
+            "expected_updated_at": first["updated_at"]
+        }))
+        .await;
+        assert_eq!(stale["updated"], false);
+        assert_eq!(stale["conflict"], true);
+        assert!(stale["content"].as_str().unwrap().contains("- Zed"));
+        assert_eq!(stale["updated_at"], second["updated_at"]);
+
+        let history = get(json!({"include_history": true})).await;
+        let versions = history["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0]["replaced_by"], "Zuko");
+        let id = &versions[0]["version"];
+        let old = get(json!({"version": id})).await;
+        assert!(
+            old["version"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("- Vim")
+        );
+
+        update(json!({"mode": "restore", "version": id})).await;
+        let restored = get(json!({})).await;
+        assert!(restored["content"].as_str().unwrap().contains("- Vim"));
+        assert_eq!(restored["version_count"], 2);
     }
 }
