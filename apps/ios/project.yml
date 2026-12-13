@@ -1,0 +1,106 @@
+name: EngramCapture
+options:
+  bundleIdPrefix: ai.engram
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_STRICT_CONCURRENCY: complete
+packages:
+  EngramCaptureKit:
+    path: EngramCaptureKit
+targets:
+  EngramCapture:
+    type: application
+    productName: That Thing
+    platform: iOS
+    sources:
+      - EngramCapture
+    dependencies:
+      - package: EngramCaptureKit
+      - target: EngramShare
+        embed: true
+        codeSign: true
+    entitlements:
+      path: EngramCapture/EngramCapture.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.ai.engram.capture
+    info:
+      path: EngramCapture/Info.plist
+      properties:
+        CFBundleDisplayName: That Thing
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - ai.engram.capture.sync
+        NSPhotoLibraryUsageDescription: That Thing attaches the photos you pick to a capture.
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.engram.capture
+        PRODUCT_NAME: That Thing
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  EngramShare:
+    type: app-extension
+    productName: ThatThingShare
+    platform: iOS
+    sources:
+      - EngramShare
+    dependencies:
+      - package: EngramCaptureKit
+    entitlements:
+      path: EngramShare/EngramShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.ai.engram.capture
+    info:
+      path: EngramShare/Info.plist
+      properties:
+        CFBundleDisplayName: That Thing
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.engram.capture.share
+        PRODUCT_NAME: ThatThingShare
+        APPLICATION_EXTENSION_API_ONLY: YES
+schemes:
+  EngramCapture:
+    build:
+      targets:
+        EngramCapture: all
+        EngramShare: all
+    run:
+      config: Debug
+    archive:
+      config: Release

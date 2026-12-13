@@ -43,6 +43,8 @@ run_macos() {
 
     echo "==> [macos] Swift unit & headless UI tests"
     (cd "$ROOT_DIR/apps/macos" && xcrun swift test)
+    echo "==> [macos] Shared iPhone capture and folder handoff tests"
+    xcrun swift test --package-path "$ROOT_DIR/apps/ios/EngramCaptureKit"
 }
 
 run_rust() {

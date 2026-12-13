@@ -1,11 +1,17 @@
 /target
+/dist/Engram-2.0.0/
+/dist/Engram-2.0.1/
 **/*.rs.bk
 .DS_Store
 .env
 .env.local
+apps/ios/**/.build
+apps/ios/**/.swiftpm
+apps/ios/**/xcuserdata/
 apps/macos/.build
 apps/macos/.swiftpm
 apps/macos/Engram.app
+apps/macos/That Thing.app
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

@@ -1,0 +1,520 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		35FC498F270F5586C8AC528B /* EngramCaptureKit in Frameworks */ = {isa = PBXBuildFile; productRef = 19C3295CBFB597EB9FA349B9 /* EngramCaptureKit */; };
+		469D4B9705F54EAF367E122A /* ShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4148EEF33A5C7E989EDC5B80 /* ShareView.swift */; };
+		65E6C8B7BDECBD7F19848AC4 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80314F65901DBF93053A5854 /* ContentView.swift */; };
+		872B59D7CF3F87CBA1AA2DD9 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02BB3453F10E4AE0E2CE00C8 /* ShareViewController.swift */; };
+		C0CA85A7528FB12AF13B9CFA /* EngramCaptureApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAEA3E34F26AD2DB186F767B /* EngramCaptureApp.swift */; };
+		D4304D82C90E46D38E0A8C1F /* ThatThingShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 023E7CBEF62B717D6AE9EDB7 /* ThatThingShare.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		D4E9232F103BA8009D19B487 /* SyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58F83B3D158850938447B30E /* SyncSettingsView.swift */; };
+		DA54F4B8B62673A4142467BE /* CaptureStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64516A8AC1537717C1CE1328 /* CaptureStore.swift */; };
+		E7C9EA4157C7AA42CEB43CA7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9FC144C5E79805A3FAAA76B8 /* Assets.xcassets */; };
+		F98FA8974F6D8EECFDB39E48 /* EngramCaptureKit in Frameworks */ = {isa = PBXBuildFile; productRef = 2B0AC4834FC071BB5BC5C66E /* EngramCaptureKit */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		792BD09AE01100C32E93474E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 6415818251B76961AF776273 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 05D56D6E118878B971BD2DF4;
+			remoteInfo = EngramShare;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		25D803A9D66ABDEF96929822 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				D4304D82C90E46D38E0A8C1F /* ThatThingShare.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		023E7CBEF62B717D6AE9EDB7 /* ThatThingShare.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ThatThingShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		02BB3453F10E4AE0E2CE00C8 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		185B52019ACE2C35C8F1C7E9 /* EngramCaptureKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = EngramCaptureKit; path = EngramCaptureKit; sourceTree = SOURCE_ROOT; };
+		4148EEF33A5C7E989EDC5B80 /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
+		58F83B3D158850938447B30E /* SyncSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSettingsView.swift; sourceTree = "<group>"; };
+		64516A8AC1537717C1CE1328 /* CaptureStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureStore.swift; sourceTree = "<group>"; };
+		80314F65901DBF93053A5854 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		84208B27284B23881802C471 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		9FC144C5E79805A3FAAA76B8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A5A572C64B9F326C9AF9B484 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		A6C93E2E7EDFFB6952F8491C /* EngramShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EngramShare.entitlements; sourceTree = "<group>"; };
+		AB83DCC4E22102D4D962BD7C /* That Thing.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "That Thing.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		C4AC55BE1989997D210B5047 /* EngramCapture.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = EngramCapture.entitlements; sourceTree = "<group>"; };
+		EAEA3E34F26AD2DB186F767B /* EngramCaptureApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngramCaptureApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		7F35AE77E462E3E4F355B2C9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				35FC498F270F5586C8AC528B /* EngramCaptureKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		81F542C82A480E0FB4643892 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F98FA8974F6D8EECFDB39E48 /* EngramCaptureKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		03B340279ADA0140974E0953 = {
+			isa = PBXGroup;
+			children = (
+				C3B6E74EBCD9139C6C45C976 /* EngramCapture */,
+				8CD857BD730F8D8DA22DA30A /* EngramShare */,
+				7B4F1E8660B47EEEDA76FB93 /* Packages */,
+				AE7A0DE2492C5A1CF71ABDA3 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		7B4F1E8660B47EEEDA76FB93 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				185B52019ACE2C35C8F1C7E9 /* EngramCaptureKit */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		8CD857BD730F8D8DA22DA30A /* EngramShare */ = {
+			isa = PBXGroup;
+			children = (
+				A6C93E2E7EDFFB6952F8491C /* EngramShare.entitlements */,
+				A5A572C64B9F326C9AF9B484 /* Info.plist */,
+				4148EEF33A5C7E989EDC5B80 /* ShareView.swift */,
+				02BB3453F10E4AE0E2CE00C8 /* ShareViewController.swift */,
+			);
+			path = EngramShare;
+			sourceTree = "<group>";
+		};
+		AE7A0DE2492C5A1CF71ABDA3 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AB83DCC4E22102D4D962BD7C /* That Thing.app */,
+				023E7CBEF62B717D6AE9EDB7 /* ThatThingShare.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		C3B6E74EBCD9139C6C45C976 /* EngramCapture */ = {
+			isa = PBXGroup;
+			children = (
+				9FC144C5E79805A3FAAA76B8 /* Assets.xcassets */,
+				64516A8AC1537717C1CE1328 /* CaptureStore.swift */,
+				80314F65901DBF93053A5854 /* ContentView.swift */,
+				C4AC55BE1989997D210B5047 /* EngramCapture.entitlements */,
+				EAEA3E34F26AD2DB186F767B /* EngramCaptureApp.swift */,
+				84208B27284B23881802C471 /* Info.plist */,
+				58F83B3D158850938447B30E /* SyncSettingsView.swift */,
+			);
+			path = EngramCapture;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		05D56D6E118878B971BD2DF4 /* EngramShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8E3553AFC242D5B40733903D /* Build configuration list for PBXNativeTarget "EngramShare" */;
+			buildPhases = (
+				1FAF3CA4D1F58AF983A94310 /* Sources */,
+				81F542C82A480E0FB4643892 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = EngramShare;
+			packageProductDependencies = (
+				2B0AC4834FC071BB5BC5C66E /* EngramCaptureKit */,
+			);
+			productName = EngramShare;
+			productReference = 023E7CBEF62B717D6AE9EDB7 /* ThatThingShare.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		731EF4F0C40CF99E13D0D1DF /* EngramCapture */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 5215B45298B0610E0122290C /* Build configuration list for PBXNativeTarget "EngramCapture" */;
+			buildPhases = (
+				CE1788B87EC626510A3E5B6B /* Sources */,
+				A606F398CF37DC54DB88AA3A /* Resources */,
+				7F35AE77E462E3E4F355B2C9 /* Frameworks */,
+				25D803A9D66ABDEF96929822 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				6A205222A00B7C66A9D11ACD /* PBXTargetDependency */,
+			);
+			name = EngramCapture;
+			packageProductDependencies = (
+				19C3295CBFB597EB9FA349B9 /* EngramCaptureKit */,
+			);
+			productName = EngramCapture;
+			productReference = AB83DCC4E22102D4D962BD7C /* That Thing.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		6415818251B76961AF776273 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					05D56D6E118878B971BD2DF4 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					731EF4F0C40CF99E13D0D1DF = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 90DE921C16F1DC354A55D2DC /* Build configuration list for PBXProject "EngramCapture" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 03B340279ADA0140974E0953;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				417236B8DDDB0EAEC0AEA1F9 /* XCLocalSwiftPackageReference "EngramCaptureKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				731EF4F0C40CF99E13D0D1DF /* EngramCapture */,
+				05D56D6E118878B971BD2DF4 /* EngramShare */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A606F398CF37DC54DB88AA3A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E7C9EA4157C7AA42CEB43CA7 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1FAF3CA4D1F58AF983A94310 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				469D4B9705F54EAF367E122A /* ShareView.swift in Sources */,
+				872B59D7CF3F87CBA1AA2DD9 /* ShareViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CE1788B87EC626510A3E5B6B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DA54F4B8B62673A4142467BE /* CaptureStore.swift in Sources */,
+				65E6C8B7BDECBD7F19848AC4 /* ContentView.swift in Sources */,
+				C0CA85A7528FB12AF13B9CFA /* EngramCaptureApp.swift in Sources */,
+				D4E9232F103BA8009D19B487 /* SyncSettingsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		6A205222A00B7C66A9D11ACD /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 05D56D6E118878B971BD2DF4 /* EngramShare */;
+			targetProxy = 792BD09AE01100C32E93474E /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		2A8B506FC63695D2718FFF0D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = EngramCapture/EngramCapture.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = EngramCapture/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.engram.capture;
+				PRODUCT_NAME = "That Thing";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		2C9F11EEC82FC1188CACAA95 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 2.0.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		839A5EC2FFDA7D7630B265A2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = EngramCapture/EngramCapture.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = EngramCapture/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.engram.capture;
+				PRODUCT_NAME = "That Thing";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		99F32519D1B0D72272B695DD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = EngramShare/EngramShare.entitlements;
+				INFOPLIST_FILE = EngramShare/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.engram.capture.share;
+				PRODUCT_NAME = ThatThingShare;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		D2E2A0D6D6C62F8C1AE9C48E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = EngramShare/EngramShare.entitlements;
+				INFOPLIST_FILE = EngramShare/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.engram.capture.share;
+				PRODUCT_NAME = ThatThingShare;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		D2EAA77C540A9FFD3A908DDD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 2.0.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		5215B45298B0610E0122290C /* Build configuration list for PBXNativeTarget "EngramCapture" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				839A5EC2FFDA7D7630B265A2 /* Debug */,
+				2A8B506FC63695D2718FFF0D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		8E3553AFC242D5B40733903D /* Build configuration list for PBXNativeTarget "EngramShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D2E2A0D6D6C62F8C1AE9C48E /* Debug */,
+				99F32519D1B0D72272B695DD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		90DE921C16F1DC354A55D2DC /* Build configuration list for PBXProject "EngramCapture" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2C9F11EEC82FC1188CACAA95 /* Debug */,
+				D2EAA77C540A9FFD3A908DDD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		417236B8DDDB0EAEC0AEA1F9 /* XCLocalSwiftPackageReference "EngramCaptureKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = EngramCaptureKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		19C3295CBFB597EB9FA349B9 /* EngramCaptureKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = EngramCaptureKit;
+		};
+		2B0AC4834FC071BB5BC5C66E /* EngramCaptureKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = EngramCaptureKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 6415818251B76961AF776273 /* Project object */;
+}
