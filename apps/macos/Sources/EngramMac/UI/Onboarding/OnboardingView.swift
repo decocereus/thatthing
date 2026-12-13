@@ -108,28 +108,33 @@ private struct QuietLink: View {
 
 private struct WelcomeStep: View {
     let next: () -> Void
-    @State private var shown = false
+    private static let artwork: NSImage? = {
+        let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
+        guard let url = bundle.url(forResource: "lake", withExtension: "webp", subdirectory: "Artwork") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
 
     var body: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            OrbitMark(size: 72, tile: true)
-                .scaleEffect(shown ? 1 : 0.92)
-                .opacity(shown ? 1 : 0)
-                .padding(.bottom, 22)
-            Text("Engram").textStyle(.display).padding(.bottom, 10)
-            Text("Drop it now. Pick it up tomorrow, in any agent.")
-                .textStyle(.bodyLarge, Palette.text2)
-                .padding(.bottom, 26)
-            Button("Begin", action: next)
-                .buttonStyle(.primary)
-                .keyboardShortcut(.defaultAction)
-            Spacer()
-            Spacer()
-        }
-        .frame(maxWidth: .infinity)
-        .onAppear {
-            withAnimation(Motion.reduceMotion ? nil : Motion.settle.delay(0.1)) { shown = true }
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                EngramMark(size: 70)
+                Text("That Thing").textStyle(.display).lineLimit(1).minimumScaleFactor(0.78).padding(.bottom, 8)
+                Text("Save it now. Find it when it matters.")
+                    .textStyle(.bodyLarge, Palette.text2)
+                    .padding(.bottom, 28)
+                Button("Begin", action: next)
+                    .buttonStyle(.primary)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let artwork = Self.artwork {
+                Image(nsImage: artwork)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 298, height: 480, alignment: .trailing)
+                    .clipped()
+                    .accessibilityHidden(true)
+            }
         }
     }
 }
@@ -157,7 +162,7 @@ private struct VaultStep: View {
     }
 
     private var detail: String {
-        guard let count = client.status?.captureCount else { return "Starting Engram…" }
+        guard let count = client.status?.captureCount else { return "Starting That Thing…" }
         return count == 0 ? "New folder · 0 files" : "\(count) saves already here"
     }
 }
@@ -242,17 +247,17 @@ private struct Permission: Identifiable {
 
     static let all: [Permission] = [
         Permission(
-            id: "accessibility", title: "Let Engram see what you're looking at", pane: "Accessibility",
+            id: "accessibility", title: "Let That Thing see what you're looking at", pane: "Accessibility",
             why: "So capture can pick up the page and the text you selected. Nothing is read until you press the shortcut.",
             check: { AXIsProcessTrusted() }
         ),
         Permission(
-            id: "screen", title: "Let Engram read screenshots", pane: "Screen Recording",
+            id: "screen", title: "Let That Thing read screenshots", pane: "Screen Recording",
             why: "So text in a screenshot you save can be searched. It's read on this Mac.",
             check: { CGPreflightScreenCaptureAccess() }
         ),
         Permission(
-            id: "automation", title: "Let Engram read your browser's tab", pane: "Automation",
+            id: "automation", title: "Let That Thing read your browser's tab", pane: "Automation",
             why: "So a page saves with its real address. macOS asks once per browser, the first time you capture from it.",
             check: { false }
         ),
@@ -291,7 +296,7 @@ private struct PermissionsStep: View {
                 if permission.isDragged {
                     VStack(alignment: .leading, spacing: 12) {
                         AppTile()
-                        Text("Drag Engram into the \(permission.pane) list.").textStyle(.secondary, Palette.text3)
+                        Text("Drag That Thing into the \(permission.pane) list.").textStyle(.secondary, Palette.text3)
                     }
                     DragArrow()
                     SettingsMock(pane: permission.pane, granted: granted)
@@ -341,8 +346,8 @@ private struct PermissionsStep: View {
 private struct AppTile: View {
     var body: some View {
         HStack(spacing: 10) {
-            OrbitMark(size: 26, tile: true)
-            Text("Engram").textStyle(.bodyLarge)
+            EngramMark(size: 26, tile: true)
+            Text("That Thing").textStyle(.bodyLarge)
             Spacer(minLength: 18)
             IconView(.grip, size: 14).foregroundStyle(Palette.text3)
         }
@@ -386,8 +391,8 @@ private struct SettingsMock: View {
             Group {
                 if granted {
                     HStack(spacing: 8) {
-                        OrbitMark(size: 16, tile: true)
-                        Text("Engram").textStyle(.bodyMedium)
+                        EngramMark(size: 16, tile: true)
+                        Text("That Thing").textStyle(.bodyMedium)
                         Spacer()
                         IconView(.check, size: 13).foregroundStyle(Palette.ok)
                     }
@@ -434,7 +439,7 @@ private struct AgentsStep: View {
     var body: some View {
         StepFrame(
             step: 4, title: "Connect your agents",
-            message: "Turn on the ones you use. Each one gets Engram as an MCP server, so it can read and add to your brain."
+            message: "Turn on the ones you use. Each connected app can search and save through MCP."
         ) {
             ScrollView {
                 VStack(spacing: 0) {
@@ -524,9 +529,6 @@ private struct ProofStep: View {
     @ObservedObject var client: DaemonClient
     let finish: () -> Void
     @State private var latest: SearchHit?
-    @State private var interviewPrompt: String?
-    @State private var copiedPrompt = false
-    @State private var showPromptPreview = false
     @State private var shown = false
 
     var body: some View {
@@ -549,42 +551,9 @@ private struct ProofStep: View {
                 .opacity(shown ? 1 : 0)
                 .offset(y: shown ? 0 : 6)
 
-                if let prompt = interviewPrompt, !prompt.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Optional: Teach Engram about me").textStyle(.bodyMedium)
-                                Text("Paste into any agent to build ~/Engram/profile.md. Never edits global harness files.")
-                                    .textStyle(.secondary, Palette.text3)
-                            }
-                            Spacer()
-                            Button(showPromptPreview ? "Hide" : "Preview") {
-                                showPromptPreview.toggle()
-                            }
-                            .buttonStyle(.outlineSmall)
-                            Button(copiedPrompt ? "Copied" : "Copy prompt") {
-                                Clipboard.copy(prompt)
-                                copiedPrompt = true
-                            }
-                            .buttonStyle(.outlineSmall)
-                        }
-                        if showPromptPreview {
-                            ScrollView {
-                                Text(prompt)
-                                    .textStyle(.secondary, Palette.text2)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .frame(maxHeight: 90)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .ringed(Palette.panel, radius: 10, ring: Palette.line2)
-                }
             }
         } action: {
-            Button("Open Engram") {
+            Button("Open That Thing") {
                 app.tab = .ask
                 finish()
             }
@@ -593,7 +562,6 @@ private struct ProofStep: View {
         }
         .task {
             latest = try? await client.fetchCaptures(CaptureQuery(limit: 1)).first
-            interviewPrompt = (try? await client.fetchProfile())?.interviewPrompt
             try? await Task.sleep(for: .milliseconds(Motion.reduceMotion ? 0 : 500))
             withAnimation(Motion.settle) { shown = true }
         }

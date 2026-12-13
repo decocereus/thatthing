@@ -127,7 +127,7 @@ struct BrainView: View {
         let sorted = captures.sorted { (placed[$0.id]?.2 ?? 0) > (placed[$1.id]?.2 ?? 0) }
         for node in sorted {
             guard let p = placed[node.id] else { continue }
-            let area = scene.areaKey(node)
+            let area = nodeArea[node.id]
             let dim = hoverArea != nil && area != hoverArea
             let hovered = scene.hoveredNode == node.id
             let agent = node.agentReads > 0
@@ -138,7 +138,7 @@ struct BrainView: View {
             var opacity = (0.28 + 0.6 * node.maturity) * depthFade
             if dim { opacity *= 0.35 }
             if hovered { opacity = 1 }
-            let color = agent ? Palette.accent : Palette.text
+            let color = agent ? Palette.accent : (area.flatMap { scene.areaColors[$0] } ?? Palette.text3)
             ctx.fill(
                 Path(ellipseIn: CGRect(x: p.0.x - r, y: p.0.y - r, width: r * 2, height: r * 2)),
                 with: .color(color.opacity(opacity * alpha)))

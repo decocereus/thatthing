@@ -30,17 +30,27 @@ enum ThemePreference: String, CaseIterable, Identifiable {
 final class AppModel: ObservableObject {
     let client: DaemonClient
     let ask: AskModel
+    lazy var mobileInbox = MobileInbox(client: client)
 
     @Published var tab: MainTab = .ask
     @Published var libraryKind: LibraryKind = .all
-    @Published var selectedCaptureID: String?
+    @Published var selectedCaptureID: String? {
+        didSet { if selectedCaptureID != matchedSource?.id { matchedSource = nil } }
+    }
+    @Published var matchedSource: SearchHit?
     @Published var brainRoot: String = "brain"
     @Published var focusAskTrigger = 0
     @Published var toast: AppToast?
     @Published var settingsPane: SettingsPane = .general
     @Published var onboardingStep = 0
-    @Published var captureShortcut = HotkeyShortcut.savedCapture
-    @Published var captureShortcutConflict = false
+    @Published var shortcuts = Dictionary(uniqueKeysWithValues: ShortcutAction.allCases.map { ($0, $0.saved()) })
+    @Published var unavailable: Set<ShortcutAction> = []
+    @Published var recording: ShortcutAction?
+    var captureShortcut: HotkeyShortcut { shortcut(.capture) }
+    func shortcut(_ action: ShortcutAction) -> HotkeyShortcut { shortcuts[action] ?? action.standard }
+    func conflict(for action: ShortcutAction, shortcut: HotkeyShortcut) -> ShortcutAction? {
+        ShortcutAction.allCases.first { $0 != action && self.shortcut($0) == shortcut }
+    }
     @Published var handoffError: String?
     private(set) var pendingDefaultPatch: Task<Void, Never>?
 
@@ -51,8 +61,9 @@ final class AppModel: ObservableObject {
 
     var openSettings: (SettingsPane?) -> Void = { _ in }
     var openCapture: () -> Void = {}
+    var showLibraryWindow: () -> Void = {}
     var openOnboarding: () -> Void = {}
-    var changeCaptureShortcut: (HotkeyShortcut) -> Void = { _ in }
+    var changeShortcut: (ShortcutAction, HotkeyShortcut) -> Bool = { _, _ in false }
     var pauseShortcuts: (Bool) -> Void = { _ in }
 
     init(client: DaemonClient) {
@@ -128,7 +139,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func filterLibrary(by kind: LibraryKind) {
+        guard libraryKind != kind else { return }
+        libraryKind = kind
+        selectedCaptureID = nil
+    }
+
+    func reveal(_ hit: SearchHit) {
+        reveal(captureID: hit.id)
+        matchedSource = hit.sourceAnchor == nil ? nil : hit
+    }
+
     func reveal(captureID: String) {
+        matchedSource = nil
         libraryKind = .all
         selectedCaptureID = captureID
         tab = .library

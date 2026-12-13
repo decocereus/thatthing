@@ -181,11 +181,10 @@ enum AnswerParser {
 }
 
 enum AnswerInline {
-    enum Family { case geist, bricolage }
     static let citeScheme = "engram-cite"
 
     static func attributed(
-        _ text: String, size: CGFloat, weight: CGFloat = 400, color: Color = Palette.text, family: Family = .geist
+        _ text: String, size: CGFloat, weight: CGFloat = 400, color: Color = Palette.text
     ) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
@@ -198,7 +197,7 @@ enum AnswerInline {
             let intent = run.inlinePresentationIntent ?? []
             let bold = intent.contains(.stronglyEmphasized)
             let w = bold ? max(weight, 600) : weight
-            var font = family == .bricolage ? Typeface.bricolage(size, weight: w) : Typeface.geist(size, weight: w)
+            var font = Typeface.geist(size, weight: w)
             if intent.contains(.emphasized) { font = font.italic() }
             a[range].font = font
             a[range].foregroundColor = color
@@ -293,16 +292,10 @@ struct AnswerMarkdown: View, Equatable {
             case 3: 15.5
             default: 15
             }
-        return Group {
-            if level <= 2 {
-                Text(AnswerInline.attributed(text, size: size, weight: 500, family: .bricolage))
-                    .tracking(-0.02 * size)
-            } else {
-                Text(AnswerInline.attributed(text, size: size, weight: 600)).tracking(-0.011 * size)
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityAddTraits(.isHeader)
+        return Text(AnswerInline.attributed(text, size: size, weight: 600))
+            .tracking((level <= 2 ? -0.02 : -0.011) * size)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func prose(_ text: String, color: Color = Palette.text) -> some View {

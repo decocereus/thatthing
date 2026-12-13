@@ -284,16 +284,6 @@ enum LibraryKind: String, CaseIterable, Identifiable {
         }
     }
 
-    var icon: Icon {
-        switch self {
-        case .all: .library
-        case .articles: .article
-        case .videos: .video
-        case .images: .image
-        case .notes: .note
-        }
-    }
-
     init(type: String) {
         switch CaptureKind(raw: type) {
         case .video: self = .videos

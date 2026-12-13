@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 import SwiftUI
 
-/// Bundled type. Bricolage Grotesque for headlines and for what the user types in capture,
+/// Bundled type. Newsreader for the welcome wordmark,
 /// Geist for everything else. Both ship as variable fonts under the SIL Open Font License
 /// (see Resources/Fonts/*-OFL.txt), so weights are set on the `wght` axis directly.
 enum Typeface {
@@ -48,8 +48,8 @@ enum Typeface {
             ?? .systemFont(ofSize: size, weight: systemWeight(weight))
     }
 
-    static func bricolageNS(_ size: CGFloat, weight: CGFloat = 600) -> NSFont {
-        font(family: "Bricolage Grotesque", size: size, weight: weight, opticalSize: true)
+    static func newsreaderNS(_ size: CGFloat, weight: CGFloat = 500) -> NSFont {
+        font(family: "Newsreader", size: size, weight: weight, opticalSize: true)
             ?? .systemFont(ofSize: size, weight: systemWeight(weight))
     }
 
@@ -57,8 +57,8 @@ enum Typeface {
         Font(geistNS(size, weight: weight))
     }
 
-    static func bricolage(_ size: CGFloat, weight: CGFloat = 600) -> Font {
-        Font(bricolageNS(size, weight: weight))
+    static func newsreader(_ size: CGFloat, weight: CGFloat = 500) -> Font {
+        Font(newsreaderNS(size, weight: weight))
     }
 
     private static func font(family: String, size: CGFloat, weight: CGFloat, opticalSize: Bool) -> NSFont? {
@@ -66,7 +66,7 @@ enum Typeface {
         let key = "\(family)|\(size)|\(weight)"
         if let cached = cache[key] { return cached }
         var variations: [Int: CGFloat] = [wght: weight]
-        if opticalSize { variations[opsz] = min(96, max(12, size)) }
+        if opticalSize { variations[opsz] = min(72, max(6, size)) }
         let descriptor = CTFontDescriptorCreateWithAttributes(
             [
                 kCTFontFamilyNameAttribute: family,
@@ -104,11 +104,9 @@ enum TextStyle {
 
     var font: Font {
         switch self {
-        case .display: Typeface.bricolage(28)
-        case .title: Typeface.bricolage(20)
-        case .heading: Typeface.bricolage(16)
-        case .cardTitle: Typeface.bricolage(19)
-        case .captureInput: Typeface.bricolage(17, weight: 500)
+        case .display: Typeface.newsreader(size)
+        case .title, .heading, .cardTitle: Typeface.geist(size, weight: 580)
+        case .captureInput: Typeface.geist(17, weight: 500)
         case .body: Typeface.geist(13)
         case .bodyMedium: Typeface.geist(13, weight: 500)
         case .bodyLarge: Typeface.geist(14)
@@ -120,8 +118,8 @@ enum TextStyle {
 
     var size: CGFloat {
         switch self {
-        case .display: 28
-        case .title: 20
+        case .display: 40
+        case .title: 22
         case .heading: 16
         case .cardTitle: 19
         case .captureInput: 17

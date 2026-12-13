@@ -2,32 +2,33 @@ import AppKit
 import SwiftUI
 
 enum Palette {
-    static let ground = dynamic(dark: 0x1E1E1E, light: 0xF5F5F7)
-    static let panel = dynamic(dark: 0x2A2A2C, light: 0xFFFFFF)
-    static let raised = dynamic(dark: 0x3A3A3C, light: 0xE1E1E6)
-    static let sidebar = dynamic(dark: 0x262628, light: 0xEEEEF1)
-    static let detail = dynamic(dark: 0x232325, light: 0xFBFBFD)
-    static let segment = dynamic(dark: 0x2A2A2C, light: 0xE6E6EB)
-    static let segmentOn = dynamic(dark: 0x48484A, light: 0xFFFFFF)
+    static let ground = dynamic(dark: 0x1C1D20, light: 0xFFFFFF)
+    static let panel = dynamic(dark: 0x252629, light: 0xFFFFFF)
+    static let raised = dynamic(dark: 0x37393D, light: 0xEFF0F2)
+    static let sidebar = dynamic(dark: 0x17181A, light: 0xF6F6F7)
+    static let selection = dynamic(dark: 0x303135, light: 0xE7E7EA)
+    static let segment = dynamic(dark: 0x252629, light: 0xEDEEF0)
+    static let segmentOn = dynamic(dark: 0x424349, light: 0xFFFFFF)
 
-    static let text = dynamic(dark: 0xE8E8E8, light: 0x1D1D1F)
-    static let text2 = dynamic(dark: 0x98989D, light: 0x6E6E73)
-    static let text3 = dynamic(dark: 0x6C6C70, light: 0x8E8E93)
+    static let text = dynamic(dark: 0xF4F4F5, light: 0x202125)
+    static let text2 = dynamic(dark: 0xBFC1C7, light: 0x51535A)
+    static let text3 = dynamic(dark: 0x999DA7, light: 0x6D7079)
 
-    static let line = dynamic(dark: (0xFFFFFF, 0.10), light: (0x000000, 0.09))
-    static let line2 = dynamic(dark: (0xFFFFFF, 0.15), light: (0x000000, 0.15))
-    static let hover = dynamic(dark: (0xFFFFFF, 0.05), light: (0x000000, 0.04))
+    static let line = dynamic(dark: (0xFFFFFF, 0.10), light: (0x202125, 0.085))
+    static let line2 = dynamic(dark: (0xFFFFFF, 0.15), light: (0x202125, 0.14))
+    static let hover = dynamic(dark: (0xFFFFFF, 0.05), light: (0x202125, 0.045))
 
-    static let accent = dynamic(dark: 0x0A84FF, light: 0x0071E3)
-    static let onAccent = Color.white
-    static let ok = dynamic(dark: 0x4FB477, light: 0x2F9E4B)
+    static let accent = dynamic(dark: 0x93BFFA, light: 0x235C97)
+    static let onAccent = dynamic(dark: 0x202125, light: 0xFFFFFF)
+    static let sun = dynamic(dark: 0xFF8055, light: 0xEB5127)
+    static let ok = dynamic(dark: 0x76CB9F, light: 0x338954)
 
     static let areas: [Color] = [
-        dynamic(dark: 0xD9A05B, light: 0xE8861C),
-        dynamic(dark: 0xB592E8, light: 0x5A4FD0),
-        dynamic(dark: 0x5FB98A, light: 0x3A9A4A),
-        dynamic(dark: 0x58B5C4, light: 0x2F78F0),
-        dynamic(dark: 0xD98A8A, light: 0xDC4A41),
+        dynamic(dark: 0xEDB269, light: 0xBA6D1C),
+        dynamic(dark: 0xB9A6F6, light: 0x7561AE),
+        dynamic(dark: 0x69D2B6, light: 0x22816C),
+        dynamic(dark: 0x78BFFE, light: 0x286CA5),
+        dynamic(dark: 0xFF8967, light: 0xCF492B),
     ]
 
     static func area(_ slug: String?) -> Color {

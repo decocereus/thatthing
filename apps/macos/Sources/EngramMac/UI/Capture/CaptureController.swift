@@ -154,7 +154,7 @@ final class CaptureController {
         let fieldWidth = CaptureMetrics.width - CaptureMetrics.textInset - 16
         if !model.text.isEmpty {
             let line = String(model.text.split(separator: "\n").first ?? "")
-            let font = Typeface.bricolageNS(17, weight: 500)
+            let font = Typeface.geistNS(17, weight: 500)
             let w = (line as NSString).size(withAttributes: [.font: font, .kern: -0.34]).width
             return CGPoint(x: CaptureMetrics.textInset + min(fieldWidth, w) + 2, y: 14 + 3 + 12)
         }
@@ -167,7 +167,7 @@ final class CaptureController {
         Task {
             do {
                 let result = try await client.handoff(
-                    captureIDs: [id], instruction: "Pick up this thought I just saved in Engram and help me take it further.",
+                    captureIDs: [id], instruction: "Pick up this thought I just saved in That Thing and help me take it further.",
                     harness: target.rawValue)
                 if result.launched {
                     model.handoffResult = "Thread started in \(target.name)"

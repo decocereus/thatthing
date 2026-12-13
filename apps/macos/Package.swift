@@ -9,11 +9,13 @@ let package = Package(
     products: [
         .executable(name: "EngramMac", targets: ["EngramMac"])
     ],
+    dependencies: [.package(path: "../ios/EngramCaptureKit")],
     targets: [
         .executableTarget(
             name: "EngramMac",
+            dependencies: ["EngramCaptureKit"],
             path: "Sources/EngramMac",
-            resources: [.copy("Resources/Fonts")],
+            resources: [.copy("Resources/Fonts"), .copy("Resources/Artwork")],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]

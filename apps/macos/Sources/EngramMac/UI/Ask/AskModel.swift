@@ -2,12 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-struct RecentSave: Identifiable, Equatable {
-    let hit: SearchHit
-    var handoff: CaptureHandoff?
-    var id: String { hit.id }
-}
-
 struct AskTurn: Identifiable, Equatable {
     let id = UUID()
     let question: String
@@ -25,7 +19,7 @@ final class AskModel: ObservableObject {
     let client: DaemonClient
 
     @Published var text = ""
-    @Published var recent: [RecentSave] = []
+    @Published var recent: [SearchHit] = []
     @Published var matches: [SearchHit] = []
     @Published var phase: Phase = .home
 
@@ -42,6 +36,18 @@ final class AskModel: ObservableObject {
 
     @Published var harnesses: [HarnessStatus] = []
 
+    @Published var selectedSources: Set<String> = []
+    @Published var includeRelated = false
+    @Published var usePreviousSources = true
+    @Published var recallNotice: String?
+
+    var conversation: [DaemonClient.ConversationTurn] {
+        history.filter { !$0.interrupted && $0.error == nil && !$0.answer.isEmpty }
+            .suffix(3).map {
+                .init(question: String($0.question.prefix(1000)), answer: String($0.answer.prefix(3000)))
+            }
+    }
+
     private var searchTask: Task<Void, Never>?
     private var askTask: Task<Void, Never>?
     private var askGeneration = 0
@@ -50,12 +56,9 @@ final class AskModel: ObservableObject {
         self.client = client
     }
 
-    var totalSaves: Int { client.status?.captureCount ?? 0 }
-
     func loadRecent() async {
-        guard let hits = try? await client.fetchCaptures(CaptureQuery(limit: 3)) else { return }
-        let saves = hits.map { RecentSave(hit: $0, handoff: $0.lastHandoff) }
-        if saves != recent { recent = saves }
+        guard let hits = try? await client.fetchCaptures(CaptureQuery(limit: 6)), !Task.isCancelled else { return }
+        if hits != recent { recent = hits }
     }
 
     func loadHarnesses() async {
@@ -72,6 +75,8 @@ final class AskModel: ObservableObject {
 
     func textChanged() {
         searchTask?.cancel()
+        selectedSources.removeAll()
+        matches = []
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard q.count >= 2 else {
             matches = []
@@ -86,9 +91,22 @@ final class AskModel: ObservableObject {
         }
     }
 
-    func ask(waitingFor pendingDefaultPatch: Task<Void, Never>? = nil) {
+    func ask(waitingFor pendingDefaultPatch: Task<Void, Never>? = nil, selection: String? = nil, sourceID: String? = nil) {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        if let status = client.status, !status.supportsScopedRecall {
+            recallNotice = "Restart That Thing to use Ask with the updated daemon."
+            return
+        }
+        searchTask?.cancel()
+        let chosen =
+            phase == .answer && usePreviousSources
+            ? sources.map(\.id) : matches.filter { selectedSources.contains($0.id) }.map(\.id)
+        let selected = sourceID.map { [$0] } ?? (selection == nil ? chosen : [])
+        let related = includeRelated
+        selectedSources.removeAll()
+        includeRelated = false
+        usePreviousSources = true
         let wasAnswering = answering
         askGeneration += 1
         let generation = askGeneration
@@ -102,6 +120,7 @@ final class AskModel: ObservableObject {
         } else if phase == .home {
             history = []
         }
+        let previous = conversation
         question = q
         text = ""
         matches = []
@@ -125,7 +144,10 @@ final class AskModel: ObservableObject {
                     pending = ""
                     lastFlush = .now
                 }
-                for try await event in client.ask(q, harness: nil) {
+                for try await event in client.ask(
+                    q, harness: nil, captureIDs: selected.isEmpty ? nil : selected,
+                    history: previous, includeRelated: related, selection: selection)
+                {
                     guard askGeneration == generation else { return }
                     switch event {
                     case .sources(let hits, let harness):
@@ -171,6 +193,10 @@ final class AskModel: ObservableObject {
         stopAnswer()
         phase = .home
         history = []
+        selectedSources.removeAll()
+        includeRelated = false
+        usePreviousSources = true
+        recallNotice = nil
     }
 
     func saveThought(app: AppModel) {
@@ -185,7 +211,7 @@ final class AskModel: ObservableObject {
                         content: thought, intent: "", captureType: "note", skipEnrich: true
                     ))
                 let space = saved.frontmatter.space
-                app.show(space == "inbox" ? "Saved. Engram will file it" : "Saved to \(app.spaceName(space))", dot: Palette.area(space))
+                app.show(space == "inbox" ? "Saved. That Thing will file it" : "Saved to \(app.spaceName(space))", dot: Palette.area(space))
                 await loadRecent()
             } catch {
                 text = thought

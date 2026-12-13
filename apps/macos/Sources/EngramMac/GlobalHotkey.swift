@@ -2,27 +2,43 @@ import AppKit
 import Carbon
 import Foundation
 
+enum ShortcutAction: String, CaseIterable, Identifiable {
+    case capture, recallContext, recall
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .capture: "Quick Capture"
+        case .recallContext: "Recall selection"
+        case .recall: "Open Ask"
+        }
+    }
+    var standard: HotkeyShortcut {
+        switch self {
+        case .capture: .capture
+        case .recallContext: .recallContext
+        case .recall: .recall
+        }
+    }
+    func saved(in defaults: UserDefaults = .standard) -> HotkeyShortcut {
+        guard let raw = defaults.array(forKey: rawValue + "Shortcut") as? [Int],
+            raw.count == 2, let code = UInt32(exactly: raw[0]), let mods = UInt32(exactly: raw[1]),
+            mods & UInt32(cmdKey | optionKey | controlKey) != 0
+        else { return standard }
+        return HotkeyShortcut(keyCode: code, modifiers: mods)
+    }
+    func save(_ shortcut: HotkeyShortcut, in defaults: UserDefaults = .standard) {
+        defaults.set([Int(shortcut.keyCode), Int(shortcut.modifiers)], forKey: rawValue + "Shortcut")
+    }
+}
+
 struct HotkeyShortcut: Equatable {
     let keyCode: UInt32
     let modifiers: UInt32
 
     static let capture = HotkeyShortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
     static let captureFallback = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_E), modifiers: UInt32(cmdKey | optionKey))
+    static let recallContext = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(optionKey))
     static let recall = HotkeyShortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey | optionKey))
-
-    private static let defaultsKey = "captureShortcut"
-
-    static var savedCapture: HotkeyShortcut {
-        get {
-            guard let raw = UserDefaults.standard.array(forKey: defaultsKey) as? [Int],
-                raw.count == 2,
-                let code = UInt32(exactly: raw[0]),
-                let mods = UInt32(exactly: raw[1])
-            else { return .capture }
-            return HotkeyShortcut(keyCode: code, modifiers: mods)
-        }
-        set { UserDefaults.standard.set([Int(newValue.keyCode), Int(newValue.modifiers)], forKey: defaultsKey) }
-    }
 
     init?(event: NSEvent) {
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])

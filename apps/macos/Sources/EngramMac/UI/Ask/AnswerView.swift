@@ -142,7 +142,7 @@ private struct TurnView: View {
             OpenURLAction { url in
                 guard url.scheme == AnswerInline.citeScheme else { return .systemAction }
                 if let n = Int(url.host ?? ""), turn.sources.indices.contains(n - 1) {
-                    withAnimation(Motion.shift) { app.reveal(captureID: turn.sources[n - 1].id) }
+                    withAnimation(Motion.shift) { app.reveal(turn.sources[n - 1]) }
                 }
                 return .handled
             })
@@ -223,29 +223,32 @@ private struct SourceRow: View {
     let hit: SearchHit
 
     var body: some View {
-        Button {
-            withAnimation(Motion.shift) { app.reveal(captureID: hit.id) }
-        } label: {
-            HStack(spacing: 10) {
-                Text("\(index)")
-                    .font(Typeface.geist(10.5, weight: 600))
-                    .foregroundStyle(Palette.text)
-                    .monospacedDigit()
-                    .frame(minWidth: 18, minHeight: 18)
-                    .background(RoundedRectangle(cornerRadius: Radius.kbd, style: .continuous).fill(Palette.raised))
-                KindIcon(kind: LibraryKind(type: hit.type), size: 14)
-                Text(hit.displayTitle).textStyle(.bodyMedium).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                Text(When.short(hit.capturedAt)).textStyle(.secondary, Palette.text3).monospacedDigit()
-                IconView(.right, size: 12).foregroundStyle(Palette.text3)
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(Motion.shift) { app.reveal(hit) }
+            } label: {
+                HStack(spacing: 10) {
+                    Text("\(index)")
+                        .font(Typeface.geist(10.5, weight: 600))
+                        .foregroundStyle(Palette.text)
+                        .monospacedDigit()
+                        .frame(minWidth: 18, minHeight: 18)
+                        .background(RoundedRectangle(cornerRadius: Radius.kbd, style: .continuous).fill(Palette.raised))
+                    KindIcon(kind: LibraryKind(type: hit.type), size: 14)
+                    MatchedPassage(hit: hit)
+                    Text(When.short(hit.capturedAt)).textStyle(.secondary, Palette.text3).monospacedDigit()
+                    IconView(.right, size: 12).foregroundStyle(Palette.text3)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 9)
-            .contentShape(Rectangle())
+            .buttonStyle(PlainPressStyle())
+            .hoverRow(radius: 0)
+            .hairline(.top)
+            .help("Open this save")
+            PassageLink(hit: hit)
         }
-        .buttonStyle(PlainPressStyle())
-        .hoverRow(radius: 0)
-        .hairline(.top)
-        .help("Open this save")
     }
 }
 
@@ -254,33 +257,50 @@ private struct HandoffRow: View {
     @ObservedObject var model: AskModel
 
     var body: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Start a thread with this").textStyle(.bodyMedium)
-                Text(model.handoffStatus ?? "Sends your question and \(savesPhrase)")
-                    .textStyle(.label, model.handoffStatus == nil ? Palette.text3 : Palette.accent)
-            }
-            Spacer(minLength: 12)
-            ForEach(HandoffTarget.allCases) { target in
-                Button {
-                    model.handoff(to: target, app: app)
-                } label: {
-                    HStack(spacing: 6) {
-                        if model.handingOff == target { ProgressView().controlSize(.mini) }
-                        Text(target.name)
+        HStack(spacing: 12) {
+            Menu {
+                ForEach(HandoffTarget.allCases) { target in
+                    Button {
+                        model.handoff(to: target, app: app)
+                    } label: {
+                        if target == app.handoffTarget {
+                            Label(target.name, systemImage: "checkmark")
+                        } else {
+                            Text(target.name)
+                        }
                     }
+                    .disabled(model.status(of: target)?.supportsHandoff == false)
                 }
-                .buttonStyle(QuietButtonStyle(kind: target == app.handoffTarget ? .primary : .outline))
-                .disabled(model.answering || model.handingOff != nil || model.status(of: target)?.supportsHandoff == false)
+            } label: {
+                HStack(spacing: 6) {
+                    if model.handingOff != nil {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.up.right.square")
+                    }
+                    Text("Continue in…")
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium))
+                }
+                .textStyle(.bodyMedium)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .ringed(radius: 8)
             }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(model.answering || model.handingOff != nil)
+            .help("Start a new thread with your question and the selected sources")
+            Text(model.handoffStatus ?? "Shares your question and \(savesPhrase)")
+                .textStyle(.secondary, model.handoffStatus == nil ? Palette.text3 : Palette.accent)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .ringed(Palette.panel, radius: Radius.card)
     }
 
     private var savesPhrase: String {
-        let n = min(model.sources.count, 20)
-        return n == 1 ? "the 1 save" : "the \(n) saves"
+        let count = min(model.sources.count, 20)
+        return count == 1 ? "1 save" : "\(count) saves"
     }
 }

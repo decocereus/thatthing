@@ -16,25 +16,6 @@ struct SectionLabel: View {
     }
 }
 
-struct Chip: View {
-    let text: String
-    var selected = false
-    var dot: Color? = nil
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if let dot { Dot(color: dot) }
-            Text(text).lineLimit(1)
-        }
-        .font(TextStyle.label.font)
-        .tracking(TextStyle.label.tracking)
-        .foregroundStyle(selected ? Palette.text : Palette.text2)
-        .padding(.horizontal, 8)
-        .frame(height: 22)
-        .ringed(radius: Radius.chip)
-    }
-}
-
 struct Kbd: View {
     let keys: String
     init(_ keys: String) { self.keys = keys }
@@ -161,7 +142,20 @@ struct KindIcon: View {
     var size: CGFloat = 14
     var color: Color = Palette.text2
     var body: some View {
-        IconView(kind.icon, size: size).foregroundStyle(color)
+        Image(systemName: symbol)
+            .font(.system(size: size))
+            .foregroundStyle(color)
+            .accessibilityLabel(kind.singular)
+    }
+
+    private var symbol: String {
+        switch kind {
+        case .all: "books.vertical"
+        case .articles: "globe"
+        case .images: "photo"
+        case .videos: "play.rectangle"
+        case .notes: "doc.text"
+        }
     }
 }
 

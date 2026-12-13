@@ -202,6 +202,23 @@ final class HeadlessUITests: XCTestCase {
     }
 
     @MainActor
+    func testLibraryFiltersAndOpeningARecentSave() {
+        let app = AppModel(client: DaemonClient(baseURLString: "http://127.0.0.1:9"))
+        app.reveal(captureID: "one")
+        app.filterLibrary(by: .all)
+        XCTAssertEqual(app.selectedCaptureID, "one")
+        app.filterLibrary(by: .articles)
+        XCTAssertNil(app.selectedCaptureID)
+        app.tab = .ask
+        app.ask.text = "a question in progress"
+        app.reveal(captureID: "two")
+        XCTAssertEqual(app.tab, .library)
+        XCTAssertEqual(app.libraryKind, .all)
+        XCTAssertEqual(app.selectedCaptureID, "two")
+        XCTAssertEqual(app.ask.text, "a question in progress")
+    }
+
+    @MainActor
     func testHeadlessSwiftUISurfacesLayoutWithoutWindowServerSpaces() {
         let session = makeMockSession { req in
             let path = req.url?.path ?? ""
@@ -219,6 +236,7 @@ final class HeadlessUITests: XCTestCase {
         for tab in MainTab.allCases {
             app.tab = tab
             verifyHeadlessLayout(MainShell(app: app, client: client))
+            verifyHeadlessLayout(MainShell(app: app, client: client, sidebarVisible: false), size: NSSize(width: 760, height: 520))
         }
 
         for pane in [SettingsPane.general, .agents, .profile, .sync] {

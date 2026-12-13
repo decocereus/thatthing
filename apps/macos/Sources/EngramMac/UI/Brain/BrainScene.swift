@@ -12,6 +12,7 @@ final class BrainScene: ObservableObject {
     private(set) var areas: [BrainNode] = []
     private(set) var nodesByID: [String: BrainNode] = [:]
     private(set) var nodeArea: [String: String] = [:]
+    private(set) var areaColors: [String: Color] = [:]
 
     private(set) var camX: Double = 0, camY: Double = 0, camZoom: Double = 1
     private var targetX: Double = 0, targetY: Double = 0, targetZoom: Double = 1
@@ -107,13 +108,18 @@ final class BrainScene: ObservableObject {
         areas = g.nodes.filter { !$0.isCapture && $0.itemCount > 0 }
         nodesByID = Dictionary(g.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var areaMap: [String: String] = [:]
+        var colors: [String: Color] = [:]
         areaMap.reserveCapacity(g.nodes.count)
         for n in g.nodes {
             if let key = Self.areaKey(n, root: g.root) {
                 areaMap[n.id] = key
+                if colors[key] == nil {
+                    colors[key] = Palette.area(g.root == "brain" ? n.space : key)
+                }
             }
         }
         nodeArea = areaMap
+        areaColors = colors
         graph = g
     }
 
@@ -196,11 +202,6 @@ final class BrainScene: ObservableObject {
         }
         if let label = areaLabels.first(where: { $0.value.insetBy(dx: -8, dy: -6).contains(p) }) { return (nil, label.key) }
         return (nil, nil)
-    }
-
-    func areaKey(_ n: BrainNode) -> String? {
-        guard let root = graph?.root else { return nil }
-        return Self.areaKey(n, root: root)
     }
 
     private static func areaKey(_ n: BrainNode, root: String) -> String? {

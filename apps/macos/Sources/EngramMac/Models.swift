@@ -191,10 +191,12 @@ struct DaemonEvent: Decodable, Equatable {
 }
 
 struct DaemonStatus: Decodable, Equatable {
+    var supportsScopedRecall: Bool { (Int(version.split(separator: ".").first ?? "") ?? 0) >= 2 }
     @Default<Defaults.EmptyString> var version: String
     @Default<Defaults.EmptyString> var vaultDir: String
     @Default<Defaults.EmptyString> var deviceName: String
     @LossyInt var captureCount: Int
+    @LossyInt var revisitedCount: Int
     @LossyInt var pinnedCount: Int
     @Default<Defaults.EmptyDict<String, Int>> var typeCounts: [String: Int]
     @Default<Defaults.EmptyArray<SpaceCount>> var spaceCounts: [SpaceCount]
@@ -208,6 +210,7 @@ struct DaemonStatus: Decodable, Equatable {
         case vaultDir = "vault_dir"
         case deviceName = "device_name"
         case captureCount = "capture_count"
+        case revisitedCount = "revisited_count"
         case pinnedCount = "pinned_count"
         case typeCounts = "type_counts"
         case spaceCounts = "space_counts"
@@ -312,6 +315,25 @@ extension CaptureDescribing {
     }
 }
 
+struct SourceAnchor: Decodable, Equatable {
+    let line: Int
+    let endLine: Int
+    let seconds: Int?
+    let url: String?
+
+    enum CodingKeys: String, CodingKey {
+        case line, seconds, url
+        case endLine = "end_line"
+    }
+
+    var label: String {
+        if let seconds, seconds >= 0 {
+            return String(format: "%d:%02d", seconds / 60, seconds % 60)
+        }
+        return line == endLine ? "Line \(line)" : "Lines \(line)–\(endLine)"
+    }
+}
+
 struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
     @NonBlankDefault<Defaults.UUIDFallback> var id: String
     @Default<Defaults.LinkType> var type: String
@@ -333,6 +355,7 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
     @Default<Defaults.False> var pinned: Bool
     @NonBlank var enrichmentStatus: String?
     @Default<Defaults.ZeroDouble> var score: Double
+    @LossyOptional var sourceAnchor: SourceAnchor?
     @Default<Defaults.EmptyString> var snippet: String
     @NonBlank var group: String?
     @NonBlank var mediaCategory: String?
@@ -354,6 +377,7 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
         case capturedAt = "captured_at"
         case confidence, status, pinned
         case enrichmentStatus = "enrichment_status"
+        case sourceAnchor = "source_anchor"
         case score, snippet, group
         case mediaCategory = "media_category"
         case linkCount = "link_count"
@@ -418,6 +442,8 @@ struct CapturePage: Equatable {
 }
 
 struct CaptureRequestPayload: Encodable {
+    var mobileId: String?
+    var mobileCreatedAt: String?
     var content: String
     var intent: String
     var title: String?

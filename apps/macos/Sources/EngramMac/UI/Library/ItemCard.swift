@@ -6,7 +6,7 @@ struct ItemCard: View {
     @ObservedObject var client: DaemonClient
     let captureID: String?
 
-    @State private var item: CaptureItemResponse?
+    @State var item: CaptureItemResponse?
     @State private var related: [RelatedHit] = []
     @State private var reads: ActivityRow?
     @State private var editingWhy = false
@@ -19,7 +19,7 @@ struct ItemCard: View {
     var body: some View {
         Group {
             if let item, item.frontmatter.id == captureID || captureID.map({ item.frontmatter.id.hasPrefix($0) }) == true {
-                ScrollView { card(item.frontmatter).padding(16) }
+                ScrollView { card(item.frontmatter).frame(maxWidth: 640).padding(.horizontal, 24).padding(.vertical, 16) }
                     .scrollIndicators(.never)
             } else if captureID == nil {
                 Text("Pick something on the left.")
@@ -75,7 +75,12 @@ struct ItemCard: View {
     @ViewBuilder
     private func card(_ c: CaptureFrontmatter) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let url = client.imageURL(for: c), LibraryKind(type: c.type) != .notes {
+            if let hit = app.matchedSource, hit.id == c.id, c.type == "screenshot",
+                let url = client.attachmentURL(for: c.attachmentPath)
+            {
+                MatchedScreenshot(url: url, excerpt: hit.snippet)
+                    .padding(.bottom, 12)
+            } else if let url = client.imageURL(for: c), LibraryKind(type: c.type) != .notes {
                 Thumbnail(url: url, source: c.webURL, isVideo: LibraryKind(type: c.type) == .videos, help: SourceLink(c).help)
                     .padding(.bottom, 12)
             }
@@ -86,10 +91,9 @@ struct ItemCard: View {
                 .padding(.top, 6)
                 .padding(.bottom, 9)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 10) {
                 AreaPicker(app: app, capture: c)
-                Chip(text: When.long(c.capturedAt))
-                Spacer(minLength: 0)
+                Text(When.long(c.capturedAt)).textStyle(.secondary, Palette.text3).lineLimit(1)
             }
 
             if let url = c.webURL {
@@ -97,6 +101,19 @@ struct ItemCard: View {
                     .padding(.top, 12)
             }
 
+            if let hit = app.matchedSource, hit.id == c.id, let anchor = hit.sourceAnchor {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(anchor.label).textStyle(.label, Palette.text2)
+                        PassageLink(hit: hit)
+                    }
+                    Text(hit.snippet).textStyle(.body).textSelection(.enabled)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.raised, in: RoundedRectangle(cornerRadius: 10))
+                .padding(.top, 14)
+            }
             whyBlock(c)
             connectedBlock(c)
             activityBlock(c)
@@ -115,7 +132,7 @@ struct ItemCard: View {
                 }
         } else {
             Text(c.displayTitle)
-                .textStyle(.heading)
+                .textStyle(.cardTitle)
                 .fixedSize(horizontal: false, vertical: true)
                 .onTapGesture(count: 2) {
                     titleDraft = c.title
@@ -169,7 +186,7 @@ struct ItemCard: View {
             } else if let summary = c.summary, !Self.repeatsTitle(summary, c.title) {
                 Text(summary).textStyle(.body, Palette.text2).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Add a line on why this mattered. Agents read it first.").textStyle(.body, Palette.text3)
+                Text("Add a note about why you saved this.").textStyle(.body, Palette.text3)
             }
         }
     }
@@ -192,7 +209,7 @@ struct ItemCard: View {
             VStack(spacing: 5) {
                 let shown = related.filter { $0.explicitLink != nil || ($0.similarity ?? 0) > 0.55 }.prefix(5)
                 if shown.isEmpty {
-                    Text("No connections yet. Engram links saves as you add more.")
+                    Text("No connections yet.")
                         .textStyle(.secondary, Palette.text3)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -265,7 +282,7 @@ struct ItemCard: View {
         let autoLinks = c.links.filter { $0.source == "auto" }.count
         let agentLinks = c.links.filter { $0.source == "agent" }.count
         if agentLinks > 0 { out.append(Activity(text: "An agent linked \(agentLinks) \(agentLinks == 1 ? "save" : "saves")", agent: true)) }
-        if autoLinks > 0 { out.append(Activity(text: "Engram linked \(autoLinks) \(autoLinks == 1 ? "save" : "saves")", agent: false)) }
+        if autoLinks > 0 { out.append(Activity(text: "That Thing linked \(autoLinks) \(autoLinks == 1 ? "save" : "saves")", agent: false)) }
         if c.space != "inbox" { out.append(Activity(text: "Filed under \(app.spaceName(c.space))", agent: false)) }
         if c.enrichmentStatus == "pending" { out.append(Activity(text: "Reading the page", agent: false)) }
         return out
@@ -423,7 +440,7 @@ private struct Block<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                SectionLabel(title)
+                Text(title).textStyle(.bodyMedium)
                 Spacer()
                 if let action {
                     Button(action: action.2) {
@@ -435,7 +452,7 @@ private struct Block<Content: View>: View {
             }
             content()
         }
-        .padding(.top, 18)
+        .padding(.top, 24)
     }
 }
 
@@ -476,12 +493,15 @@ private struct AreaPicker: View {
                 }
             }
         } label: {
-            Chip(text: app.spaceName(capture.space))
+            HStack(spacing: 6) {
+                Dot(color: Palette.area(capture.space))
+                Text(app.spaceName(capture.space)).textStyle(.secondary, Palette.text2).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(Palette.text3)
+            }
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .fixedSize()
         .help("Move to another area")
     }
 }

@@ -476,17 +476,14 @@ final class CaptureModel: ObservableObject {
         return CaptureRequestPayload(content: thought, intent: "", captureType: "note", skipEnrich: true)
     }
 
-    private static func blockquote(_ text: String) -> String {
+    static func blockquote(_ text: String) -> String {
         text.split(separator: "\n", omittingEmptySubsequences: false).map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")
     }
 }
 
 @MainActor
 final class MarkAnimator: ObservableObject {
-    @Published private(set) var rotationTarget: Double = 0
-    private(set) var rotationFrom: Double = 0
-    private(set) var rotationStart = Date.distantPast
-    private(set) var pulseStarts = Array(repeating: Date.distantPast, count: 6)
+    private(set) var pulseStarts = Array(repeating: Date.distantPast, count: EngramMark.waveCount)
     @Published private(set) var gulpStart = Date.distantPast
     @Published var coreTint: Color?
     @Published private(set) var lastEvent = Date.distantPast
@@ -497,16 +494,14 @@ final class MarkAnimator: ObservableObject {
     func keystroke() {
         keys += 1
         guard !Motion.reduceMotion else { return }
-        pulse(keys % 6, delay: 0)
-        spin(12)
+        pulse(keys % EngramMark.waveCount, delay: 0)
     }
 
     func gulp(tint: Color) {
         coreTint = tint
         if !Motion.reduceMotion {
             gulpStart = Date()
-            for i in 0..<6 { pulse(i, delay: Double(i) * 0.032) }
-            spin(60)
+            for i in pulseStarts.indices { pulse(i, delay: Double(i) * 0.032) }
         }
         bumpActive()
         Task {
@@ -520,14 +515,6 @@ final class MarkAnimator: ObservableObject {
         bumpActive()
     }
 
-    private func spin(_ deg: Double) {
-        let now = Date()
-        rotationFrom = rotation(at: now)
-        rotationTarget += deg
-        rotationStart = now
-        bumpActive()
-    }
-
     private func bumpActive() {
         lastEvent = Date()
         if !isAnimating { isAnimating = true }
@@ -537,12 +524,6 @@ final class MarkAnimator: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.isAnimating = false
         }
-    }
-
-    func rotation(at t: Date) -> Double {
-        let p = min(1, max(0, t.timeIntervalSince(rotationStart) / 0.5))
-        let e = p >= 1 ? 1 : 1 - pow(2, -10 * p)
-        return rotationFrom + (rotationTarget - rotationFrom) * e
     }
 
     func pulse(_ i: Int, at t: Date) -> CGFloat {

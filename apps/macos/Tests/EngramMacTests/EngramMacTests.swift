@@ -30,8 +30,8 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(blocks[2], .code(language: "makefile", text: "build:\n\tcargo test"))
     }
 
-    func testAnswerInlineLinksCitationsOutsideCodeAndPreservesHeadingFamily() {
-        let attr = AnswerInline.attributed("See [2] and `[3]`", size: 17.5, weight: 500, family: .bricolage)
+    func testAnswerInlineLinksCitationsOutsideCodeInHeadings() {
+        let attr = AnswerInline.attributed("See [2] and `[3]`", size: 17.5, weight: 600)
         let links = attr.runs.compactMap { $0.link?.absoluteString }
         XCTAssertEqual(links, ["engram-cite://2"])
     }

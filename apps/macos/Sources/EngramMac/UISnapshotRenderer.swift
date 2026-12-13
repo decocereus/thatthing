@@ -12,6 +12,107 @@ enum UISnapshotRenderer {
         let client = DaemonClient(baseURLString: "http://127.0.0.1:9")
         let app = AppModel(client: client)
 
+        try writeSnapshot(
+            OnboardingView(app: app, client: client, finish: {}),
+            size: NSSize(width: 640, height: 480),
+            appearance: .aqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("welcome-light.png")
+        )
+
+        let context = GrabbedContext(
+            url: "https://x.com/example/status/123", title: "How to build an AI agency",
+            text: "", sourceApp: "Browser",
+            selectedText:
+                "I've spent almost 5 years implementing AI and automation for just under 100 companies, and this continues to be the biggest opportunity right now. Companies are now fully bought in, and massive AI budgets are already set for 2027."
+        )
+        let recall = RecallModel(client: client, context: context)
+        recall.savedPage = try JSONDecoder().decode(
+            SearchHit.self,
+            from: Data(
+                #"{"id":"page","title":"How to Build a $20K/mo AI Agency in 2027","intent":"Look at the pricing examples before writing the proposal.","space":"agency","captured_at":"2026-12-04T08:00:00Z","type":"article"}"#
+                    .utf8))
+        recall.related = try JSONDecoder().decode(
+            [SearchHit].self,
+            from: Data(
+                #"[{"id":"video","title":"From 0 to $20K/Mo Selling AI Operating Systems","type":"video","space":"agency"}]"#.utf8))
+        for (mode, name, appearance) in [
+            (RecallView.Mode.results, "recall-dark", NSAppearance.Name.darkAqua),
+            (.ask, "recall-ask-light", .aqua), (.save, "recall-save-dark", .darkAqua),
+        ] {
+            try writeSnapshot(
+                RecallView(app: app, model: recall, agent: recall.agent, close: {}, focus: {}, mode: mode).padding(20),
+                size: NSSize(width: 512, height: mode == .results ? 386 : 334),
+                appearance: appearance, backdrop: NSColor(hex: appearance == .aqua ? 0xE0E1E5 : 0x141518),
+                to: dir.appendingPathComponent(name + ".png"))
+        }
+        let saves = """
+            [
+                {"id":"itinerary","type":"note","captured_at":"2026-05-17T10:00:00Z","title":"Kyoto itinerary","space":"travel","link_count":2},
+                {"type":"article","captured_at":"2026-05-16T10:00:00Z","title":"The science of memory","space":"reading","link_count":3},
+                {"type":"image","captured_at":"2026-05-15T10:00:00Z","title":"Book cover studies","space":"design"},
+                {"type":"video","captured_at":"2026-05-14T10:00:00Z","title":"How to shoot on film","space":"film","snippet":"Use the light meter before you load the film.","source_anchor":{"line":12,"end_line":12,"seconds":162,"url":"https://www.youtube.com/watch?v=example&t=162"}},
+                {"type":"note","captured_at":"2026-05-13T10:00:00Z","title":"Ideas for the short film","space":"film"},
+                {"type":"link","captured_at":"2026-05-12T10:00:00Z","title":"A guide to Tokyo’s small galleries","space":"travel"}
+            ]
+            """
+        app.ask.recent = try JSONDecoder().decode([SearchHit].self, from: Data(saves.utf8))
+        for dark in [false, true] {
+            try writeSnapshot(
+                MainShell(app: app, client: client),
+                size: dark ? NSSize(width: 760, height: 520) : NSSize(width: 980, height: 620),
+                appearance: dark ? .darkAqua : .aqua,
+                backdrop: NSColor(Palette.ground),
+                to: dir.appendingPathComponent(dark ? "ask-dark.png" : "ask-light.png")
+            )
+        }
+
+        app.ask.matches = app.ask.recent.filter { $0.space == "film" }
+        app.ask.text = "film"
+        try writeSnapshot(
+            MainShell(app: app, client: client, sidebarVisible: false),
+            size: NSSize(width: 820, height: 560),
+            appearance: .aqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("search-light.png")
+        )
+        app.ask.text = ""
+        app.ask.matches = []
+        app.ask.phase = .answer
+        app.ask.question = "What did I save about Kyoto?"
+        app.ask.answer = "## Kyoto itinerary\nTake the first train to Arashiyama, then walk up to the temples before the crowds arrive. [1]"
+        app.ask.sources = Array(app.ask.recent.prefix(1))
+        app.ask.activeHarness = "codex"
+        try writeSnapshot(
+            MainShell(app: app, client: client),
+            size: NSSize(width: 960, height: 660),
+            appearance: .aqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("answer-light.png")
+        )
+        app.ask.backHome()
+        app.tab = .library
+        let detail = try JSONDecoder().decode(
+            CaptureItemResponse.self,
+            from: Data(
+                #"{"frontmatter":{"id":"itinerary","type":"note","space":"travel","captured_at":"2026-05-17T10:00:00Z","title":"Kyoto itinerary","intent":"Take the first train to Arashiyama. Walk up to the temples before the crowds arrive."}}"#
+                    .utf8))
+        app.selectedCaptureID = detail.frontmatter.id
+        for compact in [false, true] {
+            try writeSnapshot(
+                WorkspaceLayout(app: app, client: client, sidebarVisible: .constant(true)) {
+                    LibraryPanes(app: app, items: app.ask.recent, loaded: true) {
+                        ItemCard(app: app, client: client, captureID: app.selectedCaptureID, item: detail)
+                    }
+                },
+                size: compact ? NSSize(width: 760, height: 520) : NSSize(width: 1120, height: 680),
+                appearance: compact ? .darkAqua : .aqua,
+                backdrop: NSColor(Palette.ground),
+                to: dir.appendingPathComponent(compact ? "library-dark.png" : "library-light.png")
+            )
+        }
+        app.tab = .ask
+
         let youtubeModel = CaptureModel(client: client)
         youtubeModel.link = CaptureLinkCard(
             url: "https://www.youtube.com/watch?v=O_zcc6Xl12g",
@@ -31,14 +132,14 @@ enum UISnapshotRenderer {
             CaptureView(model: youtubeModel, presentation: shown, app: app, choose: { _ in }, notNow: {}),
             size: captureSize,
             appearance: .darkAqua,
-            backdrop: NSColor(hex: 0x161618),
+            backdrop: NSColor(hex: 0x121315),
             to: dir.appendingPathComponent("capture-youtube-dark.png")
         )
         try writeSnapshot(
             CaptureView(model: youtubeModel, presentation: shown, app: app, choose: { _ in }, notNow: {}),
             size: captureSize,
             appearance: .aqua,
-            backdrop: NSColor(hex: 0xD8D8DE),
+            backdrop: NSColor(hex: 0xE7E8EB),
             to: dir.appendingPathComponent("capture-youtube-light.png")
         )
 
@@ -55,7 +156,7 @@ enum UISnapshotRenderer {
             CaptureView(model: loadingModel, presentation: shown, app: app, choose: { _ in }, notNow: {}),
             size: captureSize,
             appearance: .darkAqua,
-            backdrop: NSColor(hex: 0x161618),
+            backdrop: NSColor(hex: 0x121315),
             to: dir.appendingPathComponent("capture-loading-dark.png")
         )
 
@@ -75,7 +176,7 @@ enum UISnapshotRenderer {
             CaptureView(model: richModel, presentation: shown, app: app, choose: { _ in }, notNow: {}),
             size: NSSize(width: CaptureMetrics.width + CaptureMetrics.margin * 2, height: 320),
             appearance: .darkAqua,
-            backdrop: NSColor(hex: 0x161618),
+            backdrop: NSColor(hex: 0x121315),
             to: dir.appendingPathComponent("capture-image-and-quote-dark.png")
         )
 
@@ -85,16 +186,40 @@ enum UISnapshotRenderer {
             CaptureView(model: askModel, presentation: shown, app: app, choose: { _ in }, notNow: {}),
             size: NSSize(width: CaptureMetrics.width + CaptureMetrics.margin * 2, height: 220),
             appearance: .darkAqua,
-            backdrop: NSColor(hex: 0x161618),
+            backdrop: NSColor(hex: 0x121315),
             to: dir.appendingPathComponent("capture-ask-after-dark.png")
         )
 
+        let demoStatus = try JSONDecoder().decode(DaemonStatus.self, from: Data(#"{"version":"2.0.0"}"#.utf8))
+        try writeSnapshot(
+            AgentAccessView(status: demoStatus, profiles: ["codex"], preview: true),
+            size: NSSize(width: 500, height: 510),
+            appearance: .darkAqua,
+            backdrop: NSColor(hex: 0x1C1D20),
+            to: dir.appendingPathComponent("settings-access-dark.png")
+        )
+        try writeSnapshot(
+            RemoteMCPView(preview: .init(hostname: "mcp.thatthing.app", configured: true, enabled: true, connected: true))
+                .padding(24).frame(width: 544),
+            size: NSSize(width: 544, height: 182),
+            appearance: .darkAqua,
+            backdrop: NSColor(hex: 0x1C1D20),
+            to: dir.appendingPathComponent("settings-remote-mcp-dark.png")
+        )
+        app.settingsPane = .sync
+        try writeSnapshot(
+            SettingsView(app: app, client: client),
+            size: NSSize(width: 760, height: 520),
+            appearance: .aqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("settings-sync-light.png")
+        )
         app.settingsPane = .capture
         try writeSnapshot(
             SettingsView(app: app, client: client),
             size: NSSize(width: 760, height: 520),
             appearance: .darkAqua,
-            backdrop: NSColor(hex: 0x1E1E1E),
+            backdrop: NSColor(hex: 0x1C1D20),
             to: dir.appendingPathComponent("settings-capture-dark.png")
         )
 
@@ -107,7 +232,7 @@ enum UISnapshotRenderer {
                     .background(Palette.ground),
                 size: NSSize(width: 580, height: 190),
                 appearance: .darkAqua,
-                backdrop: NSColor(hex: 0x1E1E1E),
+                backdrop: NSColor(hex: 0x1C1D20),
                 to: dir.appendingPathComponent("settings-video-reuse-dark.png")
             )
         }
@@ -125,7 +250,7 @@ enum UISnapshotRenderer {
                 .background(Palette.ground),
                 size: NSSize(width: 580, height: 240),
                 appearance: .darkAqua,
-                backdrop: NSColor(hex: 0x1E1E1E),
+                backdrop: NSColor(hex: 0x1C1D20),
                 to: dir.appendingPathComponent("settings-video-confirm-dark.png")
             )
             try writeSnapshot(
@@ -209,7 +334,7 @@ enum UISnapshotRenderer {
         image.lockFocus()
         NSColor(hex: 0x262930).setFill()
         NSRect(origin: .zero, size: size).fill()
-        NSColor(hex: 0x0A84FF).setFill()
+        NSColor(hex: 0x225688).setFill()
         NSBezierPath(roundedRect: NSRect(x: 12, y: 16, width: 64, height: 32), xRadius: 6, yRadius: 6).fill()
         image.unlockFocus()
         return ContextGrabber.pngData(from: image) ?? Data()

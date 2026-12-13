@@ -2,22 +2,43 @@ import AppKit
 import SwiftUI
 
 enum ShellMetrics {
-    static let barHeight: CGFloat = 42
+    static let barHeight: CGFloat = 48
 }
 
 struct MainShell: View {
     @ObservedObject var app: AppModel
-    let client: DaemonClient
+    @ObservedObject var client: DaemonClient
+    @State var sidebarVisible = true
 
     var body: some View {
-        VStack(spacing: 0) {
-            TitleBar(app: app, client: client)
-            ZStack {
-                switch app.tab {
-                case .ask: AskView(app: app, client: client)
-                case .brain: BrainView(app: app, client: client)
-                case .library: LibraryView(app: app, client: client)
-                }
+        WorkspaceLayout(app: app, client: client, sidebarVisible: $sidebarVisible) {
+            switch app.tab {
+            case .ask: AskView(app: app, client: client)
+            case .brain: BrainView(app: app, client: client)
+            case .library: LibraryView(app: app, client: client)
+            }
+        }
+        .task(id: client.revision) { await app.ask.loadRecent() }
+    }
+}
+
+struct WorkspaceLayout<Content: View>: View {
+    @ObservedObject var app: AppModel
+    let client: DaemonClient
+    @Binding var sidebarVisible: Bool
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if sidebarVisible {
+                WorkspaceSidebar(app: app, client: client, isVisible: $sidebarVisible)
+                    .frame(width: 214)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+            VStack(spacing: 0) {
+                WorkspaceToolbar(app: app, sidebarVisible: $sidebarVisible)
+                content()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -30,33 +51,6 @@ struct MainShell: View {
             }
         }
         .background(KeyboardShortcuts(app: app))
-    }
-}
-
-private struct TitleBar: View {
-    @ObservedObject var app: AppModel
-    let client: DaemonClient
-
-    var body: some View {
-        ZStack {
-            BarDragArea()
-            HStack(spacing: 12) {
-                Spacer()
-                SyncBadge(client: client)
-                Button {
-                    app.openSettings(nil)
-                } label: {
-                    IconView(.settings, size: 16).foregroundStyle(Palette.text2)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(PlainPressStyle())
-                .help("Settings (⌘,)")
-            }
-            .padding(.horizontal, 14)
-            PillSegments(items: MainTab.allCases, selection: $app.tab, title: \.title)
-        }
-        .frame(height: ShellMetrics.barHeight)
-        .hairline(.bottom)
     }
 }
 

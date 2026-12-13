@@ -198,13 +198,47 @@ enum ContextGrabber {
     }
 
     private static func focusedSelectedText(in axApp: AXUIElement) -> String? {
-        AXUIElementSetMessagingTimeout(axApp, 0.25)
+        AXUIElementSetMessagingTimeout(axApp, 0.20)
         guard let focused = axElementAttr(axApp, kAXFocusedUIElementAttribute),
-            let selection = axStringAttr(focused, kAXSelectedTextAttribute)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-            !selection.isEmpty
+            axStringAttr(focused, kAXSubroleAttribute) != "AXSecureTextField"
         else { return nil }
-        return selection
+        if let selection = PageExtractor.nonEmpty(axStringAttr(focused, kAXSelectedTextAttribute)) {
+            return selection
+        }
+        // Browser selections often belong to the page rather than the focused paragraph.
+        var node: AXUIElement? = focused
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.25
+        for _ in 0..<30 {
+            guard let element = node, ProcessInfo.processInfo.systemUptime < deadline else { break }
+            if axStringAttr(element, kAXRoleAttribute) == "AXWebArea", let selection = webSelection(element) {
+                return selection
+            }
+            node = axElementAttr(element, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    private static func webSelection(_ element: AXUIElement) -> String? {
+        if let text = PageExtractor.nonEmpty(axStringAttr(element, kAXSelectedTextAttribute)) { return text }
+        var range: CFTypeRef?
+        var text: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &range) == .success,
+            let range,
+            AXUIElementCopyParameterizedAttributeValue(element, "AXStringForTextMarkerRange" as CFString, range, &text) == .success
+        else { return nil }
+        return PageExtractor.nonEmpty(text as? String)
+    }
+
+    static func visiblePageSelection(pid: pid_t, url: String) -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        enableManualAccessibilityIfSupported(app)
+        guard let window = axElementAttr(app, kAXFocusedWindowAttribute),
+            let hit = findActiveWebURLInWindow(window, windowTitle: axStringAttr(window, kAXTitleAttribute)),
+            let area = hit.area, PageExtractor.samePageURL(hit.url, url)
+        else { return nil }
+        return webSelection(area)
     }
 
     /// PNG bytes for an image on the general pasteboard, or nil.
@@ -338,6 +372,7 @@ enum ContextGrabber {
         var url: String
         var title: String?
         var strategy: String
+        var area: AXUIElement?
     }
 
     private static func captureViaAccessibility(
@@ -455,10 +490,11 @@ enum ContextGrabber {
         var index = 0
         var budget = 500
 
-        var bestArea: (score: CGFloat, url: String, title: String?)?
+        var bestArea: (score: CGFloat, url: String, title: String?, element: AXUIElement)?
         var addressBarURL: String?
 
-        while index < queue.count, budget > 0 {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.45
+        while index < queue.count, budget > 0, ProcessInfo.processInfo.systemUptime < deadline {
             let (element, depth, inToolbar) = queue[index]
             index += 1
             budget -= 1
@@ -476,7 +512,7 @@ enum ContextGrabber {
                         let titleBonus: CGFloat = (windowTitle != nil && areaTitle == windowTitle) ? 1.0 : 0.0
                         let score = visibleArea + titleBonus
                         if score > (bestArea?.score ?? -1) {
-                            bestArea = (score, norm, areaTitle ?? windowTitle)
+                            bestArea = (score, norm, areaTitle ?? windowTitle, element)
                         }
                     }
                 }
@@ -505,7 +541,7 @@ enum ContextGrabber {
         }
 
         if let bestArea {
-            return WebAreaHit(url: bestArea.url, title: bestArea.title, strategy: "accessibility_largest_webarea")
+            return WebAreaHit(url: bestArea.url, title: bestArea.title, strategy: "accessibility_largest_webarea", area: bestArea.element)
         }
         if let addressBarURL {
             return WebAreaHit(url: addressBarURL, title: windowTitle, strategy: "accessibility_address_bar")

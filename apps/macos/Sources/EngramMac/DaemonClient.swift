@@ -13,7 +13,7 @@ struct DaemonError: LocalizedError, Equatable {
     }
 
     var errorDescription: String? {
-        message.isEmpty ? "The Engram daemon returned HTTP \(status)." : message
+        message.isEmpty ? "The local daemon returned HTTP \(status)." : message
     }
 }
 
@@ -85,7 +85,7 @@ final class DaemonClient: ObservableObject {
             return
         }
         guard let binary = Self.locateEngramBinary() else {
-            lastError = "The Engram daemon is not running and no `engram` binary was found. Run `engram daemon` in a terminal."
+            lastError = "The local daemon is not running and no `thing` binary was found. Run `thing daemon` in a terminal."
             return
         }
 
@@ -109,7 +109,7 @@ final class DaemonClient: ObservableObject {
         } catch {
             logSink.close()
             let ns = error as NSError
-            lastError = "Could not launch the Engram daemon: \(error.localizedDescription)"
+            lastError = "Could not launch the local daemon: \(error.localizedDescription)"
             Diagnostics.log("daemon_spawn_failed", level: "error", fields: ["error_kind": "\(ns.domain):\(ns.code)"])
             return
         }
@@ -121,7 +121,7 @@ final class DaemonClient: ObservableObject {
                 return
             }
         }
-        lastError = "The Engram daemon started but did not answer on \(baseURL.absoluteString)."
+        lastError = "The local daemon started but did not answer on \(baseURL.absoluteString)."
         Diagnostics.log("daemon_health_timeout", level: "error", fields: ["url": baseURL.absoluteString])
     }
 
@@ -148,6 +148,7 @@ final class DaemonClient: ObservableObject {
             candidates.append(URL(fileURLWithPath: override))
         }
         if let resources = Bundle.main.resourceURL {
+            candidates.append(resources.appendingPathComponent("thing"))
             candidates.append(resources.appendingPathComponent("engram"))
         }
 
@@ -291,7 +292,7 @@ final class DaemonClient: ObservableObject {
             if lastError != nil { lastError = nil }
         } catch {
             if isConnected { isConnected = false }
-            lastError = "Can't reach the Engram daemon at \(baseURL.absoluteString)."
+            lastError = "Can't reach the local daemon at \(baseURL.absoluteString)."
         }
     }
 
@@ -461,7 +462,7 @@ final class DaemonClient: ObservableObject {
             throw error
         }
         guard let http = response as? HTTPURLResponse else {
-            throw DaemonError(status: 0, message: "Invalid response from Engram daemon.")
+            throw DaemonError(status: 0, message: "Invalid response from the local daemon.")
         }
         let code = http.statusCode
         guard (200..<300).contains(code) else {

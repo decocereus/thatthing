@@ -19,7 +19,6 @@ struct AskView: View {
             case .answer: AnswerView(app: app, model: model)
             }
         }
-        .task(id: client.revision) { await model.loadRecent() }
         .task { await model.loadHarnesses() }
     }
 }
@@ -32,28 +31,33 @@ private struct AskHome: View {
         GeometryReader { geo in
             ScrollView {
                 VStack(spacing: 0) {
-                    Spacer().frame(height: max(28, geo.size.height * 0.12))
-                    Text("What do you need?")
-                        .textStyle(.display)
-                        .padding(.bottom, 16)
+                    EngramMark(size: 52)
+                    Text("Ask That Thing")
+                        .font(Typeface.geist(28, weight: 560))
+                        .tracking(-0.95)
+                        .foregroundStyle(Palette.text)
+                        .padding(.bottom, 24)
+                        .accessibilityAddTraits(.isHeader)
+
                     AskBox(app: app, model: model)
-                        .frame(maxWidth: 540)
-                    if model.text.trimmingCharacters(in: .whitespaces).isEmpty {
-                        Suggestions(app: app, model: model)
-                            .padding(.top, 10)
-                    } else {
-                        TypingHint()
-                            .padding(.top, 10)
+                    if let message = model.recallNotice {
+                        Text(message).textStyle(.secondary, Palette.text2).padding(.top, 10)
                     }
-                    SavesList(app: app, model: model)
-                        .frame(maxWidth: 760)
-                        .padding(.top, 26)
+                    Group {
+                        if model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Suggestions(app: app, model: model)
+                        } else {
+                            Matches(app: app, model: model)
+                        }
+                    }
+                    .padding(.top, 18)
                 }
-                .padding(.horizontal, 22)
+                .frame(maxWidth: 620)
+                .padding(.horizontal, 34)
+                .padding(.top, max(16, (geo.size.height - 360) * 0.40))
+                .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
-                .padding(.bottom, 32)
             }
-            .scrollIndicators(.never)
         }
     }
 }
@@ -61,90 +65,116 @@ private struct AskHome: View {
 struct AskBox: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
-    var placeholder = "Search, ask a question, or save a thought"
+    var placeholder = "Search your saves, ask a question, or write a note…"
     var compact = false
     @FocusState private var focused: Bool
 
+    private var hasText: Bool {
+        !model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if compact {
-                HStack(spacing: 8) {
-                    field.padding(.leading, 14)
-                    footerTrailing
-                }
-                .padding(8)
-            } else {
-                field
-                    .padding(.horizontal, 14)
-                    .padding(.top, 13)
-                    .padding(.bottom, 20)
-                HStack(spacing: 8) {
-                    Button {
-                        attach()
-                    } label: {
-                        HStack(spacing: 6) {
-                            IconView(.plus, size: 13)
-                            Text("Attach")
-                        }
+        VStack(spacing: 0) {
+            field
+                .padding(.horizontal, 7)
+                .padding(.top, compact ? 3 : 7)
+                .padding(.bottom, compact ? 8 : 22)
+            HStack(spacing: 6) {
+                if !compact {
+                    Button(action: attach) {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Palette.text2)
+                            .frame(width: 30, height: 30)
                     }
-                    .buttonStyle(.outlineSmall)
+                    .buttonStyle(PlainPressStyle())
+                    .hoverRow(radius: 7)
+                    .accessibilityLabel("Attach a file")
                     .help("Save an image or file")
-                    Spacer(minLength: 8)
-                    footerTrailing
+                    Rectangle().fill(Palette.line2).frame(width: 1, height: 14)
                 }
-                .padding(8)
+                HandoffMenu(app: app, model: model)
+                if compact || hasText {
+                    Menu {
+                        if compact && !model.sources.isEmpty {
+                            Toggle("Use the previous sources", isOn: $model.usePreviousSources)
+                        }
+                        Toggle("Include linked saves", isOn: $model.includeRelated)
+                    } label: {
+                        Text(scopeLabel).textStyle(.secondary, Palette.text2)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Choose which saves to share with your agent")
+                }
+                Spacer(minLength: 6)
+                if hasText {
+                    Button {
+                        model.saveThought(app: app)
+                    } label: {
+                        HStack(spacing: 7) {
+                            Text("Save note").textStyle(.secondary, Palette.text2)
+                            Text("⌘S").textStyle(.small, Palette.text3)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 30)
+                    }
+                    .buttonStyle(PlainPressStyle())
+                    .hoverRow(radius: 7)
+                    .keyboardShortcut("s", modifiers: .command)
+                }
+                Button {
+                    model.ask(waitingFor: app.pendingDefaultPatch)
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(hasText ? Palette.ground : Palette.text3)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(hasText ? Palette.text : Palette.raised))
+                }
+                .buttonStyle(PlainPressStyle())
+                .disabled(!hasText)
+                .accessibilityLabel("Ask")
+                .help("Ask (↵)")
             }
         }
+        .padding(12)
         .background {
-            RoundedRectangle(cornerRadius: Radius.box, style: .continuous)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Palette.panel)
-                .overlay(
-                    RoundedRectangle(cornerRadius: Radius.box, style: .continuous)
-                        .strokeBorder(focused ? Palette.text3 : Palette.line2, lineWidth: 1))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(focused ? Palette.text3.opacity(0.55) : Palette.line2, lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.06), radius: 12, y: 5)
+                .shadow(color: .black.opacity(0.035), radius: 2, y: 1)
         }
-        .animation(Motion.shift, value: focused)
+        .animation(Motion.reduceMotion ? nil : Motion.shift, value: focused)
         .onChange(of: app.focusAskTrigger) { focused = true }
         .onAppear { if !compact { DispatchQueue.main.async { focused = true } } }
     }
 
     private var field: some View {
-        TextField(placeholder, text: $model.text, axis: .vertical)
+        TextField(placeholder, text: $model.text, prompt: Text(placeholder).foregroundColor(Palette.text3), axis: .vertical)
             .textFieldStyle(.plain)
-            .font(Typeface.geist(14))
+            .font(Typeface.geist(15))
             .tracking(-0.011 * 14)
             .foregroundStyle(Palette.text)
             .lineLimit(1...6)
             .focused($focused)
-            .onChange(of: model.text) { model.textChanged() }
+            .onChange(of: model.text) { if !compact { model.textChanged() } }
             .onSubmit { model.ask(waitingFor: app.pendingDefaultPatch) }
             .onKeyPress(.escape) {
                 if model.text.isEmpty { return .ignored }
                 model.text = ""
                 return .handled
             }
-            .background {
-                Button("") { model.saveThought(app: app) }
-                    .keyboardShortcut("s", modifiers: .command)
-                    .opacity(0)
-            }
     }
 
-    private var footerTrailing: some View {
-        HStack(spacing: 8) {
-            Text("Hand off to").textStyle(.secondary, Palette.text2)
-            HandoffMenu(app: app, model: model)
-            Button {
-                model.ask(waitingFor: app.pendingDefaultPatch)
-            } label: {
-                IconView(.up, size: 14, lineWidth: 1.6)
-                    .foregroundStyle(Palette.onAccent)
-                    .frame(width: 28, height: 28)
-                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.accent))
-            }
-            .buttonStyle(PlainPressStyle())
-            .disabled(model.text.trimmingCharacters(in: .whitespaces).isEmpty)
-            .help("Ask (↵)")
-        }
+    private var scopeLabel: String {
+        let count = compact && model.usePreviousSources ? model.sources.count : model.selectedSources.count
+        let scope = count == 0 ? "All saves" : "\(count) selected"
+        return model.includeRelated ? scope + " + links" : scope
     }
 
     private func attach() {
@@ -188,17 +218,18 @@ struct HandoffMenu: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Text(app.defaultAgentDisplayName).textStyle(.secondary, Palette.text)
-                IconView(.chev, size: 12).foregroundStyle(Palette.text2)
+                Text(app.defaultAgentDisplayName).textStyle(.secondary, Palette.text2).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium)).foregroundStyle(Palette.text3)
             }
             .padding(.horizontal, 10)
-            .frame(height: 26)
-            .ringed(radius: Radius.control, ring: Palette.line2)
+            .frame(height: 30)
+            .hoverRow(radius: 7)
             .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
+        .help("Choose which agent to ask")
         .fixedSize()
     }
 
@@ -208,52 +239,46 @@ struct HandoffMenu: View {
     }
 }
 
-private struct TypingHint: View {
-    var body: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 6) {
-                Kbd("↵")
-                Text("Ask")
-            }
-            HStack(spacing: 6) {
-                Kbd("⌘ S")
-                Text("Save as a thought")
-            }
-            HStack(spacing: 6) {
-                Kbd("esc")
-                Text("Clear")
-            }
-        }
-        .textStyle(.secondary, Palette.text3)
-        .frame(height: 22)
-    }
-}
-
 private struct Suggestions: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
 
     var body: some View {
         let items = suggestions
-        HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 2) {
+            if items.isEmpty {
+                Text(app.client.isConnected ? "Press ⌘S to save a note or ↵ to ask." : "Waiting for That Thing to connect…")
+                    .textStyle(.secondary, Palette.text3)
+                    .frame(maxWidth: .infinity)
+            }
             ForEach(items, id: \.title) { item in
                 Button(action: item.action) {
-                    Text(item.title)
-                        .textStyle(.label, Palette.text2)
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .ringed(radius: Radius.chip)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 11) {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Palette.text3)
+                            .frame(width: 18)
+                        Text(item.title)
+                            .textStyle(.body, Palette.text2)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.text3)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
                 }
                 .buttonStyle(PlainPressStyle())
-                .hoverRow(radius: Radius.chip)
+                .hoverRow(radius: 8)
             }
         }
-        .frame(height: 22)
+        .padding(.horizontal, 4)
     }
 
     private struct Suggestion {
         let title: String
+        let symbol: String
         let action: () -> Void
     }
 
@@ -261,7 +286,7 @@ private struct Suggestions: View {
         var out: [Suggestion] = []
         if !model.recent.isEmpty {
             out.append(
-                Suggestion(title: "Pick up my latest saves") {
+                Suggestion(title: "Summarize my recent saves", symbol: "clock") {
                     model.text = "What did I save most recently, and what should I do with it?"
                     model.ask(waitingFor: app.pendingDefaultPatch)
                 })
@@ -269,14 +294,14 @@ private struct Suggestions: View {
         let areas = (app.client.status?.spaceCounts ?? []).filter { $0.slug != "inbox" && $0.count > 0 }
         if let top = areas.max(by: { $0.count < $1.count }) {
             out.append(
-                Suggestion(title: "What did I save about \(top.name.lowercased())?") {
+                Suggestion(title: "What did I save about \(top.name)?", symbol: "magnifyingglass") {
                     model.text = "What did I save about \(top.name.lowercased())?"
                     model.ask(waitingFor: app.pendingDefaultPatch)
                 })
         }
-        if let latest = model.recent.first?.hit.space, latest != "inbox" {
+        if let latest = model.recent.first?.space, latest != "inbox" {
             out.append(
-                Suggestion(title: "Open \(app.spaceName(latest))") {
+                Suggestion(title: "Explore \(app.spaceName(latest)) in Brain", symbol: "point.3.connected.trianglepath.dotted") {
                     app.brainRoot = "space:\(latest)"
                     app.tab = .brain
                 })
@@ -285,105 +310,60 @@ private struct Suggestions: View {
     }
 }
 
-private struct SavesList: View {
+private struct Matches: View {
     @ObservedObject var app: AppModel
     @ObservedObject var model: AskModel
 
     var body: some View {
-        let typing = !model.text.trimmingCharacters(in: .whitespaces).isEmpty
-        VStack(spacing: 0) {
-            HStack {
-                SectionLabel(typing ? "Matches" : "Recent")
-                Spacer()
-                if !typing, model.totalSaves > 0 {
-                    Text("\(model.recent.count) of \(model.totalSaves.formatted())").textStyle(.label, Palette.text3)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
-
-            if typing {
-                if model.matches.isEmpty {
-                    EmptyRow(text: "Nothing yet. ↵ asks your agents, ⌘S saves it as a thought.")
-                } else {
-                    ForEach(model.matches) { hit in
-                        SaveRow(app: app, save: RecentSave(hit: hit))
-                    }
-                }
-            } else if model.recent.isEmpty {
-                EmptyRow(
-                    text: app.client.isConnected
-                        ? "Nothing saved yet. Type a thought above and press ⌘S, or press ⌥Space anywhere."
-                        : "Engram's background service isn't running.")
-            } else {
-                ForEach(model.recent) { save in
-                    SaveRow(app: app, save: save)
-                }
-            }
-        }
-    }
-}
-
-private struct EmptyRow: View {
-    let text: String
-    var body: some View {
-        Text(text)
-            .textStyle(.body, Palette.text3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 11)
-            .hairline(.top)
-    }
-}
-
-struct SaveRow: View {
-    @ObservedObject var app: AppModel
-    let save: RecentSave
-
-    var body: some View {
-        Button {
-            app.reveal(captureID: save.hit.id)
-        } label: {
-            HStack(spacing: 12) {
-                KindIcon(kind: LibraryKind(type: save.hit.type), size: 16)
-                    .frame(width: 16)
-                Text(save.hit.displayTitle)
-                    .textStyle(.bodyMedium)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Chip(text: app.spaceName(save.hit.space))
-                SaveStatus(save: save)
-                    .frame(width: 150, alignment: .leading)
-                Text(When.short(save.hit.capturedAt))
+        VStack(alignment: .leading, spacing: 2) {
+            if model.matches.isEmpty {
+                Text("Press ↵ to ask or ⌘S to save a note.")
                     .textStyle(.secondary, Palette.text3)
-                    .monospacedDigit()
-                    .frame(width: 72, alignment: .trailing)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 11)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainPressStyle())
-        .hoverRow(radius: 0)
-        .hairline(.top)
-    }
-}
-
-struct SaveStatus: View {
-    let save: RecentSave
-    var body: some View {
-        HStack(spacing: 6) {
-            if let handoff = save.handoff {
-                Dot(color: Palette.accent)
-                Text("\(HandoffTarget.named(handoff.harness)) picked this up").textStyle(.secondary, Palette.accent)
-            } else if save.hit.linkCount > 0 {
-                IconView(.link, size: 13).foregroundStyle(Palette.text2)
-                Text("\(save.hit.linkCount) \(save.hit.linkCount == 1 ? "connection" : "connections")").textStyle(.secondary, Palette.text2)
+                    .frame(maxWidth: .infinity)
             } else {
-                Text("Not used yet").textStyle(.secondary, Palette.text3)
+                Text("Matches · Check saves to limit your question").textStyle(.label, Palette.text3)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                ForEach(model.matches) { hit in
+                    HStack(spacing: 6) {
+                        Toggle(
+                            "Use \(hit.displayTitle)",
+                            isOn: Binding(
+                                get: { model.selectedSources.contains(hit.id) },
+                                set: { selected in
+                                    if selected { model.selectedSources.insert(hit.id) } else { model.selectedSources.remove(hit.id) }
+                                })
+                        )
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+                        Button {
+                            app.reveal(hit)
+                        } label: {
+                            HStack(spacing: 10) {
+                                KindIcon(kind: LibraryKind(type: hit.type), size: 14)
+                                    .frame(width: 18)
+                                MatchedPassage(hit: hit)
+                                Text(app.spaceName(hit.space))
+                                    .textStyle(.secondary, Palette.text3)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 110, alignment: .trailing)
+                                Text(When.short(hit.capturedAt))
+                                    .textStyle(.secondary, Palette.text3)
+                                    .monospacedDigit()
+                                    .frame(width: 80, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                        }
+                        .buttonStyle(PlainPressStyle())
+                        .hoverRow(radius: 8)
+                        .help(hit.saveTooltip(in: app))
+                        .contextMenu { CaptureMenu(app: app, hit: hit) }
+                        PassageLink(hit: hit)
+                    }
+                    .padding(.leading, 10)
+                }
             }
         }
-        .lineLimit(1)
     }
 }

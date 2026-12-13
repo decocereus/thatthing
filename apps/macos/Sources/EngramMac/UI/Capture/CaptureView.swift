@@ -160,11 +160,10 @@ struct CaptureView: View {
             let t = timeline.date
             let breathing = model.isEmpty && !Motion.reduceMotion
             let breathe = breathing ? 1 + 0.2 * (1 - cos(2 * .pi * t.timeIntervalSinceReferenceDate / 2.6)) / 2 : 1
-            OrbitMark(
+            EngramMark(
                 size: CaptureMetrics.markSize,
-                rotation: .degrees(mark.rotation(at: t)),
-                pulses: (0..<6).map { mark.pulse($0, at: t) },
-                coreColor: mark.coreTint ?? Palette.accent,
+                pulses: (0..<EngramMark.waveCount).map { mark.pulse($0, at: t) },
+                coreColor: mark.coreTint ?? Palette.sun,
                 coreScale: CGFloat(breathe)
             )
             .scaleEffect(mark.markScale(at: t))
@@ -189,7 +188,7 @@ struct CaptureView: View {
     private var field: some View {
         ZStack(alignment: .topLeading) {
             if model.text.isEmpty {
-                Text(model.link != nil || model.image != nil ? "Add a note" : placeholders[placeholderIndex])
+                Text(model.link != nil || model.image != nil ? "Why do you want to remember this?" : placeholders[placeholderIndex])
                     .id(model.link != nil || model.image != nil ? "note" : placeholders[placeholderIndex])
                     .textStyle(.captureInput, Palette.text3)
                     .transition(
@@ -277,7 +276,7 @@ struct CaptureView: View {
     private var fileLabel: some View {
         let (dot, text): (Color, Text) = {
             switch model.fileLabel {
-            case .unknown: return (Palette.text3, Text("Engram will file it"))
+            case .unknown: return (Palette.text3, Text("That Thing will file it"))
             case .draftKept: return (Palette.text3, Text("Draft kept"))
             case .guess(let slug, let group):
                 let area = Text("Filing under ") + Text(app.spaceName(slug)).foregroundColor(Palette.text).fontWeight(.medium)
@@ -310,7 +309,7 @@ struct CaptureView: View {
                 HStack(spacing: 8) {
                     Dot(color: Palette.area(slug))
                     (Text("Saved to ") + Text(app.spaceName(slug)).foregroundColor(Palette.text) + Text(". Hand it to an agent?"))
-                        .font(Typeface.bricolage(15, weight: 500))
+                        .font(Typeface.geist(15, weight: 500))
                         .tracking(-0.3)
                         .foregroundStyle(Palette.text2)
                 }
@@ -411,11 +410,11 @@ private struct AgentChoice: View {
                 Text(target.name).font(Typeface.geist(13, weight: 500))
                 Text("\(number)")
                     .font(Typeface.geist(11, weight: 500))
-                    .foregroundStyle(filled ? Color.white : Palette.text2)
+                    .foregroundStyle(filled ? Palette.onAccent : Palette.text2)
                     .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: Radius.kbd).fill(filled ? Color.white.opacity(0.2) : Palette.raised))
+                    .background(RoundedRectangle(cornerRadius: Radius.kbd).fill(filled ? Palette.onAccent.opacity(0.2) : Palette.raised))
             }
-            .foregroundStyle(filled ? Color.white : Palette.text)
+            .foregroundStyle(filled ? Palette.onAccent : Palette.text)
             .padding(.leading, 13).padding(.trailing, 9)
             .frame(height: 32)
             .background {

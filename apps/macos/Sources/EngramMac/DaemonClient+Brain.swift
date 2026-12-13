@@ -184,14 +184,32 @@ extension DaemonClient {
         return response
     }
 
-    func ask(_ query: String, harness: String?, captureIDs: [String]? = nil) -> AsyncThrowingStream<AskEvent, Error> {
+    struct ConversationTurn: Encodable, Equatable {
+        let question: String
+        let answer: String
+    }
+
+    func savedSource(url: String) async throws -> SearchHit? {
+        try await decode(send("POST", "api/v1/recall/source", body: ["url": url], timeout: 4))
+    }
+
+    func ask(
+        _ query: String, harness: String?, captureIDs: [String]? = nil,
+        history: [ConversationTurn] = [], includeRelated: Bool = false, selection: String? = nil
+    ) -> AsyncThrowingStream<AskEvent, Error> {
         struct Body: Encodable {
             let query: String
             let harness: String?
             let captureIds: [String]?
+            let history: [ConversationTurn]
+            let includeRelated: Bool
+            let selection: String?
         }
         let url = baseURL.appendingPathComponent("api/v1/ask")
-        let body = try? Self.encoder.encode(Body(query: query, harness: harness, captureIds: captureIDs))
+        let body = try? Self.encoder.encode(
+            Body(
+                query: query, harness: harness, captureIds: captureIDs,
+                history: history, includeRelated: includeRelated, selection: selection))
         let session = self.session
         return AsyncThrowingStream { continuation in
             let task = Task {

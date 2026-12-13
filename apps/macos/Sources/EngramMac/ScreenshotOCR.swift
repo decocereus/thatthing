@@ -22,7 +22,29 @@ enum ScreenshotOCR {
         }
     }
 
+    static func matchingBoxes(_ data: Data, excerpt: String) async -> [CGRect] {
+        let request = RecognitionRequest()
+        let needle = excerpt.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "…")))
+        guard !needle.isEmpty else { return [] }
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .utility) {
+                observations(data, with: request)?.compactMap { observation in
+                    guard let line = observation.topCandidates(1).first?.string, line.localizedCaseInsensitiveContains(needle)
+                    else { return nil }
+                    return observation.boundingBox
+                } ?? []
+            }.value
+        } onCancel: {
+            request.cancel()
+        }
+    }
+
     private static func recognize(_ data: Data, with request: RecognitionRequest) -> String? {
+        guard let results = observations(data, with: request) else { return nil }
+        return clean(lines(from: results))
+    }
+
+    private static func observations(_ data: Data, with request: RecognitionRequest) -> [VNRecognizedTextObservation]? {
         guard !request.isCancelled,
             let source = CGImageSourceCreateWithData(data as CFData, nil),
             let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
@@ -30,7 +52,7 @@ enum ScreenshotOCR {
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         guard request.beginPerform() else { return nil }
         guard (try? handler.perform([request.vision])) != nil, !request.isCancelled else { return nil }
-        return clean(lines(from: request.vision.results ?? []))
+        return request.vision.results
     }
 
     private static func lines(from observations: [VNRecognizedTextObservation]) -> [String] {

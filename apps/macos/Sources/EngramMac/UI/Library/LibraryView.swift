@@ -6,19 +6,10 @@ struct LibraryView: View {
     @ObservedObject var client: DaemonClient
     @State private var items: [SearchHit] = []
     @State private var loaded = false
-    @FocusState private var listFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            KindTabs(app: app, client: client)
-            HStack(spacing: 0) {
-                list
-                    .frame(maxWidth: .infinity)
-                ItemCard(app: app, client: client, captureID: app.selectedCaptureID)
-                    .frame(width: 340)
-                    .background(Palette.detail)
-                    .hairline(.leading)
-            }
+        LibraryPanes(app: app, items: items, loaded: loaded) {
+            ItemCard(app: app, client: client, captureID: app.selectedCaptureID)
         }
         .task(id: LoadKey(kind: app.libraryKind, revision: client.revision)) { await load() }
     }
@@ -26,6 +17,37 @@ struct LibraryView: View {
     private struct LoadKey: Equatable {
         let kind: LibraryKind
         let revision: Int
+    }
+
+    private func load() async {
+        let kind = app.libraryKind
+        let typeFilter = kind.types.isEmpty ? nil : kind.types.joined(separator: ",")
+        let hits = (try? await client.fetchCaptures(CaptureQuery(type: typeFilter, limit: 300))) ?? []
+        guard !Task.isCancelled, kind == app.libraryKind else { return }
+        items = hits
+        loaded = true
+        if app.selectedCaptureID == nil || (!hits.contains { $0.id == app.selectedCaptureID } && kind != .all) {
+            app.selectedCaptureID = hits.first?.id
+        }
+    }
+}
+
+struct LibraryPanes<Detail: View>: View {
+    @ObservedObject var app: AppModel
+    let items: [SearchHit]
+    let loaded: Bool
+    @ViewBuilder var detail: () -> Detail
+    @FocusState private var listFocused: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                list.frame(width: min(410, max(216, geo.size.width * 0.40)))
+                detail()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .hairline(.leading)
+            }
+        }
     }
 
     private var list: some View {
@@ -51,81 +73,73 @@ struct LibraryView: View {
             .focusEffectDisabled()
             .focused($listFocused)
             .onKeyPress(.downArrow) {
-                move(1, proxy)
+                move(1)
                 return .handled
             }
             .onKeyPress(.upArrow) {
-                move(-1, proxy)
+                move(-1)
                 return .handled
             }
             .onChange(of: app.selectedCaptureID) { _, id in
-                if let id { withAnimation(Motion.shift) { proxy.scrollTo(id) } }
+                if let id { withAnimation(Motion.reduceMotion ? nil : Motion.shift) { proxy.scrollTo(id) } }
             }
         }
     }
 
     private var emptyText: String {
         switch app.libraryKind {
-        case .all: "Nothing saved yet. Press ⌥Space anywhere to save a thought."
+        case .all: "Press ⌘N to save your first note."
         default: "No \(app.libraryKind.title.lowercased()) yet."
         }
     }
 
-    private func move(_ by: Int, _ proxy: ScrollViewProxy) {
+    private func move(_ by: Int) {
         guard !items.isEmpty else { return }
         let i = items.firstIndex { $0.id == app.selectedCaptureID } ?? -1
         let next = items[max(0, min(items.count - 1, i + by))]
         app.selectedCaptureID = next.id
     }
-
-    private func load() async {
-        let kind = app.libraryKind
-        let typeFilter = kind.types.isEmpty ? nil : kind.types.joined(separator: ",")
-        let hits = (try? await client.fetchCaptures(CaptureQuery(type: typeFilter, limit: 300))) ?? []
-        guard !Task.isCancelled, kind == app.libraryKind else { return }
-        items = hits
-        loaded = true
-        if app.selectedCaptureID == nil || (!hits.contains { $0.id == app.selectedCaptureID } && kind != .all) {
-            app.selectedCaptureID = hits.first?.id
-        }
-    }
 }
 
-private struct KindTabs: View {
+struct LibraryFilters: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
 
     var body: some View {
-        HStack(spacing: 18) {
-            ForEach(LibraryKind.allCases) { kind in
-                let on = kind == app.libraryKind
-                Button {
-                    app.libraryKind = kind
-                    app.selectedCaptureID = nil
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(kind.title).font(Typeface.geist(12.5, weight: on ? 500 : 400))
-                            .foregroundStyle(on ? Palette.text : Palette.text2)
-                        Text(count(kind).formatted()).font(Typeface.geist(11.5)).foregroundStyle(Palette.text3)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Filter by type").textStyle(.label, Palette.text3).padding(.leading, 11)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(LibraryKind.allCases) { kind in
+                        let selected = kind == app.libraryKind
+                        Button {
+                            app.filterLibrary(by: kind)
+                        } label: {
+                            HStack(spacing: 10) {
+                                KindIcon(kind: kind, size: 13).frame(width: 18)
+                                Text(kind == .all ? "All saves" : kind.title).textStyle(.body, selected ? Palette.text : Palette.text2)
+                                if selected {
+                                    Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(Palette.text2)
+                                }
+                                Spacer()
+                                if let status = client.status {
+                                    Text(count(kind, in: status).formatted()).textStyle(.secondary, Palette.text3).monospacedDigit()
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                        }
+                        .buttonStyle(PlainPressStyle())
+                        .hoverRow(radius: 7)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    .tracking(-0.011 * 12.5)
-                    .frame(height: 38)
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(on ? Palette.text : .clear).frame(height: 1.5)
-                    }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainPressStyle())
             }
-            Spacer()
         }
-        .padding(.horizontal, 16)
-        .frame(height: 38)
-        .hairline(.bottom)
     }
 
-    private func count(_ kind: LibraryKind) -> Int {
-        guard let status = client.status else { return 0 }
+    private func count(_ kind: LibraryKind, in status: DaemonStatus) -> Int {
         if kind == .all { return status.captureCount }
         return kind.types.reduce(0) { $0 + (status.typeCounts[$1] ?? 0) }
     }
@@ -142,24 +156,18 @@ private struct LibraryRow: View {
             app.selectedCaptureID = hit.id
         } label: {
             HStack(spacing: 10) {
-                KindIcon(kind: LibraryKind(type: hit.type), size: 16).frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
+                KindIcon(kind: LibraryKind(type: hit.type), size: 15).frame(width: 18)
+                VStack(alignment: .leading, spacing: 4) {
                     Text(hit.displayTitle).textStyle(.bodyMedium).lineLimit(1)
                     Text(subtitle).textStyle(.label, Palette.text3).fontWeight(.regular).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Chip(text: app.spaceName(hit.space))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
             .background {
                 RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                    .fill(selected || hovering ? Palette.hover : .clear)
-                    .overlay {
-                        if selected {
-                            RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.line, lineWidth: 1)
-                        }
-                    }
+                    .fill(selected ? Palette.raised : (hovering ? Palette.hover : .clear))
             }
             .contentShape(Rectangle())
         }
@@ -169,7 +177,7 @@ private struct LibraryRow: View {
     }
 
     private var subtitle: String {
-        ItemText.subtitle(hit) + " · " + When.short(hit.capturedAt)
+        [app.spaceName(hit.space), ItemText.subtitle(hit), When.short(hit.capturedAt)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 

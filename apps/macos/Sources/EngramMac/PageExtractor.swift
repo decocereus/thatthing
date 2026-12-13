@@ -39,6 +39,19 @@ enum PageExtractor {
         }
     }
 
+    static func browserSelection(pid: pid_t, bundleID: String, url: String) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let text = ContextGrabber.visiblePageSelection(pid: pid, url: url) {
+                    continuation.resume(returning: text)
+                    return
+                }
+                let result = JavaScriptTier.run(bundleID: bundleID, url: url, selectionOnly: true)
+                continuation.resume(returning: nonEmpty(result?.selectedText))
+            }
+        }
+    }
+
     static func extractBlocking(pid: pid_t, bundleID: String?, url: String?) -> ExtractedPageContext {
         let webURL = url.flatMap(normalizedWebURL)
         if let bundleID, let webURL, let page = JavaScriptTier.run(bundleID: bundleID, url: webURL) {
@@ -187,7 +200,7 @@ private enum JavaScriptTier {
         var bodyMarkdown: String?
     }
 
-    static func run(bundleID: String, url: String) -> ExtractedPageContext? {
+    static func run(bundleID: String, url: String, selectionOnly: Bool = false) -> ExtractedPageContext? {
         let now = Date()
         let dialect: Dialect = lock.withLock {
             if let until = refusedUntil[bundleID], until > now { return .unsupported }
@@ -198,7 +211,8 @@ private enum JavaScriptTier {
         }
 
         let app = PageExtractor.appleScriptStringLiteral(bundleID)
-        let js = PageExtractor.appleScriptStringLiteral(script)
+        let selectionScript = #"JSON.stringify({href:location.href,selectedText:String(window.getSelection()||'').trim().slice(0,12000)})"#
+        let js = PageExtractor.appleScriptStringLiteral(selectionOnly ? selectionScript : script)
         let source: String
         switch dialect {
         case .chromium:
@@ -217,7 +231,7 @@ private enum JavaScriptTier {
             let payload = try? JSONDecoder().decode(Payload.self, from: data)
         else { return nil }
 
-        if let href = payload.href, !PageExtractor.samePageURL(href, url) {
+        guard let href = payload.href, PageExtractor.samePageURL(href, url) else {
             return nil
         }
 

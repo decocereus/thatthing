@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     let client = DaemonClient()
     lazy var app = AppModel(client: client)
     private lazy var capture = CaptureController(app: app)
+    private lazy var recallPanel = RecallController(app: app)
     private let toast = MenuBarToast()
     private let hotkeys = GlobalHotkeyCenter()
     private var statusItem: NSStatusItem?
@@ -41,9 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var onboardingWindow: NSWindow?
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
-    private(set) var activeCaptureShortcut = HotkeyShortcut.savedCapture
-    private(set) var captureShortcutConflict = false
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         Diagnostics.log(
             "app_launched",
@@ -52,26 +50,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 "dev_space": DevSpace.isOn ? "1" : "0",
             ])
         Typeface.registerBundledFonts()
-        NSApp.applicationIconImage = OrbitMark.appIconImage()
+        NSApp.applicationIconImage = EngramMark.appIconImage()
         app.applyTheme()
         buildMainMenu()
         if !DevSpace.isOn { setupMenuBar() }
 
         app.openSettings = { [weak self] pane in self?.showSettings(pane) }
+        app.showLibraryWindow = { [weak self] in self?.showMain() }
         app.openCapture = { [weak self] in self?.showCapture() }
         app.openOnboarding = { [weak self] in self?.showOnboarding() }
-        app.changeCaptureShortcut = { [weak self] shortcut in
-            HotkeyShortcut.savedCapture = shortcut
-            guard let self else { return }
-            if DevSpace.isOn {
-                self.app.captureShortcut = shortcut
-            } else {
-                self.registerCaptureShortcut(shortcut)
+        app.changeShortcut = { [weak self] action, shortcut in
+            guard let self, self.app.conflict(for: action, shortcut: shortcut) == nil else { return false }
+            if !DevSpace.isOn {
+                guard self.install(action, shortcut) else { return false }
+                action.save(shortcut)
             }
+            self.app.shortcuts[action] = shortcut
+            self.app.unavailable.remove(action)
+            return true
         }
         app.pauseShortcuts = { [weak self] paused in
             guard let self, !DevSpace.isOn else { return }
-            if paused { self.hotkeys.unregister("capture") } else { self.registerCaptureShortcut(HotkeyShortcut.savedCapture) }
+            if paused {
+                for action in ShortcutAction.allCases { self.hotkeys.unregister(action.rawValue) }
+            } else {
+                self.registerShortcuts()
+            }
         }
         capture.confirm = { [weak self] prefix, name, count, tint in
             self?.confirmSave(prefix: prefix, name: name, count: count, tint: tint)
@@ -90,22 +94,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Task {
             await client.ensureDaemonRunning()
             await app.syncHandoffTargetFromDaemon()
+            if !DevSpace.isOn { app.mobileInbox.start() }
         }
         openDevHooks()
     }
 
     private func registerShortcuts() {
-        registerCaptureShortcut(HotkeyShortcut.savedCapture)
-        hotkeys.register("recall", .recall) { [weak self] in
+        app.unavailable = []
+        for action in ShortcutAction.allCases {
+            let chosen = action.saved()
+            app.shortcuts[action] = chosen
+            guard !install(action, chosen) else { continue }
+            if action == .capture, chosen != .captureFallback,
+                app.conflict(for: action, shortcut: .captureFallback) == nil, install(action, .captureFallback)
+            {
+                app.shortcuts[action] = .captureFallback
+            } else {
+                app.unavailable.insert(action)
+            }
+            Diagnostics.log("hotkey_conflict", level: "warn", fields: ["shortcut": chosen.display])
+        }
+    }
+
+    private func install(_ action: ShortcutAction, _ shortcut: HotkeyShortcut) -> Bool {
+        hotkeys.register(action.rawValue, shortcut) { [weak self] in
             guard let self else { return }
-            self.app.tab = .ask
-            self.showMain()
-            self.app.focusAskTrigger += 1
+            switch action {
+            case .capture:
+                self.recallPanel.hide()
+                self.capture.toggle(targetApp: self.captureTarget())
+            case .recallContext: self.openRecallAction()
+            case .recall: self.openAskAction()
+            }
         }
     }
 
     private func openDevHooks() {
         let env = ProcessInfo.processInfo.environment
+        if DevSpace.isOn, let text = env["ENGRAM_DEV_RECALL"] {
+            Task {
+                await client.fetchStatus()
+                recallPanel.show(
+                    GrabbedContext(
+                        url: env["ENGRAM_DEV_RECALL_URL"], title: "Sample page", text: "", sourceApp: "Browser", selectedText: text))
+            }
+        }
         if env["ENGRAM_DEV_CAPTURE"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
                 guard let self else { return }
@@ -136,28 +169,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return true
     }
 
-    @discardableResult
-    func registerCaptureShortcut(_ shortcut: HotkeyShortcut) -> Bool {
-        let handler: () -> Void = { [weak self] in
-            guard let self else { return }
-            self.capture.toggle(targetApp: self.captureTarget())
-        }
-        hotkeys.unregister("capture")
-        if hotkeys.register("capture", shortcut, handler: handler) {
-            activeCaptureShortcut = shortcut
-            captureShortcutConflict = false
-        } else {
-            captureShortcutConflict = true
-            Diagnostics.log("hotkey_conflict", level: "warn", fields: ["shortcut": shortcut.display])
-            if shortcut != .captureFallback, hotkeys.register("capture", .captureFallback, handler: handler) {
-                activeCaptureShortcut = .captureFallback
-            }
-        }
-        app.captureShortcut = activeCaptureShortcut
-        app.captureShortcutConflict = captureShortcutConflict
-        return !captureShortcutConflict
-    }
-
     private func showCapture() {
         let context: GrabbedContext? =
             CaptureSettings.attachContext
@@ -174,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func bumpGlyph(tint: NSColor) {
         guard let button = statusItem?.button else { return }
-        button.image = OrbitMark.menuBarImage(coreFill: tint)
+        button.image = EngramMark.menuBarImage(coreFill: tint)
         if !Motion.reduceMotion, let layer = button.layer {
             let bump = CAKeyframeAnimation(keyPath: "transform.scale")
             bump.values = [1, 1.25, 1]
@@ -185,7 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             layer.add(bump, forKey: "bump")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.1) { [weak self] in
-            self?.statusItem?.button?.image = OrbitMark.menuBarImage()
+            self?.statusItem?.button?.image = EngramMark.menuBarImage()
         }
     }
 
@@ -211,7 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false
         )
-        window.title = "Engram"
+        window.title = "That Thing"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
@@ -272,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             backing: .buffered, defer: false
         )
         window.trafficLightTop = 14
-        window.title = "Welcome to Engram"
+        window.title = "Welcome to That Thing"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
@@ -320,31 +331,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func setupMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = OrbitMark.menuBarImage()
+        item.button?.image = EngramMark.menuBarImage()
         item.button?.wantsLayer = true
-        item.button?.setAccessibilityLabel("Engram")
+        item.button?.setAccessibilityLabel("That Thing")
 
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        let status = NSMenuItem(title: "Engram", action: nil, keyEquivalent: "")
+        let status = NSMenuItem(title: "That Thing", action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
         statusLine = status
         menu.addItem(.separator())
         menu.addItem(menuItem("Capture", #selector(openCaptureAction)))
-        menu.addItem(menuItem("Ask", #selector(openAskAction), key: "k", modifiers: [.command, .option]))
-        menu.addItem(menuItem("Open Engram", #selector(openMainAction), key: "o"))
+        menu.addItem(menuItem("Recall selection", #selector(openRecallAction)))
+        menu.addItem(menuItem("Ask", #selector(openAskAction)))
+        menu.addItem(menuItem("Open That Thing", #selector(openMainAction), key: "o"))
         menu.addItem(.separator())
         menu.addItem(menuItem("Settings…", #selector(openSettingsAction), key: ","))
-        menu.addItem(menuItem("Quit Engram", #selector(quitAction), key: "q"))
+        menu.addItem(menuItem("Quit That Thing", #selector(quitAction), key: "q"))
         item.menu = menu
         statusItem = item
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        if let capture = menu.items.first(where: { $0.action == #selector(openCaptureAction) }) {
-            capture.title = "Capture    \(activeCaptureShortcut.display)"
+        let items: [(ShortcutAction, Selector)] = [
+            (.capture, #selector(openCaptureAction)), (.recallContext, #selector(openRecallAction)), (.recall, #selector(openAskAction)),
+        ]
+        for (action, selector) in items {
+            let hint = app.unavailable.contains(action) ? "" : "    " + app.shortcut(action).display
+            menu.items.first { $0.action == selector }?.title = action.title + hint
         }
         guard let statusLine else { return }
         let healthy = client.isConnected
@@ -374,18 +390,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let main = NSMenu()
 
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Engram", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About That Thing", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(menuItem("Settings…", #selector(openSettingsAction), key: ","))
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide Engram", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Hide That Thing", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(
             withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Engram", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        main.addItem(submenu(appMenu, title: "Engram"))
+        appMenu.addItem(withTitle: "Quit That Thing", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        main.addItem(submenu(appMenu, title: "That Thing"))
 
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(menuItem("Capture", #selector(openCaptureAction), key: "n"))
@@ -429,7 +445,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     @objc private func openCaptureAction() { showCapture() }
+    @objc private func openRecallAction() {
+        if capture.isVisible { capture.hide(restoreApp: false) }
+        recallPanel.toggle(target: captureTarget())
+    }
     @objc private func openAskAction() {
+        recallPanel.hide()
         app.tab = .ask
         showMain()
         app.focusAskTrigger += 1
