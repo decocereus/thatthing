@@ -53,7 +53,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "id": { "type": "string", "description": "Capture ID (or unique prefix) from brain_search / brain_recent." }
+        "id": { "type": "string", "description": "Capture ID (or unique prefix) from brain_search / brain_recent, or a note's key." },
+        "include_history": { "type": "boolean", "default": false, "description": "Also list earlier versions of the text, newest first. Needs write access." },
+        "version": { "type": "string", "description": "Return the text of one earlier version instead. Needs write access." }
       },
       "required": ["id"]
     }
@@ -65,7 +67,7 @@
   },
   {
     "name": "brain_capture",
-    "description": "SAVE something into the user's Second Brain (writes a Markdown file in their vault). Links are enriched automatically: YouTube gets title, duration, description and a timestamped transcript; X posts and Articles get full text and media; web pages get clean readable article text. Auto-routes to a Space and returns `space`, `confidence` and `runner_up_space` so you can confirm with the user. Skips links that are already saved unless allow_duplicate=true. Use #hashtags in intent to add tags.",
+    "description": "SAVE something into the user's Second Brain (writes a Markdown file in their vault). Links are enriched automatically: YouTube gets title, duration, description and a timestamped transcript; X posts and Articles get full text and media; web pages get clean readable article text. Auto-routes to a Space and returns `space`, `confidence` and `runner_up_space` so you can confirm with the user. Skips links that are already saved unless allow_duplicate=true. Use #hashtags in intent to add tags. Text that looks like it holds an API key, password, card or bank number is refused.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -80,9 +82,64 @@
         "media_category": { "type": "string", "description": "Optional kind of media: 'ui-design', 'code', 'tweet', 'diagram', 'slide', 'photo', 'meme', 'chart', 'receipt', …" },
         "type": { "type": "string", "enum": ["video", "tweet", "article", "link", "note", "screenshot"] },
         "tags": { "type": "array", "items": { "type": "string" } },
-        "allow_duplicate": { "type": "boolean", "default": false }
+        "key": { "type": "string", "maxLength": 120, "description": "Stable name for a note you will save again, such as 'about-me/bots', 'people/ana' or 'tools/zuko'. The first save creates the note; later saves with the same key update its title, intent and text in place, keep the old text, and leave the user's space, group and pin alone. Returns status='conflict' with the current text if someone edited the note in between." },
+        "overwrite": { "type": "boolean", "default": false, "description": "With `key`: replace the note even though someone edited it since your last save. Only after merging their edit." },
+        "allow_duplicate": { "type": "boolean", "default": false },
+        "allow_sensitive": { "type": "boolean", "default": false, "description": "Save text that looks like it holds a credential, card or bank number. Only when the user saw the warning and asked for it." }
       },
       "required": ["content", "intent"]
+    }
+  },
+  {
+    "name": "brain_capture_batch",
+    "description": "SAVE several notes and links in one call, and connect them. Use it for an export of what you know about the user, or any save of more than two items. Either everything is saved or nothing is. Items that are already saved, were edited by someone else or were archived are left alone and reported in their `status`, so a batch is safe to send again. Returns an ID for each item.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "description": "Each item takes the same fields as brain_capture. Give notes a `key` so a later batch updates them.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "content": { "type": "string", "description": "Note body in Markdown, or one URL to save that page." },
+              "intent": { "type": "string", "description": "Why this matters and when it should resurface." },
+              "key": { "type": "string", "maxLength": 120, "description": "Stable name, such as 'about-me/goals' or 'people/ana'." },
+              "title": { "type": "string" },
+              "url": { "type": "string" },
+              "author": { "type": "string" },
+              "summary": { "type": "string" },
+              "space": { "type": "string" },
+              "group": { "type": "string" },
+              "media_category": { "type": "string" },
+              "type": { "type": "string", "enum": ["video", "tweet", "article", "link", "note", "screenshot"] },
+              "tags": { "type": "array", "items": { "type": "string" } },
+              "overwrite": { "type": "boolean", "default": false },
+              "allow_duplicate": { "type": "boolean", "default": false }
+            },
+            "required": ["content", "intent"]
+          }
+        },
+        "links": {
+          "type": "array",
+          "maxItems": 200,
+          "description": "Connections to make once the items are saved.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": { "type": ["integer", "string"], "description": "An item's index in `items` (from 0) or its key, or the ID or key of a capture that already exists." },
+              "target": { "type": ["integer", "string"], "description": "Same as source, or a space slug when target_kind='space'." },
+              "target_kind": { "type": "string", "enum": ["capture", "space"], "default": "capture" },
+              "reason": { "type": "string", "description": "Why these belong together, in a few words." }
+            },
+            "required": ["source", "target"]
+          }
+        },
+        "allow_sensitive": { "type": "boolean", "default": false, "description": "Save text that looks like it holds a credential, card or bank number. Only when the user saw the warning and asked for it." }
+      },
+      "required": ["items"]
     }
   },
   {
@@ -116,7 +173,9 @@
             "required": ["target"]
           }
         },
-        "links_mode": { "type": "string", "enum": ["replace", "merge"], "default": "replace" }
+        "links_mode": { "type": "string", "enum": ["replace", "merge"], "default": "replace" },
+        "key": { "type": "string", "maxLength": 120, "description": "Give an existing note a stable key, so brain_capture with that key updates it from now on." },
+        "allow_sensitive": { "type": "boolean", "default": false, "description": "Save text that looks like it holds a credential, card or bank number. Only when the user saw the warning and asked for it." }
       },
       "required": ["id"]
     }
@@ -209,7 +268,8 @@
         "section": { "type": "string", "description": "Section heading name (e.g. 'Focus & Projects', 'Tools & Taste', 'Communication') for 'replace_section' and 'append_section'." },
         "entry": { "type": "string", "description": "Concise bullet to add for mode='append_section'." },
         "version": { "type": "string", "description": "Version to bring back for mode='restore' (from brain_profile_get include_history=true)." },
-        "expected_updated_at": { "type": "string", "description": "The `updated_at` you got from brain_profile_get. When the profile has changed since, nothing is saved and the current text is returned so you can merge. Always pass it when a profile exists." }
+        "expected_updated_at": { "type": "string", "description": "The `updated_at` you got from brain_profile_get. When the profile has changed since, nothing is saved and the current text is returned so you can merge. Always pass it when a profile exists." },
+        "allow_sensitive": { "type": "boolean", "default": false, "description": "Save text that looks like it holds a credential, card or bank number. Only when the user saw the warning and asked for it." }
       }
     }
   },

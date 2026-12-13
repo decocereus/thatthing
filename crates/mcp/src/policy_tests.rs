@@ -264,6 +264,26 @@ async fn space_allowlist_covers_every_write_path() {
     .await;
     assert_eq!(saved["space"], "building");
 
+    let batch = |space: &str, target: &str| {
+        json!({
+            "items": [{"content": "batched idea", "intent": "later", "key": "ideas/one", "space": space}],
+            "links": [{"source": 0, "target": target}]
+        })
+    };
+    denied(&s, "brain_capture_batch", batch("personal", a)).await;
+    let (err, out) = call(&s, "brain_capture_batch", batch("building", b)).await;
+    assert!(err && !out.contains("personal"), "{out}");
+    assert!(v.store.resolve_id("ideas/one").unwrap().is_none());
+    ok(&s, "brain_capture_batch", batch("building", a)).await;
+
+    ok(
+        &v.profiled("t3"),
+        "brain_get",
+        json!({"id": a, "include_history": true}),
+    )
+    .await;
+    denied(&s, "brain_get", json!({"id": b, "include_history": true})).await;
+
     denied(&s, "brain_delete", json!({"id": b})).await;
     denied(&s, "brain_space_create", json!({"name": "Secret"})).await;
     denied(&s, "brain_space_delete", json!({"slug": "personal"})).await;

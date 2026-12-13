@@ -1,3 +1,4 @@
+mod batch;
 pub mod brain;
 pub mod classifier;
 pub mod decisions;
@@ -11,6 +12,10 @@ pub mod pool;
 pub mod sqlite;
 pub mod vault_store;
 
+pub use batch::{
+    BatchOutcome, LinkEnd, MAX_BATCH_ITEMS, MAX_BATCH_LINKS, SaveItem, SaveLink, SaveStatus,
+    SavedItem, SavedLink, Saver,
+};
 pub use brain::{
     BrainCaptureRow, BrainGraphOptions, BrainLinkRow, BrainRoot, BrainSnapshot, MAX_BRAIN_POINTS,
     build_brain_graph, capture_maturity, growth_stage,

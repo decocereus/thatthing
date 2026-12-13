@@ -1,4 +1,4 @@
-use super::{SearchParams, cursor_error, paginated_response, resolve_capture_on};
+use super::{APP_EDITOR, SearchParams, cursor_error, paginated_response, resolve_capture_on};
 use crate::state::{ApiError, ApiResult, DaemonState, SEARCH_EMBED_TIMEOUT};
 use axum::{
     Json,
@@ -64,7 +64,9 @@ pub(crate) async fn api_patch_capture(
     AxPath(id): AxPath<String>,
     Json(patch): Json<CapturePatchRequest>,
 ) -> ApiResult<CaptureItem> {
-    let outcome = st.store.patch_capture(&id, &patch, LinkSource::User)?;
+    let outcome = st
+        .store
+        .patch_capture(&id, &patch, LinkSource::User, APP_EDITOR)?;
     if outcome.changed {
         st.emit(
             DaemonEventKind::CaptureUpdated,

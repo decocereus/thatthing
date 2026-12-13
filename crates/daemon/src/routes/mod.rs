@@ -17,6 +17,9 @@ use engram_index::CaptureFilter;
 use engram_protocol::PaginatedResponse;
 use serde::{Deserialize, Serialize};
 
+/// Named in version history for changes made through the daemon's REST API.
+pub(crate) const APP_EDITOR: &str = "That Thing app";
+
 pub(crate) fn resolve_capture_on(st: &DaemonState, id: &str) -> Result<String, ApiError> {
     st.store
         .resolve_id(id)?

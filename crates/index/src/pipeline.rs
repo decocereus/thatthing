@@ -140,7 +140,13 @@ pub struct CaptureOutcome {
     pub runner_up_space: Option<String>,
 }
 
-fn request_url(req: &CaptureRequest) -> Option<String> {
+/// True for content that is one URL and nothing else.
+pub(crate) fn is_url_only(content: &str) -> bool {
+    let content = content.trim();
+    extract_url_from_content(content).as_deref() == Some(content)
+}
+
+pub(crate) fn request_url(req: &CaptureRequest) -> Option<String> {
     req.source_url
         .clone()
         .filter(|s| !s.trim().is_empty())
@@ -278,25 +284,27 @@ pub(crate) async fn capture_with_enrichment_on(
     })
 }
 
-async fn prepare_capture_with_enrichment(
-    cfg: &EngramConfig,
-    mut req: CaptureRequest,
-) -> (CaptureRequest, String, Option<String>, Vec<String>, f32) {
-    let url = request_url(&req);
-    let mut ctype = initial_capture_type(&req, url.as_deref());
-
-    if let Some(u) = &url {
+/// Fetches the request's link and fills in what the page provides.
+pub(crate) async fn enrich_request(mut req: CaptureRequest) -> CaptureRequest {
+    if let Some(url) = request_url(&req) {
+        let ctype = initial_capture_type(&req, Some(&url));
         if !req.skip_enrich && !matches!(ctype, CaptureType::Screenshot) {
-            let enriched = enrich_url(u, &ctype).await;
-            apply_enrichment_to_request(&mut req, u, enriched);
-            if let Some(t) = &req.capture_type {
-                ctype = t.clone();
-            }
+            let enriched = enrich_url(&url, &ctype).await;
+            apply_enrichment_to_request(&mut req, &url, enriched);
         } else if req.source_url.is_none() {
-            req.source_url = Some(u.clone());
+            req.source_url = Some(url);
         }
     }
+    req
+}
 
+async fn prepare_capture_with_enrichment(
+    cfg: &EngramConfig,
+    req: CaptureRequest,
+) -> (CaptureRequest, String, Option<String>, Vec<String>, f32) {
+    let req = enrich_request(req).await;
+    let url = request_url(&req);
+    let ctype = initial_capture_type(&req, url.as_deref());
     let (space, runner_up_space, auto_tags, confidence) = classify_request(cfg, &req, url, ctype);
     (req, space, runner_up_space, auto_tags, confidence)
 }
@@ -437,6 +445,7 @@ pub struct ValidatedCapturePatch {
     pub media_category: Option<Option<String>>,
     pub links: Option<Vec<CaptureLink>>,
     pub links_mode: LinksMode,
+    pub key: Option<String>,
 }
 
 pub fn validate_capture_patch(
@@ -523,6 +532,19 @@ pub fn validate_capture_patch(
         }
     };
 
+    let key = match &req.key {
+        None => None,
+        Some(raw) => {
+            let key = engram_core::normalize_capture_key(raw).map_err(|e| e.to_string())?;
+            match index.id_for_key(&key).map_err(|e| format!("{e:#}"))? {
+                Some(owner) if owner != source_id => {
+                    return Err(format!("key `{key}` is already used by capture {owner}"));
+                }
+                _ => Some(key),
+            }
+        }
+    };
+
     Ok(ValidatedCapturePatch {
         title,
         space: req
@@ -555,6 +577,7 @@ pub fn validate_capture_patch(
         media_category,
         links,
         links_mode: req.links_mode.unwrap_or_default(),
+        key,
     })
 }
 
@@ -617,6 +640,13 @@ pub fn apply_capture_patch(
         refresh_derived_metadata(item, Some(&previous));
         ocr_merged = previous != item.body;
     }
+    if patch.key.is_some() && patch.key != item.frontmatter.key {
+        item.frontmatter.key = patch.key.clone();
+        item.frontmatter.synced_hash = Some(engram_core::synced_content_hash(
+            &item.frontmatter,
+            &item.body,
+        ));
+    }
     let changed = before_fm != item.frontmatter || before_body != item.body;
     (changed, ocr_merged)
 }
@@ -656,6 +686,38 @@ where
         index.upsert_capture(&item)?;
     }
     Ok(Some(item))
+}
+
+/// Deleting a capture for good must not leave its old text behind.
+pub(crate) fn remove_capture_history(paths: &VaultPaths, id: &str) {
+    let dir = engram_core::capture_history_dir(paths, id);
+    if let Err(e) = std::fs::remove_dir_all(&dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("could not remove {}: {e}", dir.display());
+    }
+}
+
+/// Keeps the text an edit is about to replace. Moves, tags, pins and links are not recorded.
+pub(crate) fn record_replaced_text(
+    paths: &VaultPaths,
+    before: &CaptureItem,
+    after: &CaptureItem,
+    editor: &str,
+) -> Result<()> {
+    let text = |i: &CaptureItem| {
+        (
+            i.frontmatter.title.clone(),
+            i.frontmatter.intent.clone(),
+            i.body.trim().to_string(),
+        )
+    };
+    if text(before) == text(after) {
+        return Ok(());
+    }
+    let dir = engram_core::capture_history_dir(paths, &before.frontmatter.id);
+    let markdown = engram_core::render_capture_markdown(&before.frontmatter, &before.body)?;
+    engram_core::record_version(&dir, &markdown, editor)
 }
 
 pub const MAX_AUTO_LINKS: usize = 4;
@@ -778,6 +840,7 @@ pub fn delete_capture_locked(
         return Ok(None);
     };
     index.delete_capture(&removed.frontmatter.id)?;
+    remove_capture_history(paths, &removed.frontmatter.id);
     Ok(Some(removed))
 }
 
@@ -1177,7 +1240,11 @@ pub fn find_duplicate(index: &BrainIndex, req: &CaptureRequest) -> Result<Option
     match request_url(req) {
         Some(u) => Ok(index
             .find_by_source_url(&u)?
-            .filter(|h| h.status != "archived")),
+            .filter(|h| h.status != "archived")
+            // A note that mentions the URL doesn't mean the page itself was saved.
+            .filter(|h| {
+                h.capture_type != CaptureType::Note || req.capture_type == Some(CaptureType::Note)
+            })),
         None => Ok(None),
     }
 }

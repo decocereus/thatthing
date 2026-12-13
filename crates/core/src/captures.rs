@@ -154,6 +154,44 @@ pub fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
+const MAX_KEY_CHARS: usize = 120;
+
+/// Keys are compared exactly, so an unusable key is an error instead of being shortened into another one.
+pub fn normalize_capture_key(raw: &str) -> Result<String> {
+    let key = raw
+        .split('/')
+        .map(|part| collapse_whitespace(part).replace(' ', "-").to_lowercase())
+        .collect::<Vec<_>>()
+        .join("/");
+    let valid = key.split('/').all(|part| {
+        !part.trim_matches('.').is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    });
+    if !valid || key.chars().count() > MAX_KEY_CHARS {
+        bail!(
+            "invalid key {raw:?}: use letters, digits, `-`, `_` and `.`, with `/` between parts, up to {MAX_KEY_CHARS} characters (e.g. `about-me/bots`)"
+        );
+    }
+    Ok(key)
+}
+
+/// A saved link's body is fetched from the web and may be refreshed, so only its title and intent count.
+pub fn is_link_capture(fm: &CaptureFrontmatter) -> bool {
+    fm.source_url.is_some() && fm.capture_type != CaptureType::Note
+}
+
+pub fn synced_content_hash(fm: &CaptureFrontmatter, body: &str) -> String {
+    let body = if is_link_capture(fm) {
+        String::new()
+    } else {
+        body.trim().replace("\r\n", "\n")
+    };
+    let text = [fm.title.trim(), fm.intent.trim(), body.as_str()].join("\0");
+    engram_crypto::blake3_hex(text.as_bytes())[..16].to_string()
+}
+
 pub fn normalize_group_path(raw: &str) -> Option<String> {
     let mut segments = Vec::new();
     for segment in raw
@@ -759,13 +797,7 @@ pub fn write_capture_with_status(
         .and_then(|ocr| merge_ocr_text(content, ocr_intent, ocr))
         .unwrap_or_else(|| content.to_string());
     let word_count = count_words(&body);
-    let summary = req
-        .summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| first_sentences(&collapse_whitespace(s), 2, 320))
-        .or_else(|| derive_summary(&body));
+    let summary = clean_summary(req.summary.as_deref()).or_else(|| derive_summary(&body));
 
     let mut frontmatter = CaptureFrontmatter {
         id: id.clone(),
@@ -794,7 +826,12 @@ pub fn write_capture_with_status(
             .and_then(normalize_media_category),
         links: Vec::new(),
         handoffs: Vec::new(),
+        key: req.key.clone(),
+        synced_hash: None,
     };
+    if frontmatter.key.is_some() {
+        frontmatter.synced_hash = Some(synced_content_hash(&frontmatter, &body));
+    }
     merge_links(
         &mut frontmatter.links,
         req.links
@@ -839,6 +876,12 @@ pub fn write_capture_with_status(
         body,
         rel_path,
     })
+}
+
+pub fn clean_summary(raw: Option<&str>) -> Option<String> {
+    raw.map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+        .map(|s| first_sentences(&s, 2, 320))
 }
 
 pub fn refresh_derived_metadata(item: &mut CaptureItem, previous_body: Option<&str>) {
@@ -1545,6 +1588,18 @@ mod tests {
             reason: None,
             source,
             weight,
+        }
+    }
+
+    #[test]
+    fn capture_keys_normalize_or_fail() {
+        assert_eq!(
+            normalize_capture_key(" About-Me/ Bot  Crew ").unwrap(),
+            "about-me/bot-crew"
+        );
+        assert_eq!(normalize_capture_key("people/José").unwrap(), "people/josé");
+        for bad in ["", " ", "/", "a//b", "../x", "a/.", "a:b", &"k".repeat(121)] {
+            assert!(normalize_capture_key(bad).is_err(), "{bad:?}");
         }
     }
 

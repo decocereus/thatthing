@@ -1,3 +1,4 @@
+use super::APP_EDITOR;
 use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
 use axum::{Json, extract::State, http::StatusCode};
 use engram_core::{
@@ -7,8 +8,6 @@ use engram_core::{
 };
 use engram_protocol::DaemonEventKind;
 use serde::{Deserialize, Serialize};
-
-const APP_EDITOR: &str = "That Thing app";
 
 #[derive(Deserialize)]
 pub(crate) struct PutProfileReq {

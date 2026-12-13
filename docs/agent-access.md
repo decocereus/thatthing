@@ -34,7 +34,7 @@ on this Mac. Once the file exists, the defaults are:
 | --------- | ------- | ------ |
 | `read`    | `true`  | `brain_search`, `brain_recall`, `brain_recent`, `brain_get`, `brain_related`, `brain_graph`, `brain_list_spaces`, `setup_status` |
 | `video`   | `true`  | `brain_video_transcript`, `brain_video_frames` (also needs `read`) |
-| `write`   | `false` | `brain_capture`, `brain_update`, `brain_link`, `brain_unlink`, `brain_space_create` |
+| `write`   | `false` | `brain_capture`, `brain_capture_batch`, `brain_update`, `brain_link`, `brain_unlink`, `brain_space_create` |
 | `delete`  | `false` | `brain_delete`, `brain_space_delete`, and `brain_update` with any `status` other than `active` |
 | `profile` | `read`  | `none`, `read` (`brain_profile_get`) or `write` (adds `brain_profile_update`) |
 | `spaces`  | `["*"]` | Space slugs the agent may see and change. `*` means all |
@@ -88,6 +88,29 @@ profile = "write"
 
 Changes apply to the next tool call. No restart is needed.
 
+## Notes an agent keeps up to date
+
+An agent can save a note with a `key`, such as `about-me/bots` or `people/ana`. Saving the same key again updates
+that note's title, intent and text instead of adding another note. It never moves the note, changes its group or
+pin, or removes your tags. If you edited the note since the agent's last save, the agent gets your text back and
+nothing changes until it sends `overwrite: true`. A note you archived stays archived.
+
+`brain_capture_batch` saves up to 50 notes and links, and the connections between them, in one call. If any item
+fails, nothing is saved. Sending the same batch twice adds nothing.
+
+Each edit keeps the text it replaced in `<vault>/.engram/history/captures/`. Agents with `write = true` can list
+earlier versions and read one through `brain_get`. Deleting a note for good also deletes its earlier versions.
+
+## Secrets
+
+The server refuses to save agent text that looks like it holds an API key, access token, password, private key, card
+number or bank account number, and says what it found without repeating it. An agent can pass
+`allow_sensitive: true` after you say you want to keep the text. The check looks for known patterns, so it can miss
+a secret. Captures you make in the app are not checked.
+
+There is no "private" flag on a note. To keep notes from an agent, put them in their own Space and leave that Space
+out of the agent's `spaces` list.
+
 ## What a Space allowlist covers
 
 When `spaces` is not `*`, the server checks every way a tool can reach a capture:
@@ -103,7 +126,7 @@ When `spaces` is not `*`, the server checks every way a tool can reach a capture
 - `brain_graph` refuses roots in other Spaces and removes their nodes, edges and anchors. Totals only count
   allowed Spaces.
 - `brain_list_spaces` lists only allowed Spaces and leaves out whole-brain counts.
-- `brain_capture` without a `space` saves into the first allowed Space in alphabetical order. A duplicate
+- `brain_capture` and `brain_capture_batch` without a `space` save into the first allowed Space in alphabetical order. A duplicate
   that lives in a hidden Space is reported without its details.
 - Creating or deleting Spaces needs an allowlist of `*`.
 - `tools/list` only shows the tools the profile may call.

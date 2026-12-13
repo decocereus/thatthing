@@ -23,6 +23,14 @@ pub fn profile_history_dir(paths: &VaultPaths) -> PathBuf {
     paths.local_state_dir.join("history").join("profile")
 }
 
+pub fn capture_history_dir(paths: &VaultPaths, id: &str) -> PathBuf {
+    paths
+        .local_state_dir
+        .join("history")
+        .join("captures")
+        .join(id)
+}
+
 /// Call while holding the document's write lock.
 pub fn record_version(dir: &Path, content: &str, replaced_by: &str) -> Result<()> {
     let (version, path) = loop {
