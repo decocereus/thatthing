@@ -786,6 +786,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-tunnel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "engram-core",
+ "reqwest",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
