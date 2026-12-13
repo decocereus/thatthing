@@ -174,6 +174,19 @@ final class EngramMacTests: XCTestCase {
         XCTAssertEqual(decisions.linkThreshold, 0.72, accuracy: 1e-6)
     }
 
+    func testFactDetailsReadAsOneLine() throws {
+        let decode = { (json: String) in
+            try JSONDecoder().decode(CaptureItemResponse.self, from: Data(#"{"frontmatter":\#(json)}"#.utf8)).frontmatter.fact
+        }
+        let full = try decode(#"{"id":"a","fact":{"source":"chat","confidence":"low","as_of":"2020-01-31"}}"#)
+        let label = try XCTUnwrap(full?.label)
+        XCTAssertTrue(label.hasPrefix("From chat · low confidence · as of "), label)
+        XCTAssertTrue(label.contains("31") && label.contains("2020"), label)
+        XCTAssertEqual(try decode(#"{"id":"a","fact":{"confidence":"high"}}"#)?.label, "High confidence")
+        XCTAssertNil(try decode(#"{"id":"a","fact":{"supersedes":"b"}}"#)?.label)
+        XCTAssertNil(try decode(#"{"id":"a"}"#))
+    }
+
     @MainActor
     func testCaptureModelReplacesStaleAutoContextAndPreservesUserDrafts() {
         let client = DaemonClient(baseURLString: "http://127.0.0.1:9")

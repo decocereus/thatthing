@@ -7,7 +7,7 @@ use crate::decisions::{
 use crate::enrich::{EnrichedContent, enrich_url};
 use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engram_core::{
     VaultPaths, capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
     extract_domain, extract_url_from_content, list_captures, load_capture_file, load_config,
@@ -18,7 +18,7 @@ use engram_core::{
 };
 use engram_protocol::{
     CaptureItem, CaptureLink, CaptureLinkInput, CapturePatchRequest, CaptureRequest, CaptureType,
-    EngramConfig, LinkSource, LinkTargetKind, LinksMode, SearchHit, SpaceDef,
+    EngramConfig, FactMeta, LinkSource, LinkTargetKind, LinksMode, SearchHit, SpaceDef,
 };
 use std::fmt;
 use std::time::Duration;
@@ -446,6 +446,7 @@ pub struct ValidatedCapturePatch {
     pub links: Option<Vec<CaptureLink>>,
     pub links_mode: LinksMode,
     pub key: Option<String>,
+    pub fact: Option<FactMeta>,
 }
 
 pub fn validate_capture_patch(
@@ -545,7 +546,15 @@ pub fn validate_capture_patch(
         }
     };
 
+    let fact = req
+        .fact
+        .as_ref()
+        .map(|f| check_fact(index, Some(source_id), f))
+        .transpose()
+        .map_err(|e| format!("{e:#}"))?;
+
     Ok(ValidatedCapturePatch {
+        fact,
         title,
         space: req
             .space
@@ -647,8 +656,34 @@ pub fn apply_capture_patch(
             &item.body,
         ));
     }
+    if let Some(fact) = &patch.fact {
+        item.frontmatter.fact = engram_core::merge_fact(item.frontmatter.fact.as_ref(), fact);
+    }
     let changed = before_fm != item.frontmatter || before_body != item.body;
     (changed, ocr_merged)
+}
+
+/// Cleans a fact's fields and turns `supersedes` into the full ID of a capture other than `own_id`.
+pub(crate) fn check_fact(
+    index: &BrainIndex,
+    own_id: Option<&str>,
+    fact: &FactMeta,
+) -> Result<FactMeta> {
+    let mut fact = engram_core::normalize_fact(fact)?;
+    if let Some(older) = fact.supersedes.as_deref().filter(|s| !s.is_empty()) {
+        let id = index
+            .resolve_id(older)?
+            .with_context(|| format!("supersedes names a capture that does not exist: {older}"))?;
+        if let Some(own_id) = own_id {
+            let replaces = |hit: &SearchHit| hit.fact.as_ref()?.supersedes.clone();
+            let hits = index.hits_by_ids(&[&id])?;
+            let loops = hits.first().and_then(replaces).as_deref() == Some(own_id);
+            anyhow::ensure!(id != own_id, "a capture cannot supersede itself");
+            anyhow::ensure!(!loops, "capture {id} already says it supersedes this one");
+        }
+        fact.supersedes = Some(id);
+    }
+    Ok(fact)
 }
 
 pub fn update_capture<F>(

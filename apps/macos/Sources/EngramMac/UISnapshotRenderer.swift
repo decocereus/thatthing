@@ -95,7 +95,7 @@ enum UISnapshotRenderer {
         let detail = try JSONDecoder().decode(
             CaptureItemResponse.self,
             from: Data(
-                #"{"frontmatter":{"id":"itinerary","type":"note","space":"travel","captured_at":"2026-05-17T10:00:00Z","title":"Kyoto itinerary","intent":"Take the first train to Arashiyama. Walk up to the temples before the crowds arrive."}}"#
+                #"{"frontmatter":{"id":"itinerary","type":"note","space":"travel","captured_at":"2026-05-17T10:00:00Z","title":"Kyoto itinerary","intent":"Take the first train to Arashiyama. Walk up to the temples before the crowds arrive.","fact":{"source":"chat","confidence":"medium","as_of":"2026-05-16"}}}"#
                     .utf8))
         app.selectedCaptureID = detail.frontmatter.id
         for compact in [false, true] {

@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod captures;
 pub mod config;
+pub mod facts;
 pub mod fs_util;
 pub mod history;
 pub mod keychain;
@@ -27,6 +28,7 @@ pub use config::{
     ConfigFileLock, VaultPaths, default_spaces, default_vault_dir, init_vault, load_config,
     load_or_init_config, lock_config, save_config,
 };
+pub use facts::{FACT_CONFIDENCE, fact_day, merge_fact, normalize_fact};
 pub use fs_util::{
     FileLock, SymlinkPolicy, atomic_write, collapse_whitespace, truncate_chars, validate_http_url,
 };

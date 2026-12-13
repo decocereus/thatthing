@@ -315,6 +315,27 @@ extension CaptureDescribing {
     }
 }
 
+/// Where an agent's saved fact came from and how far to trust it.
+struct CaptureFact: Decodable, Equatable {
+    @NonBlank var source: String?
+    @NonBlank var confidence: String?
+    @NonBlank var asOf: String?
+
+    enum CodingKeys: String, CodingKey {
+        case source, confidence
+        case asOf = "as_of"
+    }
+
+    var label: String? {
+        var parts: [String] = []
+        if let source { parts.append("From \(source)") }
+        if let confidence { parts.append("\(confidence) confidence") }
+        if let asOf { parts.append("as of \(When.day(asOf))") }
+        let line = parts.joined(separator: " · ")
+        return line.isEmpty ? nil : line.prefix(1).uppercased() + line.dropFirst()
+    }
+}
+
 struct SourceAnchor: Decodable, Equatable {
     let line: Int
     let endLine: Int
@@ -364,6 +385,7 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
     @LossyInt var agentReads: Int
     @NonBlank var lastAgent: String?
     @LossyOptional var lastHandoff: CaptureHandoff?
+    @Default<Defaults.False> var superseded: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, type, title, author, domain
@@ -385,6 +407,7 @@ struct SearchHit: Decodable, Identifiable, Equatable, CaptureDescribing {
         case agentReads = "agent_reads"
         case lastAgent = "last_agent"
         case lastHandoff = "last_handoff"
+        case superseded
     }
 }
 
@@ -412,6 +435,7 @@ struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
     @NonBlank var mediaCategory: String?
     @Default<Defaults.EmptyArray<CaptureLink>> var links: [CaptureLink]
     @Default<Defaults.EmptyArray<CaptureHandoff>> var handoffs: [CaptureHandoff]
+    @LossyOptional var fact: CaptureFact?
 
     enum CodingKeys: String, CodingKey {
         case id, type, title, author
@@ -427,7 +451,7 @@ struct CaptureFrontmatter: Decodable, Equatable, CaptureDescribing {
         case enrichmentStatus = "enrichment_status"
         case group
         case mediaCategory = "media_category"
-        case links, handoffs
+        case links, handoffs, fact
     }
 }
 

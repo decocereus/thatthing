@@ -66,6 +66,18 @@
     "inputSchema": { "type": "object", "properties": {} }
   },
   {
+    "name": "brain_review",
+    "description": "LIST saved facts that may need attention: notes another note replaces, low confidence, not confirmed for a long time, and pairs that may contradict each other. Covers notes saved with a key or with source, confidence or date details. Nothing is changed. Go through the list with the user, then fix notes with brain_capture, brain_update or brain_link.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": { "type": "string" },
+        "stale_after_days": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 180 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Most entries to return in each list." }
+      }
+    }
+  },
+  {
     "name": "brain_capture",
     "description": "SAVE something into the user's Second Brain (writes a Markdown file in their vault). Links are enriched automatically: YouTube gets title, duration, description and a timestamped transcript; X posts and Articles get full text and media; web pages get clean readable article text. Auto-routes to a Space and returns `space`, `confidence` and `runner_up_space` so you can confirm with the user. Skips links that are already saved unless allow_duplicate=true. Use #hashtags in intent to add tags. Text that looks like it holds an API key, password, card or bank number is refused.",
     "inputSchema": {
@@ -84,6 +96,10 @@
         "tags": { "type": "array", "items": { "type": "string" } },
         "key": { "type": "string", "maxLength": 120, "description": "Stable name for a note you will save again, such as 'about-me/bots', 'people/ana' or 'tools/zuko'. The first save creates the note; later saves with the same key update its title, intent and text in place, keep the old text, and leave the user's space, group and pin alone. Returns status='conflict' with the current text if someone edited the note in between." },
         "overwrite": { "type": "boolean", "default": false, "description": "With `key`: replace the note even though someone edited it since your last save. Only after merging their edit." },
+        "source": { "type": "string", "maxLength": 120, "description": "Where you learned this: 'chat', 'memory', or the tool it came from." },
+        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+        "as_of": { "type": "string", "format": "date", "description": "Day this was last known to be true (YYYY-MM-DD). Set to today when you change the text of a keyed note without it." },
+        "supersedes": { "type": "string", "description": "ID or key of an older capture this one replaces. The older one stays until it is archived." },
         "allow_duplicate": { "type": "boolean", "default": false },
         "allow_sensitive": { "type": "boolean", "default": false, "description": "Save text that looks like it holds a credential, card or bank number. Only when the user saw the warning and asked for it." }
       },
@@ -116,6 +132,10 @@
               "media_category": { "type": "string" },
               "type": { "type": "string", "enum": ["video", "tweet", "article", "link", "note", "screenshot"] },
               "tags": { "type": "array", "items": { "type": "string" } },
+              "source": { "type": "string", "maxLength": 120, "description": "Where you learned this: 'chat', 'memory', or the tool it came from." },
+              "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+              "as_of": { "type": "string", "format": "date", "description": "Day this was last known to be true (YYYY-MM-DD). Set to today when you change the text of a keyed note without it." },
+              "supersedes": { "type": "string", "description": "ID or key of an older capture this one replaces. The older one stays until it is archived." },
               "overwrite": { "type": "boolean", "default": false },
               "allow_duplicate": { "type": "boolean", "default": false }
             },
@@ -175,6 +195,10 @@
         },
         "links_mode": { "type": "string", "enum": ["replace", "merge"], "default": "replace" },
         "key": { "type": "string", "maxLength": 120, "description": "Give an existing note a stable key, so brain_capture with that key updates it from now on." },
+        "source": { "type": "string", "maxLength": 120, "description": "Where you learned this: 'chat', 'memory', or the tool it came from." },
+        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+        "as_of": { "type": "string", "format": "date", "description": "Day this was last known to be true (YYYY-MM-DD). Set to today when you change the text of a keyed note without it." },
+        "supersedes": { "type": "string", "description": "ID or key of an older capture this one replaces. The older one stays until it is archived." },
         "allow_sensitive": { "type": "boolean", "default": false, "description": "Save text that looks like it holds a credential, card or bank number. Only when the user saw the warning and asked for it." }
       },
       "required": ["id"]

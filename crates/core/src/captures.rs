@@ -1,4 +1,5 @@
 use crate::config::VaultPaths;
+use crate::facts::merge_fact;
 use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write, collapse_whitespace, truncate_chars};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -828,6 +829,7 @@ pub fn write_capture_with_status(
         handoffs: Vec::new(),
         key: req.key.clone(),
         synced_hash: None,
+        fact: req.fact.as_ref().and_then(|f| merge_fact(None, f)),
     };
     if frontmatter.key.is_some() {
         frontmatter.synced_hash = Some(synced_content_hash(&frontmatter, &body));

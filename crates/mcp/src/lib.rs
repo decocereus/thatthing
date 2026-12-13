@@ -2,6 +2,7 @@ pub mod audit;
 pub mod policy;
 #[cfg(test)]
 mod policy_tests;
+mod review;
 mod save;
 pub mod video;
 mod video_asr;
@@ -18,8 +19,8 @@ use engram_index::{
     resolve_link_target,
 };
 use engram_protocol::{
-    BrainGraph, CaptureLink, CaptureLinkInput, CapturePatchRequest, LinkSource, LinkTargetKind,
-    LinksMode, SearchHit,
+    BrainGraph, CaptureLink, CaptureLinkInput, CapturePatchRequest, FactMeta, LinkSource,
+    LinkTargetKind, LinksMode, SearchHit,
 };
 use policy::{EffectivePolicy, SpaceScope, ToolClass, deny};
 use serde::{Deserialize, Serialize};
@@ -632,6 +633,7 @@ impl McpServer {
                 }
                 item.frontmatter.links =
                     visible_links(&store, &scope, std::mem::take(&mut item.frontmatter.links))?;
+                item.frontmatter.fact = visible_fact(&store, &scope, item.frontmatter.fact.take())?;
                 let fm = &item.frontmatter;
                 let agent = self.agent();
                 match store.write(|idx| idx.record_access(&fm.id, true, Some(&agent))) {
@@ -682,13 +684,19 @@ impl McpServer {
                     "type_counts": idx.type_counts()?
                 }))
             }),
+            "brain_review" => {
+                let engine = self.semantic(&store, &cfg).await;
+                review::review(&store, &args, policy, engine.as_deref(), touched)
+            }
             "brain_capture" => self.save_one(&store, &cfg, &args, policy, touched).await,
             "brain_capture_batch" => self.save_many(&store, &cfg, &args, policy, touched).await,
             "brain_update" => {
                 save::refuse_sensitive(&args)?;
                 let id = req_arg(&args, "id")?;
-                let patch: CapturePatchRequest = serde_json::from_value(args)
+                let fact = save::parse_fact(&store, &args, policy)?;
+                let mut patch: CapturePatchRequest = serde_json::from_value(args)
                     .map_err(|e| anyhow::anyhow!("invalid update arguments: {e}"))?;
+                patch.fact = fact;
                 guard_patch(&store, policy, &cfg, &id, &patch)?;
                 let outcome = store
                     .patch_capture(&id, &patch, LinkSource::Agent, &self.agent())
@@ -702,7 +710,8 @@ impl McpServer {
                     "updated": true, "id": fm.id, "key": fm.key, "title": fm.title, "type": fm.capture_type.as_str(),
                     "space": fm.space, "intent": fm.intent, "tags": fm.tags, "status": fm.status,
                     "pinned": fm.pinned, "word_count": fm.word_count, "group": fm.group,
-                    "media_category": fm.media_category, "links": visible_links(&store, &scope, fm.links.clone())?
+                    "media_category": fm.media_category, "fact": visible_fact(&store, &scope, fm.fact.clone())?,
+                    "links": visible_links(&store, &scope, fm.links.clone())?
                 }))
             }
             "brain_related" => {
@@ -1248,6 +1257,24 @@ fn scoped_capture_space(
     Ok(Some(space))
 }
 
+/// Drops `supersedes` when it names a capture the agent may not see.
+fn visible_fact(
+    store: &VaultStore,
+    scope: &SpaceScope,
+    fact: Option<FactMeta>,
+) -> Result<Option<FactMeta>> {
+    let Some(mut fact) = fact else {
+        return Ok(None);
+    };
+    if let Some(older) = fact.supersedes.as_deref().filter(|_| !scope.is_all()) {
+        let hits = store.read(|idx| idx.hits_by_ids(&[older]))?;
+        if !hits.first().is_some_and(|h| scope.allows(&h.space)) {
+            fact.supersedes = None;
+        }
+    }
+    Ok(Some(fact))
+}
+
 fn guard_patch(
     store: &VaultStore,
     policy: &EffectivePolicy,
@@ -1444,6 +1471,17 @@ fn card(h: &SearchHit) -> Value {
     put("link_count", json!(h.link_count));
     put("source_anchor", json!(h.source_anchor));
     put("key", json!(h.key));
+    if let Some(fact) = &h.fact {
+        // `supersedes` can name a capture in a hidden space. brain_get shows it when the agent may see it.
+        let mut fact = fact.clone();
+        fact.supersedes = None;
+        if fact != FactMeta::default() {
+            put("fact", json!(fact));
+        }
+    }
+    if h.superseded {
+        put("superseded", json!(true));
+    }
     if h.pinned {
         obj.insert("pinned".into(), json!(true));
     }
@@ -2451,5 +2489,80 @@ mod tests {
             let (err, out) = call(&server, 1, tool, args).await;
             assert!(!err, "{tool}: {out}");
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_facts_carry_details_and_review_lists_what_to_check() {
+        let tmp = TempDir::new().unwrap();
+        let server = McpServer::new(tmp.path().to_path_buf()).offline(true);
+        let ok = async |tool: &str, args: Value| -> Value {
+            let (err, out) = call(&server, 1, tool, args).await;
+            assert!(!err, "{tool}: {out}");
+            serde_json::from_str(&out).unwrap()
+        };
+        let fails = async |tool: &str, args: Value| call(&server, 1, tool, args).await.0;
+
+        let old = ok("brain_capture", json!({
+            "key": "about-me/job", "title": "Job", "content": "Works at Acme", "intent": "work context",
+            "source": "chat", "confidence": "low", "as_of": "2020-01-31"
+        })).await;
+        let first = ok("brain_review", json!({})).await;
+        assert_eq!(first["reviewed"], 1);
+        assert_eq!(first["stale"][0]["id"], old["id"]);
+        assert_eq!(first["low_confidence"][0]["fact"]["source"], "chat");
+        assert_eq!(first["checked_overlaps"], false);
+
+        let new = ok(
+            "brain_capture",
+            json!({"content": "Works at Beta", "intent": "work context"}),
+        )
+        .await;
+        let updated = ok(
+            "brain_update",
+            json!({"id": new["id"], "supersedes": "about-me/job"}),
+        )
+        .await;
+        assert_eq!(updated["fact"]["supersedes"], old["id"]);
+        let second = ok("brain_review", json!({})).await;
+        assert_eq!(second["superseded"][0]["id"], old["id"]);
+        assert_eq!(second["superseded"][0]["superseded_by"], new["id"]);
+        assert_eq!(second["totals"]["stale"], 0);
+        let hits = ok("brain_search", json!({"query": "Acme"})).await;
+        assert!(hits.to_string().contains("\"superseded\":true"), "{hits}");
+
+        // Archiving the old note settles it, and an empty string takes a detail back.
+        ok(
+            "brain_update",
+            json!({"id": old["id"], "status": "archived"}),
+        )
+        .await;
+        assert_eq!(
+            ok("brain_review", json!({})).await["totals"]["superseded"],
+            0
+        );
+        let cleared = ok("brain_update", json!({"id": new["id"], "supersedes": ""})).await;
+        assert!(cleared["fact"].is_null());
+
+        assert!(
+            fails(
+                "brain_update",
+                json!({"id": new["id"], "supersedes": new["id"]})
+            )
+            .await
+        );
+        assert!(
+            fails(
+                "brain_update",
+                json!({"id": new["id"], "confidence": "certain"})
+            )
+            .await
+        );
+        assert!(
+            fails(
+                "brain_capture",
+                json!({"content": "x", "intent": "y", "as_of": "soon"})
+            )
+            .await
+        );
     }
 }

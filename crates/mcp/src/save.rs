@@ -6,7 +6,7 @@ use engram_index::{
     BatchOutcome, LinkEnd, MAX_BATCH_ITEMS, SaveItem, SaveLink, SaveStatus, SavedItem, Saver,
     VaultStore,
 };
-use engram_protocol::{CaptureRequest, CaptureType, EngramConfig, LinkTargetKind};
+use engram_protocol::{CaptureRequest, CaptureType, EngramConfig, FactMeta, LinkTargetKind};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ const BATCH_EMBED_BUDGET: Duration = Duration::from_secs(10);
 
 /// Every argument that ends up as text in the vault or the profile.
 const TEXT_ARGS: &[&str] = &[
-    "content", "intent", "title", "url", "author", "summary", "body", "ocr_text", "entry",
+    "content", "intent", "title", "url", "author", "summary", "body", "ocr_text", "entry", "source",
 ];
 
 /// The agent can repeat the call with `allow_sensitive`, so the refusal says when that is right.
@@ -57,7 +57,7 @@ impl McpServer {
         touched: &mut Vec<String>,
     ) -> Result<String> {
         refuse_sensitive(args)?;
-        let item = self.parse_item(args, policy, cfg)?;
+        let item = self.parse_item(store, args, policy, cfg)?;
         let mut out = self
             .save_all(store, cfg, vec![item], vec![], policy, touched)
             .await?;
@@ -113,7 +113,7 @@ impl McpServer {
             .iter()
             .enumerate()
             .map(|(n, raw)| {
-                self.parse_item(raw, policy, cfg)
+                self.parse_item(store, raw, policy, cfg)
                     .with_context(|| format!("item {n} is not valid"))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -207,6 +207,7 @@ impl McpServer {
 
     fn parse_item(
         &self,
+        store: &VaultStore,
         args: &Value,
         policy: &EffectivePolicy,
         cfg: &EngramConfig,
@@ -238,12 +239,36 @@ impl McpServer {
                 key: arg_str(args, "key")
                     .map(|k| normalize_capture_key(&k))
                     .transpose()?,
+                fact: parse_fact(store, args, policy)?,
                 ..Default::default()
             },
             allow_duplicate: flag(args, "allow_duplicate"),
             overwrite: flag(args, "overwrite"),
         })
     }
+}
+
+/// Reads `source`, `confidence`, `as_of` and `supersedes`. A capture the agent may not see can't be superseded.
+pub(crate) fn parse_fact(
+    store: &VaultStore,
+    args: &Value,
+    policy: &EffectivePolicy,
+) -> Result<Option<FactMeta>> {
+    let field = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
+    let mut fact = FactMeta {
+        source: field("source"),
+        confidence: field("confidence"),
+        as_of: field("as_of"),
+        supersedes: field("supersedes"),
+    };
+    if let Some(older) = fact.supersedes.as_deref().filter(|s| !s.trim().is_empty()) {
+        let id = store
+            .resolve_id(older)?
+            .with_context(|| format!("supersedes names a capture that does not exist: {older}"))?;
+        crate::require_capture_space(store, policy, &id)?;
+        fact.supersedes = Some(id);
+    }
+    Ok((fact != FactMeta::default()).then_some(fact))
 }
 
 fn parse_link(raw: &Value, items: &[SaveItem]) -> Result<SaveLink> {

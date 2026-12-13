@@ -177,7 +177,9 @@ private struct LibraryRow: View {
     }
 
     private var subtitle: String {
-        [app.spaceName(hit.space), ItemText.subtitle(hit), When.short(hit.capturedAt)].filter { !$0.isEmpty }.joined(separator: " · ")
+        [app.spaceName(hit.space), ItemText.subtitle(hit), When.short(hit.capturedAt), hit.superseded ? "Replaced" : ""].filter {
+            !$0.isEmpty
+        }.joined(separator: " · ")
     }
 }
 

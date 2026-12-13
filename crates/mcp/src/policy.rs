@@ -260,7 +260,7 @@ impl ToolClass {
 pub fn classify(tool: &str) -> ToolClass {
     match tool {
         "brain_search" | "brain_recall" | "brain_recent" | "brain_get" | "brain_related"
-        | "brain_graph" | "brain_list_spaces" | "setup_status" => ToolClass::Read,
+        | "brain_graph" | "brain_review" | "brain_list_spaces" | "setup_status" => ToolClass::Read,
         "brain_video_transcript" | "brain_video_frames" => ToolClass::Video,
         "brain_capture"
         | "brain_capture_batch"

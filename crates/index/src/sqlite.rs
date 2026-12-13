@@ -100,7 +100,7 @@ impl Default for CaptureFilter {
 }
 
 impl CaptureFilter {
-    fn sql(&self, binds: &mut Vec<SqlValue>) -> String {
+    pub(crate) fn sql(&self, binds: &mut Vec<SqlValue>) -> String {
         let mut sql = String::new();
         if !self.include_archived {
             sql.push_str(" AND c.status != 'archived'");
@@ -241,10 +241,11 @@ const HIT_COLUMNS: &str = "c.id, c.capture_type, c.title, c.author, c.space, c.i
      c.group_path, c.media_category, \
      (SELECT COUNT(*) FROM capture_links l WHERE l.source_id = c.id AND (l.target_kind != 'capture' OR EXISTS (SELECT 1 FROM captures t WHERE t.id = l.target_id AND t.status != 'archived'))) \
        + (SELECT COUNT(*) FROM capture_links l WHERE l.target_id = c.id AND l.target_kind = 'capture' AND EXISTS (SELECT 1 FROM captures s WHERE s.id = l.source_id AND s.status != 'archived')), \
-     a.access_count, a.agent_reads, a.last_agent, c.handoffs_json, c.capture_key";
+     a.access_count, a.agent_reads, a.last_agent, c.handoffs_json, c.capture_key, c.fact_json, \
+     EXISTS (SELECT 1 FROM captures n WHERE n.supersedes = c.id AND n.status != 'archived')";
 const HIT_FROM: &str = "captures c LEFT JOIN capture_activity a ON a.capture_id = c.id";
-const EXTRA_COL: usize = 28;
-const SCHEMA_VERSION: i64 = 3;
+const EXTRA_COL: usize = 30;
+const SCHEMA_VERSION: i64 = 4;
 const FTS_CANDIDATES: usize = 200;
 const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
@@ -441,6 +442,8 @@ impl BrainIndex {
             ("links_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("handoffs_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("capture_key", "TEXT"),
+            ("fact_json", "TEXT"),
+            ("supersedes", "TEXT"),
         ] {
             if !existing.contains(col) {
                 self.conn
@@ -455,6 +458,7 @@ impl BrainIndex {
              CREATE INDEX IF NOT EXISTS idx_captures_pinned_captured ON captures(pinned DESC, captured_at DESC);
              CREATE INDEX IF NOT EXISTS idx_captures_group_path ON captures(group_path);
              CREATE INDEX IF NOT EXISTS idx_captures_capture_key ON captures(capture_key);
+             CREATE INDEX IF NOT EXISTS idx_captures_supersedes ON captures(supersedes);
              CREATE INDEX IF NOT EXISTS idx_captures_media_category ON captures(media_category);
              CREATE INDEX IF NOT EXISTS idx_capture_activity_last_accessed ON capture_activity(last_accessed_at DESC);",
         )?;
@@ -609,9 +613,9 @@ impl BrainIndex {
                     captured_at, space, intent, tags_json, confidence, status, rel_path, body,
                     domain, thumbnail_url, duration_secs, word_count, summary, pinned, normalized_url,
                     enrichment_status, embed_hash, group_path, media_category, links_json, handoffs_json,
-                    capture_key
+                    capture_key, fact_json, supersedes
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, '[]', ?26, ?27)
+                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, '[]', ?26, ?27, ?28, ?29)
                 ON CONFLICT(id) DO UPDATE SET
                     capture_type = excluded.capture_type,
                     title = excluded.title,
@@ -638,7 +642,9 @@ impl BrainIndex {
                     group_path = excluded.group_path,
                     media_category = excluded.media_category,
                     handoffs_json = excluded.handoffs_json,
-                    capture_key = excluded.capture_key
+                    capture_key = excluded.capture_key,
+                    fact_json = excluded.fact_json,
+                    supersedes = excluded.supersedes
                 RETURNING rowid
                 "#,
             )?
@@ -671,6 +677,8 @@ impl BrainIndex {
                     media_category,
                     handoffs_json,
                     fm.key,
+                    fm.fact.as_ref().map(serde_json::to_string).transpose()?,
+                    fm.fact.as_ref().and_then(|f| f.supersedes.as_deref()),
                 ],
                 |r| r.get(0),
             )?;
@@ -1403,7 +1411,11 @@ impl BrainIndex {
         Ok(out)
     }
 
-    fn current_embedding(&self, capture_id: &str, model: &str) -> Result<Option<Vec<f32>>> {
+    pub(crate) fn current_embedding(
+        &self,
+        capture_id: &str,
+        model: &str,
+    ) -> Result<Option<Vec<f32>>> {
         let row: Option<(i64, Vec<u8>)> = self
             .conn
             .query_row(
@@ -2069,6 +2081,10 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
                 .and_then(|mut v| v.pop()),
             source_anchor: None,
             key: r.get(27)?,
+            fact: r
+                .get::<_, Option<String>>(28)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
+            superseded: r.get(29)?,
         },
         body,
         fts_score,
