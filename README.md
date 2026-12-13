@@ -1,26 +1,25 @@
-# Engram
+# That Thing
 
-**Local-First Capture & Second Brain for Every AI Agent.**
+[thatthing.app](https://thatthing.app) · [Remote MCP](#remote-mcp-on-macos)
 
-Save anything worth remembering — YouTube videos, X threads & Articles, paywalled essays, screenshots, highlights, and notes — tagged with a 1-line **intent** (*"show me when I ask for video editing inspiration"*). Everything lives as plain Markdown files in your own folder (`~/Engram`) and is instantly recallable by **every AI agent you use** via MCP.
+The Mac app is **That Thing.app**. The CLI is `thing`, and new MCP configurations use `thatthing`. Existing vaults stay in `~/Engram` so upgrades keep the same files, sync keys, and preferences. Existing `engram` MCP entries are recognized until reconnection.
 
-## Highlights
+Save a reference once, along with the reason you want it. Find it again on your Mac or through any connected MCP client. The vault consists of local Markdown files and attachments. That Thing builds its search index from those files.
 
-- **Native macOS App (`apps/macos/`) — Zero Browser Extension Needed:**
-  - **`⌥⌘E` Quick Capture HUD:** Floating glass panel that grabs your active browser tab, selected highlight (with a **Highlight vs. Full Page** toggle), clipboard image, or interactive region screenshot, plus drag-and-drop (links, text, images), live metadata & duplicate detection, and inline `#hashtags`.
-  - **Zero-Extension Deep Page Extraction:** Reads live logged-in/paywalled articles (Substack, Medium, Notion, internal docs), X threads & X Articles, and YouTube playback timestamps (`?t=<secs>`) directly from your active browser or Electron app via two-tier native extraction (AppleScript active-tab JS when enabled + universal macOS Accessibility `AXWebArea` fallback).
-  - **`⌥⌘K` Instant Recall HUD:** Keyboard-driven hybrid search across your entire Second Brain from any app — open the source, jump to the full reader, or copy clean agent-ready Markdown (`⌘C`).
-  - **3-Column Reader & Inspector:** Filter by Space, type, pin, or archive; edit titles, intents, tags, spaces, and Markdown bodies inline; re-enrich captures on demand; click YouTube transcript timestamps; and connect agents in one click.
-- **Deep Enrichment & Hybrid Local Search:**
-  - Automatically enriches YouTube links (title, duration, channel, timestamped transcripts), X posts & Articles, and web pages (clean Readability Markdown).
-  - Auto-routes captures into Spaces using offline local rules (or optional **Decisions API** providers like Gemini Decisions, Jev, or a custom endpoint) and indexes everything in SQLite FTS5 with typo-tolerant fuzzy recall, concept expansion, and pin boosting. External edits in Obsidian or any text editor sync into the index live.
-- **1-Click MCP Connection for Every Agent:**
-  - Run `engram connect all` (or click **Connect All Detected** in the Mac app) to wire Engram's fast stdio MCP server into **Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, and Antigravity**.
-  - Exposes `brain_search`, `brain_recent`, `brain_get`, `brain_list_spaces`, `brain_capture`, `brain_update`, `brain_delete`, and `setup_status`.
-  - Also serves **Streamable HTTP MCP** at `http://127.0.0.1:47821/mcp` (optional bearer token via `engram mcp-token`) for remote/tunneled MCP clients.
-- **Plain Markdown Vault + Optional Day-1 E2EE Sync:**
-  - Captures are standard YAML-frontmatter Markdown files under `~/Engram/captures/` with local attachments under `~/Engram/attachments/`.
-  - Optional end-to-end encrypted cross-device sync (Argon2id + XChaCha20-Poly1305) across macOS and Linux via `engram-server` (local SQLite/blobs by default, or **Neon Postgres + Cloudflare R2**).
+## Start with a selection
+
+1. Press **⌥ Space** to save the active page, selection or a note. Add a few words about when you want to find it. Paste clipboard content explicitly with **⌘V**.
+2. Select a passage and press **⌥K**. A small panel shows the saved page, your reason for saving it and related saves. Save a highlight or ask about it in place. If the app cannot read your selection, paste it into the panel. **⌥⌘K** opens the main Ask window. Remap any of the three shortcuts in Settings → Capture.
+3. Read a matched passage, open a timestamped YouTube link, or check specific saves before submitting a question to your configured agent. Linked saves are optional. Follow-ups include up to three earlier completed turns and reuse the previous sources by default. Start a new question to clear that context.
+
+## What's included
+
+- **Agent recall.** Connect a client in Settings → Agents. Ask it to use `brain_recall` with a short task description and an optional project name. The project affects ranking. Use a Space filter to limit results.
+- **Permissions.** Settings → Agents → Manage controls MCP access and shows recent reads. Existing connections keep full access until you save a policy. Reconnect older clients to give them named profiles. HTTP clients use the default profile. [Permission model and CLI](docs/agent-access.md).
+- **iPhone capture.** The app and share extension queue links, text and images offline. For optional transfer, choose the same private Files folder on iPhone and in Settings → Sync and devices → iPhone imports on Mac. The files are plain JSON and remain in that folder. This route is separate from encrypted vault sync. [Build and signing guide](apps/ios/README.md).
+- **Vault recovery.** Run `thing reindex` to report unreadable, malformed or duplicate files. That Thing keeps the previous index entry for unreadable paths. Repair the reported file and reindex to refresh it. Files you deliberately remove leave the index.
+- **Retrieval quality.** [Run the labeled evaluation and scale benchmark](evals/retrieval/README.md). The Vault pane counts distinct saves opened in the last seven days at least a week after capture, including agent reads. This local count measures opens, not whether a result was useful.
+- **Data sharing.** Asking an agent sends the question, bounded conversation history and retrieved excerpts to the chosen agent. External enrichment and classification providers have their own data flows. Optional encrypted vault sync is described below.
 
 ## Monorepo Layout
 
@@ -33,10 +32,14 @@ engram/
 │   ├── index/       # SQLite FTS5 + fuzzy hybrid search, URL enrichers, Space classifier
 │   ├── sync/        # E2EE delta sync engine + conflict-copy preservation
 │   ├── mcp/         # Fast JSON-RPC 2.0 MCP server (stdio + Streamable HTTP)
+│   ├── tunnel/      # Authenticated remote MCP listener and Cloudflare connector supervisor
 │   ├── server/      # Axum sync server (local SQLite/blobs OR Neon Postgres + Cloudflare R2)
-│   └── cli/         # Single `engram` binary (CLI + MCP server + local HTTP daemon)
+│   ├── daemon/      # HTTP routes, shared state and file watching
+│   ├── agent-bridge/ # Ask and handoff drivers
+│   └── cli/         # Packaged as the thing CLI
 ├── apps/
-│   ├── macos/       # Native SwiftUI + AppKit app (⌥⌘E Capture HUD, ⌥⌘K Recall HUD, Reader)
+│   ├── macos/       # Native SwiftUI + AppKit app (⌥ Space Capture HUD, ⌥K Recall HUD, Reader)
+│   ├── ios/         # Capture companion, share extension and shared file format
 │   └── web/         # Marketing website (static Astro)
 └── scripts/
     └── build-macos-app.sh
@@ -48,12 +51,12 @@ engram/
 
 ```bash
 # Run all unit + live daemon E2E tests
-cargo test --workspace --all-targets
+./scripts/check.sh --rust
 
 # Initialize your vault (defaults to ~/Engram)
 cargo run -p engram-cli -- init
 
-# Connect Engram MCP to every detected AI app on your Mac
+# Connect That Thing MCP to every detected AI app on your Mac
 cargo run -p engram-cli -- connect all
 ```
 
@@ -61,35 +64,54 @@ cargo run -p engram-cli -- connect all
 
 ```bash
 # Build the native SwiftUI app directly (uses Xcode's Swift toolchain)
-cd apps/macos && xcrun swift build
+(cd apps/macos && xcrun swift build)
 
-# Or build the self-contained Engram.app bundle (bundles the release `engram` daemon binary)
+# Install cloudflared on the build machine so the signed app can bundle it and its license.
+brew install cloudflared
 ./scripts/build-macos-app.sh
-open apps/macos/Engram.app
+open "apps/macos/That Thing.app"
 ```
+
+### Remote MCP on macOS
+
+The packaged app includes the That Thing tunnel helper and Cloudflare connector. Remote access starts off. To connect an agent running on another machine, open **Settings → Agents → Remote MCP**.
+
+1. Create a dedicated Cloudflare Tunnel with a published application on a hostname you control. Set the path to `^/mcp$` and the service to `http://127.0.0.1:53648`. Leave the original Host header intact. Keep all other paths closed.
+2. In **Set up**, enter the hostname and the Cloudflare tunnel token. That Thing creates a separate bearer token for MCP clients. Keep the connector token private to this Mac.
+3. Review **MCP permissions → Default** before sharing access. Without a policy, clients have full access. Use **Copy URL** and **Copy token** for a remote client, or **Copy config** for a client that accepts MCP JSON. Both the token and the copied configuration are secret.
+
+The login job runs the helper inside the app bundle. The Mac must be awake and its local daemon running. The connection status reports Cloudflare connectivity. Toggle off to stop the listener and connector and remove the login job. Toggle back on after moving the app. **Rotate token** invalidates the previous token for subsequent requests.
+
+The helper accepts only authenticated GET, POST and DELETE requests to `/mcp`. It forwards them to the default loopback daemon without sending the remote secret. If the local daemon has its own token from `thing mcp-token`, the helper reads it from the vault config and sends it. A token set only through `ENGRAM_MCP_TOKEN` is not visible to the helper, so those requests fail with a 502. The remote token and connector credentials are private files under `~/Library/Application Support/ThatThing/tunnel`, outside the synced vault.
 
 ### 3. CLI Usage
 
+The bundled CLI is at `/Applications/That Thing.app/Contents/Resources/thing`. Add its directory to your shell path for the commands below.
+
+```sh
+export PATH="/Applications/That Thing.app/Contents/Resources:$PATH"
+```
+
 ```bash
 # Capture a URL or note with intent
-engram capture "https://youtube.com/watch?v=demo" \
+thing capture "https://youtube.com/watch?v=demo" \
   --intent "save this video for pacing & editing inspiration #video"
 
 # Hybrid search (tolerates typos; filter by --space, --type, --pinned)
-engram search "editing inspiraton"
+thing search "editing inspiraton"
 
 # Read a full capture or inspect Spaces & status
-engram get <id>
-engram spaces
-engram status
+thing get <id>
+thing spaces
+thing status
 
 # Inspect connected AI harnesses and connect one or all
-engram scan
-engram connect all
+thing scan
+thing connect all
 
-# Streamable HTTP MCP endpoint (runs automatically with `engram daemon` at /mcp)
-# Generate a bearer token before exposing via Tailscale Funnel or ngrok:
-engram mcp-token
+# Streamable HTTP MCP endpoint (runs automatically with `thing daemon` at /mcp)
+# Set a token on the daemon itself for a separately managed HTTP setup:
+thing mcp-token
 ```
 
 ## Optional: Decisions API (routing, groups, image types, links)
@@ -115,8 +137,8 @@ link_threshold = 0.72
 cargo run -p engram-server
 
 # Register this device & run a sync cycle (passphrase never leaves your device)
-engram login --server http://127.0.0.1:47890
-engram sync --passphrase "your-secret-passphrase"
+thing login --server http://127.0.0.1:47890
+thing sync --passphrase "your-secret-passphrase"
 ```
 
 For production sync on **Neon Postgres + Cloudflare R2**, set these environment variables when running `engram-server`:
