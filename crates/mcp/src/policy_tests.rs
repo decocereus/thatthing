@@ -302,7 +302,20 @@ async fn write_delete_and_profile_are_separate_switches() {
     .await;
     denied(&writer, "brain_delete", json!({"id": a})).await;
     denied(&writer, "brain_profile_update", json!({"content": "# Me"})).await;
-    ok(&writer, "brain_profile_get", json!({})).await;
+    let profile = ok(&writer, "brain_profile_get", json!({})).await;
+    assert_eq!(profile["can_update"], false);
+    assert!(
+        profile["update_note"]
+            .as_str()
+            .unwrap()
+            .contains("`writer`")
+    );
+    denied(
+        &writer,
+        "brain_profile_get",
+        json!({"include_history": true}),
+    )
+    .await;
 
     let janitor = v.profiled("janitor");
     denied(

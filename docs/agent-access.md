@@ -45,6 +45,15 @@ in the table above, not the value from `[default]`.
 Any tool the policy doesn't name is refused once the file exists. If the file can't be parsed, every
 tool call is refused until it is fixed.
 
+## Profile changes
+
+`brain_profile_get` returns `can_update`, so an agent knows whether it may call `brain_profile_update` before it
+starts an interview or export. Each change keeps the text it replaced, with the time and the agent that made it, in
+`<vault>/.engram/history/profile/`. The newest 50 versions are kept on this Mac and never sync.
+
+Only agents with `profile = "write"` can list, read or restore earlier versions, because a version may hold text
+you removed on purpose.
+
 ## Examples
 
 ```sh

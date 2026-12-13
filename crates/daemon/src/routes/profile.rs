@@ -1,12 +1,14 @@
 use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
 use axum::{Json, extract::State, http::StatusCode};
 use engram_core::{
-    DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, PROFILE_INTERVIEW_PROMPT_V1,
-    PROFILE_INTERVIEW_VERSION, ProfileSnapshot, ProfileWriteOutcome, load_profile,
-    save_profile_checked,
+    DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, PROFILE_EXPORT_PROMPT_V1,
+    PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, PROFILE_INTERVIEW_VERSION, ProfileEdit,
+    ProfileSnapshot, ProfileWriteOutcome, edit_profile, load_profile,
 };
 use engram_protocol::DaemonEventKind;
 use serde::{Deserialize, Serialize};
+
+const APP_EDITOR: &str = "That Thing app";
 
 #[derive(Deserialize)]
 pub(crate) struct PutProfileReq {
@@ -27,6 +29,8 @@ pub(crate) struct ProfilePayload {
     word_count: usize,
     interview_prompt_version: String,
     interview_prompt: &'static str,
+    export_prompt_version: &'static str,
+    export_prompt: &'static str,
     harness_snippet: &'static str,
     template: &'static str,
     load_error: Option<String>,
@@ -42,6 +46,8 @@ fn profile_payload(snap: ProfileSnapshot, load_error: Option<String>) -> Profile
         word_count: snap.word_count,
         interview_prompt_version: snap.interview_prompt_version,
         interview_prompt: PROFILE_INTERVIEW_PROMPT_V1,
+        export_prompt_version: PROFILE_EXPORT_VERSION,
+        export_prompt: PROFILE_EXPORT_PROMPT_V1,
         harness_snippet: HARNESS_PROFILE_SNIPPET,
         template: DEFAULT_PROFILE_TEMPLATE,
         load_error,
@@ -80,7 +86,12 @@ pub(crate) async fn api_put_profile(
         let expected = req
             .check_expected
             .then_some(req.expected_updated_at.as_deref());
-        save_profile_checked(&paths, &req.content, expected)
+        edit_profile(
+            &paths,
+            &ProfileEdit::Replace(req.content),
+            APP_EDITOR,
+            expected,
+        )
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
