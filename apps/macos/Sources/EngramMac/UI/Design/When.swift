@@ -42,6 +42,15 @@ enum When {
         return cal.isDate(date, equalTo: now, toGranularity: .year) ? dayMonth.string(from: date) : dayMonthYear.string(from: date)
     }
 
+    /// A calendar day such as `2026-11-30`, which has no time or time zone.
+    static func day(_ raw: String) -> String {
+        let parts = raw.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3,
+            let date = Calendar.current.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        else { return raw }
+        return dayMonthYear.string(from: date)
+    }
+
     static func long(_ raw: String, now: Date = Date()) -> String {
         guard let date = Format.date(raw) else { return raw }
         let cal = Calendar.current

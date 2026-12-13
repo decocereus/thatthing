@@ -9,6 +9,7 @@ mod hybrid;
 mod passage;
 pub mod pipeline;
 pub mod pool;
+mod review;
 pub mod sqlite;
 pub mod vault_store;
 
@@ -53,5 +54,6 @@ pub use pipeline::{
     update_loaded_capture, validate_capture_patch,
 };
 pub use pool::{BrainPool, BrainReadGuard, BrainWriteGuard};
+pub use review::{FactReview, Overlap, OverlapReason, ReviewOptions};
 pub use sqlite::{BrainIndex, CaptureFilter, PendingEmbedding, ReindexReport, SemanticQuery};
 pub use vault_store::{PatchError, PatchOutcome, SyncIndexDelta, VaultStore};

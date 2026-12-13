@@ -483,6 +483,7 @@ pub(crate) mod tests {
                 handoffs: vec![],
                 key: None,
                 synced_hash: None,
+                fact: None,
             },
             body: body.into(),
             rel_path: format!("captures/{id}.md"),

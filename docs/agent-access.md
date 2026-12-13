@@ -32,7 +32,7 @@ on this Mac. Once the file exists, the defaults are:
 
 | Setting   | Default | Covers |
 | --------- | ------- | ------ |
-| `read`    | `true`  | `brain_search`, `brain_recall`, `brain_recent`, `brain_get`, `brain_related`, `brain_graph`, `brain_list_spaces`, `setup_status` |
+| `read`    | `true`  | `brain_search`, `brain_recall`, `brain_recent`, `brain_get`, `brain_related`, `brain_graph`, `brain_review`, `brain_list_spaces`, `setup_status` |
 | `video`   | `true`  | `brain_video_transcript`, `brain_video_frames` (also needs `read`) |
 | `write`   | `false` | `brain_capture`, `brain_capture_batch`, `brain_update`, `brain_link`, `brain_unlink`, `brain_space_create` |
 | `delete`  | `false` | `brain_delete`, `brain_space_delete`, and `brain_update` with any `status` other than `active` |
@@ -100,6 +100,17 @@ fails, nothing is saved. Sending the same batch twice adds nothing.
 
 Each edit keeps the text it replaced in `<vault>/.engram/history/captures/`. Agents with `write = true` can list
 earlier versions and read one through `brain_get`. Deleting a note for good also deletes its earlier versions.
+
+## Facts and review
+
+An agent can save a note with a `source`, a `confidence` (`high`, `medium` or `low`), an `as_of` date and the older
+note it `supersedes`. These are stored under `fact` in the note's frontmatter, and the app shows them under the
+title. Search results mark a note that another note replaces as `superseded`.
+
+`brain_review` lists facts worth checking: replaced notes that are still active, low confidence, nothing confirmed
+for 180 days, and pairs that may contradict each other. It compares meaning only, so it can't tell which note is
+right, and it changes nothing. Linking two notes with `brain_link` means both are right and takes the pair off the
+list.
 
 ## Secrets
 

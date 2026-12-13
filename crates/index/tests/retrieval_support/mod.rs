@@ -234,6 +234,7 @@ pub fn capture_item(doc: &Doc, captured_at: DateTime<Utc>) -> CaptureItem {
             handoffs: Vec::new(),
             key: None,
             synced_hash: None,
+            fact: None,
         },
         body: doc.body.clone(),
         rel_path: format!("{}/{}.md", doc.space, doc.id),

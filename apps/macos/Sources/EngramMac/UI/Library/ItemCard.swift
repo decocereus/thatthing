@@ -96,6 +96,10 @@ struct ItemCard: View {
                 Text(When.long(c.capturedAt)).textStyle(.secondary, Palette.text3).lineLimit(1)
             }
 
+            if let fact = c.fact?.label {
+                Text(fact).textStyle(.secondary, Palette.text3).padding(.top, 8)
+            }
+
             if let url = c.webURL {
                 SourceButton(link: SourceLink(c), url: url)
                     .padding(.top, 12)

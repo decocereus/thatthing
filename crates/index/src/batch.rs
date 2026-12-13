@@ -1,15 +1,15 @@
 use crate::pipeline::{
-    capture_without_enrichment_on, delete_capture_locked, enrich_request, find_duplicate,
-    is_url_only, link_capture, record_replaced_text, request_url, resolve_link_target,
-    update_loaded_capture,
+    capture_without_enrichment_on, check_fact, delete_capture_locked, enrich_request,
+    find_duplicate, is_url_only, link_capture, record_replaced_text, request_url,
+    resolve_link_target, update_loaded_capture,
 };
 use crate::sqlite::BrainIndex;
 use crate::vault_store::VaultStore;
 use anyhow::{Context, Result, bail};
 use engram_core::{
-    FileLock, VaultPaths, capture_write_lock, clean_summary, is_link_capture, normalize_tags,
-    normalize_url_for_dedup, read_capture_at, refresh_derived_metadata, save_capture_item,
-    split_intent_hashtags, synced_content_hash,
+    FileLock, VaultPaths, capture_write_lock, clean_summary, is_link_capture, merge_fact,
+    normalize_tags, normalize_url_for_dedup, read_capture_at, refresh_derived_metadata,
+    save_capture_item, split_intent_hashtags, synced_content_hash,
 };
 use engram_protocol::{
     CaptureItem, CaptureLink, CaptureRequest, CaptureType, EngramConfig, LinkSource, LinkTargetKind,
@@ -277,7 +277,15 @@ fn write_item(
     saver: &Saver<'_>,
     undo: &mut Undo<'_>,
 ) -> Result<SavedItem> {
+    let mut item = item;
     let found = existing_match(idx, &item)?;
+    if let Some(fact) = &item.req.fact {
+        let own_id = match &found {
+            Some(Match::Keyed(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        item.req.fact = Some(check_fact(idx, own_id, fact)?);
+    }
     let (id, keyed) = match found {
         None => {
             let outcome = capture_without_enrichment_on(paths, idx, cfg, item.req)?;
@@ -382,6 +390,12 @@ fn update_keyed(
         if let Some(summary) = clean_summary(req.summary.as_deref()) {
             next.frontmatter.summary = Some(summary);
         }
+        let mut fact = req.fact.clone().unwrap_or_default();
+        if fact.as_of.is_none() && next.body != item.body {
+            // New text means the agent holds it to be true now, so an older date no longer applies.
+            fact.as_of = Some(chrono::Local::now().date_naive().to_string());
+        }
+        next.frontmatter.fact = merge_fact(item.frontmatter.fact.as_ref(), &fact);
 
         let current_hash = synced_content_hash(&item.frontmatter, &item.body);
         let next_hash = synced_content_hash(&next.frontmatter, &next.body);
@@ -501,7 +515,9 @@ impl Undo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CaptureFilter, OverlapReason, ReviewOptions};
     use engram_core::{capture_history_dir, init_vault, list_captures, list_versions};
+    use engram_protocol::FactMeta;
     use tempfile::TempDir;
 
     struct Vault {
@@ -767,6 +783,123 @@ mod tests {
             assert!(bad.is_err());
         }
         assert_eq!(v.count(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn facts_are_replaced_dated_and_reviewed() {
+        let v = Vault::new();
+        let fact = |confidence: &str, as_of: &str| {
+            Some(FactMeta {
+                source: Some("chat".into()),
+                confidence: Some(confidence.into()),
+                as_of: Some(as_of.into()),
+                supersedes: None,
+            })
+        };
+        let mut job = note("me/job", "Works at Acme");
+        job.req.fact = fact("low", "2020-01-31");
+        let old = v.save_one(job).await.item.frontmatter.id;
+        v.save_one(page("https://a.example/not-a-fact")).await;
+        let review = |days: u32| {
+            v.store
+                .read(|idx| {
+                    idx.review_facts(&ReviewOptions {
+                        filter: CaptureFilter::default(),
+                        stale_days: days,
+                        semantic: None,
+                    })
+                })
+                .unwrap()
+        };
+        let before = review(180);
+        assert_eq!(before.facts, 1);
+        assert_eq!(before.stale[0].id, old);
+        assert_eq!(before.low_confidence[0].id, old);
+
+        let mut new_job = note("me/new-job", "Works at Beta");
+        new_job.req.fact = Some(FactMeta {
+            supersedes: Some("me/job".into()),
+            ..Default::default()
+        });
+        let new = v.save_one(new_job.clone()).await.item.frontmatter;
+        assert_eq!(new.fact.unwrap().supersedes.as_deref(), Some(old.as_str()));
+        let after = review(180);
+        assert_eq!(after.superseded[0].0.id, old);
+        assert_eq!(after.superseded[0].1, new.id);
+        assert!(after.superseded[0].0.superseded);
+        assert!(after.stale.is_empty() && after.low_confidence.is_empty());
+
+        // Neither a loop nor a capture that replaces itself can be saved.
+        for (key, target) in [
+            ("me/job", "me/new-job"),
+            ("me/job", "me/job"),
+            ("me/x", "gone"),
+        ] {
+            let mut bad = note(key, "Works at Acme");
+            bad.req.fact = Some(FactMeta {
+                supersedes: Some(target.into()),
+                ..Default::default()
+            });
+            assert!(
+                v.save(vec![bad], vec![]).await.is_err(),
+                "{key} -> {target}"
+            );
+        }
+
+        // New text without a date is true as of today, and keeps the other details.
+        let edited = v.save_one(note("me/job", "Worked at Acme")).await;
+        let meta = edited.item.frontmatter.fact.unwrap();
+        assert_eq!(meta.source.as_deref(), Some("chat"));
+        assert_eq!(
+            meta.as_of.unwrap(),
+            chrono::Local::now().date_naive().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_reports_facts_that_overlap_until_they_are_linked() {
+        let v = Vault::new();
+        let mut ids = Vec::new();
+        for (key, vector) in [("a", [1.0, 0.0]), ("b", [0.99, 0.141]), ("c", [0.0, 1.0])] {
+            let id = v.save_one(note(key, key)).await.item.frontmatter.id;
+            v.store
+                .write(|idx| {
+                    let pending = idx.embedding_jobs("m", 10)?;
+                    let hash = &pending
+                        .iter()
+                        .find(|p| p.capture_id == id)
+                        .unwrap()
+                        .content_hash;
+                    idx.upsert_embedding(&id, "m", hash, &vector)
+                })
+                .unwrap();
+            ids.push(id);
+        }
+        let overlaps = |floor: f32| {
+            v.store
+                .read(|idx| {
+                    idx.review_facts(&ReviewOptions {
+                        filter: CaptureFilter::default(),
+                        stale_days: 180,
+                        semantic: Some(("m", floor)),
+                    })
+                })
+                .unwrap()
+                .overlaps
+        };
+        let found = overlaps(0.9);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].reason, OverlapReason::Similar);
+        let pair = HashSet::from([found[0].a.id.as_str(), found[0].b.id.as_str()]);
+        assert_eq!(pair, HashSet::from([ids[0].as_str(), ids[1].as_str()]));
+
+        v.save(
+            vec![],
+            vec![link(LinkEnd::Named("a".into()), LinkEnd::Named("b".into()))],
+        )
+        .await
+        .unwrap();
+        assert!(overlaps(0.9).is_empty());
     }
 
     #[tokio::test]

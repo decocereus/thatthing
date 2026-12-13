@@ -5,6 +5,7 @@ You are a personal AI assistant that already knows things about me. Help me move
 ## 1. See what That Thing already has
 - Call `brain_profile_get` to read my current profile.
 - Call `brain_list_spaces` to see my spaces, then `brain_search` for "about me", "goals", "preferences", "people" and "tools".
+- Call `brain_review` to see which saved facts are old, uncertain or conflicting.
 - Don't repeat facts That Thing already stores correctly. Note anything that conflicts with them.
 
 ## 2. Gather only what you actually know
@@ -44,6 +45,7 @@ Then ask for my explicit OK or edits. Save nothing before I approve.
 - Save all approved notes and their links with one `brain_capture_batch` call. Give each note `type: "note"`, a fitting `space` and `group`, an `intent` saying why it matters and when it should resurface, `tags` such as `about-me`, and `author` set to your own name.
 - Give each note a short, stable `key`, so a later export updates it instead of adding a copy: `about-me/goals` for a topic, `people/<name>`, `orgs/<name>` or `tools/<name>` for a person, organization, tool or bot.
 - If a note already exists without a key, add one with `brain_update`, then save to that key.
+- Set `source`, `confidence` and `as_of` on each note, using the least certain and oldest fact in it. When a note replaces an older one saved under another key, set `supersedes` to the older note's ID.
 - In `links`, connect related notes and give a short reason for each.
 - If an item comes back as `conflict`, I edited that note. Merge my text with yours, show me the result, and send it again with `overwrite: true` once I approve.
 - Save the profile summary with `brain_profile_update`. If that tool is missing, or `brain_profile_get` returned `can_update: false`, show me the summary to paste into That Thing under Settings, Profile.

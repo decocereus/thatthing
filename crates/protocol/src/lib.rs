@@ -427,6 +427,24 @@ impl CaptureType {
     }
 }
 
+/// Where a saved fact came from and how far to trust it. Stored as plain strings, so a hand-edited file with an
+/// unexpected value still loads; saves check the values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactMeta {
+    /// What the agent learned it from, e.g. `chat`, `memory` or `Gmail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// `high`, `medium` or `low`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    /// Day the fact was last known to be true, as `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// ID of the older capture this one replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureFrontmatter {
     pub id: String,
@@ -479,6 +497,8 @@ pub struct CaptureFrontmatter {
     /// Hash of the text as last written through `key`. A different hash now means someone else edited it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<FactMeta>,
 }
 
 fn default_status_active() -> String {
@@ -655,6 +675,11 @@ pub struct SearchHit {
     pub source_anchor: Option<SourceAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<FactMeta>,
+    /// An active capture says it replaces this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -728,6 +753,8 @@ pub struct CaptureRequest {
     pub media_category: Option<String>,
     #[serde(default)]
     pub links: Vec<CaptureLink>,
+    #[serde(default)]
+    pub fact: Option<FactMeta>,
     /// Set by the batch save, which checks that the key is free. Clients cannot send it here.
     #[serde(skip)]
     pub key: Option<String>,
@@ -1554,6 +1581,9 @@ pub struct CapturePatchRequest {
     pub links_mode: Option<LinksMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Fields left out keep their value; an empty string clears one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<FactMeta>,
 }
 
 #[cfg(test)]

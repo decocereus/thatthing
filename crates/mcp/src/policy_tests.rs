@@ -203,6 +203,40 @@ async fn space_allowlist_covers_every_read_path() {
     assert_eq!(slugs, vec!["building"]);
     assert!(spaces.get("type_counts").is_none());
 
+    // An unrestricted agent marks the allowed capture as replacing the hidden one, and the other way round.
+    let full = McpServer::new(v.root.clone())
+        .offline(true)
+        .with_store(v.store.clone())
+        .with_launch_profile("full")
+        .unwrap();
+    write_policy(
+        &v.root,
+        "[profiles.t3]\nspaces = [\"building\"]\n[profiles.full]\nwrite = true\n",
+    );
+    for (newer, older) in [(a, b), (b, a)] {
+        ok(
+            &full,
+            "brain_update",
+            json!({"id": newer, "supersedes": older}),
+        )
+        .await;
+        for (tool, args) in [
+            ("brain_review", json!({})),
+            ("brain_get", json!({"id": a})),
+            ("brain_recent", json!({})),
+        ] {
+            let out = ok(&s, tool, args).await.to_string();
+            assert!(!out.contains(b), "{tool} leaked a hidden capture: {out}");
+        }
+        ok(
+            &full,
+            "brain_update",
+            json!({"id": newer, "supersedes": ""}),
+        )
+        .await;
+    }
+    denied(&s, "brain_review", json!({"space": "personal"})).await;
+
     denied(&s, "brain_video_transcript", json!({"id": b})).await;
     denied(&s, "brain_video_frames", json!({"capture_id": b})).await;
 }
@@ -276,12 +310,10 @@ async fn space_allowlist_covers_every_write_path() {
     assert!(v.store.resolve_id("ideas/one").unwrap().is_none());
     ok(&s, "brain_capture_batch", batch("building", a)).await;
 
-    ok(
-        &v.profiled("t3"),
-        "brain_get",
-        json!({"id": a, "include_history": true}),
-    )
-    .await;
+    let replaces_hidden = json!({"content": "idea", "intent": "later", "supersedes": b});
+    denied(&s, "brain_capture", replaces_hidden).await;
+    denied(&s, "brain_update", json!({"id": a, "supersedes": b})).await;
+    ok(&s, "brain_get", json!({"id": a, "include_history": true})).await;
     denied(&s, "brain_get", json!({"id": b, "include_history": true})).await;
 
     denied(&s, "brain_delete", json!({"id": b})).await;

@@ -254,6 +254,7 @@ const READ_ONLY_ENGRAM_TOOLS: &[&str] = &[
     "brain_get",
     "brain_list_spaces",
     "brain_related",
+    "brain_review",
     "brain_graph",
     "brain_profile_get",
     "setup_status",
