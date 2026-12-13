@@ -1,11 +1,14 @@
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use clap::builder::BoolishValueParser;
-use engram_core::{FileLock, load_or_init_config};
+use engram_core::{
+    FileLock, VaultPaths, create_remote_client, list_remote_clients, load_or_init_config,
+    revoke_remote_client, rotate_remote_client,
+};
 use engram_mcp::audit::{self, AuditQuery};
 use engram_mcp::policy::{
-    AgentPolicyFile, DEFAULT_PROFILE, ProfileAccess, load_policy_file, normalize_space,
-    policy_path, save_policy_file, validate_profile_name,
+    AgentPolicyFile, DEFAULT_PROFILE, EffectivePolicy, ProfileAccess, load_policy_file,
+    normalize_space, policy_path, save_policy_file, validate_profile_name,
 };
 use std::path::Path;
 
@@ -16,7 +19,8 @@ pub enum AgentsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Create or change a profile. `default` covers HTTP and any connection without --profile
+    /// Create or change a profile. `default` covers the shared remote token, local HTTP and any connection
+    /// without --profile
     Set {
         /// Profile name, e.g. claude-code, codex, cursor, or `default`
         name: String,
@@ -40,6 +44,11 @@ pub enum AgentsCommand {
     },
     /// Remove a profile so it falls back to `default`
     Remove { name: String },
+    /// Give a remote MCP client its own token and permissions
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
     /// Show what agents read recently (add --all for every tool call)
     Reads {
         #[arg(long)]
@@ -57,6 +66,93 @@ pub enum AgentsCommand {
     },
 }
 
+#[derive(Subcommand)]
+pub enum TokenCommand {
+    /// Create a token for one remote client. It is printed once and can't be read again
+    Create {
+        /// Client name, e.g. zuko. `thing agents set <name>` controls what it may do
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List remote clients and when each was last seen
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace a client's token. The old one stops working at once
+    Rotate {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a client's token from working
+    Revoke { name: String },
+}
+
+fn run_token(paths: &VaultPaths, command: TokenCommand) -> Result<()> {
+    let show = |name: &str, token: &str, json: bool| {
+        if json {
+            println!("{}", serde_json::json!({ "name": name, "token": token }));
+        } else {
+            println!("{token}");
+            eprintln!("Copy this token now. It is not stored and can't be shown again.");
+        }
+    };
+    match command {
+        TokenCommand::Create { name, json } => {
+            validate_profile_name(&name)?;
+            let token = create_remote_client(paths, &name)?;
+            show(&name, &token, json);
+            if !json {
+                let policy = EffectivePolicy::resolve(paths, Some(&name));
+                match policy.rule() {
+                    Some(rule) => eprintln!(
+                        "{name} may use: {}. Change it with `thing agents set {name}`.",
+                        rule.summary()
+                    ),
+                    None => {
+                        eprintln!("The agent policy file is invalid, so every call is refused.")
+                    }
+                }
+            }
+        }
+        TokenCommand::Rotate { name, json } => {
+            show(&name, &rotate_remote_client(paths, &name)?, json);
+        }
+        TokenCommand::Revoke { name } => {
+            revoke_remote_client(paths, &name)?;
+            println!(
+                "Revoked `{name}`. Its permissions are kept; `thing agents remove {name}` deletes them."
+            );
+        }
+        TokenCommand::List { json } => {
+            let clients = list_remote_clients(paths)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&clients)?);
+                return Ok(());
+            }
+            if clients.is_empty() {
+                println!("No remote clients yet. Add one with `thing agents token create <name>`.");
+            }
+            for c in clients {
+                let seen = c.last_seen.map_or("never".to_string(), |t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                });
+                let kind = if c.created_at.is_none() {
+                    " (shared token)"
+                } else {
+                    ""
+                };
+                println!("  {:<16} last seen {seen}{kind}", c.name);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run(vault_root: &Path, command: AgentsCommand) -> Result<()> {
     let (paths, cfg) = load_or_init_config(vault_root)?;
     match command {
@@ -69,6 +165,7 @@ pub fn run(vault_root: &Path, command: AgentsCommand) -> Result<()> {
                         "path": policy_path(&paths),
                         "configured": file.is_some(),
                         "policy": file,
+                        "remote_clients": list_remote_clients(&paths)?,
                     }))?
                 );
                 return Ok(());
@@ -158,6 +255,7 @@ pub fn run(vault_root: &Path, command: AgentsCommand) -> Result<()> {
             save_policy_file(&paths, &file)?;
             println!("Removed `{name}`; it now uses `default`.");
         }
+        AgentsCommand::Token { command } => run_token(&paths, command)?,
         AgentsCommand::Reads {
             profile,
             all,

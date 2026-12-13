@@ -28,6 +28,11 @@ private struct AgentSnapshot: Decodable {
         }
     }
     let policy: Policy?
+    let remoteClients: [RemoteClient]?
+    enum CodingKeys: String, CodingKey {
+        case policy
+        case remoteClients = "remote_clients"
+    }
 }
 
 private struct AgentRead: Decodable {
@@ -79,7 +84,7 @@ struct AgentAccessView: View {
     init(status: DaemonStatus, profiles: [String], preview: Bool = false) {
         self.status = status
         self.profiles = profiles
-        if preview { _snapshot = State(initialValue: AgentSnapshot(policy: nil)) }
+        if preview { _snapshot = State(initialValue: AgentSnapshot(policy: nil, remoteClients: nil)) }
         self.preview = preview
     }
 
@@ -87,7 +92,8 @@ struct AgentAccessView: View {
 
     private var names: [String] {
         let existing = snapshot?.policy?.profiles.keys.map { $0 } ?? []
-        return ["default"] + Set(profiles + existing).subtracting(["default"]).sorted()
+        let remote = snapshot?.remoteClients?.map(\.name) ?? []
+        return ["default"] + Set(profiles + existing + remote).subtracting(["default"]).sorted()
     }
 
     var body: some View {
@@ -95,7 +101,7 @@ struct AgentAccessView: View {
             Text("MCP permissions").textStyle(.title)
             Picker("Connection", selection: $profile) {
                 ForEach(names, id: \.self) { name in
-                    Text(name == "default" ? "Default (including HTTP)" : name).tag(name)
+                    Text(name == "default" ? "Default (including the shared remote token)" : name).tag(name)
                 }
             }
             Text("Reconnect older clients to use named profiles. These rules apply to That Thing MCP calls only.")

@@ -1,6 +1,6 @@
 use super::*;
 use axum::http::Request;
-use engram_core::{init_vault, save_config};
+use engram_core::{create_remote_client, init_vault, revoke_remote_client, save_config};
 use std::{fs, os::unix::fs::PermissionsExt};
 use tower::ServiceExt;
 
@@ -178,5 +178,46 @@ async fn a_daemon_with_its_own_token_accepts_requests_from_the_tunnel() {
     let unreadable = call(TOKEN).await.unwrap();
     assert_eq!(unreadable.status(), 502);
     assert_eq!(json(unreadable).await["error"], "daemon_config_unreadable");
+    task.abort();
+}
+
+#[tokio::test]
+async fn named_tokens_reach_the_daemon_and_stop_working_when_revoked() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (dir, app) = app(listener.local_addr().unwrap().port());
+    let upstream = Router::new().route(
+        "/mcp",
+        any(|headers: HeaderMap| async move {
+            let text = |name: &str| {
+                headers
+                    .get(name)
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .unwrap_or_default()
+            };
+            format!("{}|{}", text(REMOTE_CLIENT_HEADER), text("authorization"))
+        }),
+    );
+    let task = tokio::spawn(axum::serve(listener, upstream).into_future());
+    let call = async |token: &str| {
+        let mut req = request(Method::POST, "/mcp", token);
+        // A client can't choose its own name.
+        req.headers_mut()
+            .insert(REMOTE_CLIENT_HEADER, "admin".parse().unwrap());
+        let response = app.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    };
+
+    let vault = VaultPaths::from_root(dir.path().join("vault"));
+    let zuko = create_remote_client(&vault, "zuko").unwrap();
+    assert_eq!(
+        call(&zuko).await,
+        (StatusCode::OK, format!("zuko|Bearer {zuko}"))
+    );
+    assert_eq!(call(TOKEN).await, (StatusCode::OK, "default|".into()));
+    revoke_remote_client(&vault, "zuko").unwrap();
+    assert_eq!(call(&zuko).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(TOKEN).await.0, StatusCode::OK);
     task.abort();
 }

@@ -37,4 +37,16 @@ final class RemoteTunnelTests: XCTestCase {
         XCTAssertTrue(try config.contains("Bearer " + service.token()))
         XCTAssertFalse(config.contains(connector))
     }
+
+    func testRemoteClientNamesAndDetails() throws {
+        XCTAssertEqual(RemoteClient.cleanName(" Zuko Bot "), "zuko-bot")
+        for bad in ["", "default", "zuko/x", "zükö", String(repeating: "a", count: 65)] {
+            XCTAssertNil(RemoteClient.cleanName(bad), bad)
+        }
+        let json = #"[{"name":"default","last_seen":"2020-05-16T09:00:00.123456Z"},{"name":"zuko","created_at":"2020-05-16T09:00:00Z"}]"#
+        let clients = try JSONDecoder().decode([RemoteClient].self, from: Data(json.utf8))
+        XCTAssertEqual(clients.map(\.title), ["Shared token", "zuko"])
+        XCTAssertTrue(clients[0].detail.contains("2020"), clients[0].detail)
+        XCTAssertEqual(clients[1].detail, "Not used yet")
+    }
 }

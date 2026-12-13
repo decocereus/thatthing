@@ -6,6 +6,7 @@ pub mod fs_util;
 pub mod history;
 pub mod keychain;
 pub mod profile;
+pub mod remote_clients;
 pub mod secrets;
 pub mod sensitive;
 
@@ -39,6 +40,11 @@ pub use profile::{
     PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, PROFILE_INTERVIEW_VERSION, ProfileEdit,
     ProfileFileLock, ProfileSnapshot, ProfileWriteOutcome, edit_profile, load_profile,
     lock_profile, profile_versions,
+};
+pub use remote_clients::{
+    REMOTE_CLIENT_HEADER, RemoteClient, SHARED_REMOTE_CLIENT, create_remote_client,
+    list_remote_clients, record_remote_client, remote_client_for_token, revoke_remote_client,
+    rotate_remote_client,
 };
 pub use secrets::{is_secret_key_name, looks_like_secret_value, scrub_mcp_server};
 pub use sensitive::find_sensitive;

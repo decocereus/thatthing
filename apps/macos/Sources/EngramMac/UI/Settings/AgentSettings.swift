@@ -13,7 +13,7 @@ struct AgentsPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            RemoteMCPView()
+            RemoteMCPView(vault: client.status?.vaultDir)
             SettingRow(title: "MCP permissions", detail: "Limit access to saves and review recent reads") {
                 Button("Manage…") { showingAccess = true }
                     .buttonStyle(.outlineSmall)

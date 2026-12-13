@@ -2,13 +2,16 @@ use crate::state::{DaemonState, is_loopback_host_header};
 use axum::{
     Json,
     extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
 };
-use engram_core::load_or_init_config;
+use engram_core::{
+    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, load_or_init_config,
+    record_remote_client, remote_client_for_token,
+};
 use engram_mcp::McpServer;
 use engram_protocol::{DaemonEventKind, EngramConfig};
 use futures_util::stream;
@@ -99,25 +102,80 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn check_mcp_http_auth(vault_root: &Path, headers: &HeaderMap) -> Result<(), StatusCode> {
-    let (_, cfg) =
-        load_or_init_config(vault_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+/// Who is calling `/mcp`, as far as their token proves it.
+#[derive(Debug, Default)]
+struct Caller {
+    /// Client name, when the request came through the tunnel.
+    remote: Option<String>,
+    /// Set only by a named token. It picks the permission profile.
+    profile: Option<String>,
+}
+
+fn check_mcp_http_auth(vault_root: &Path, headers: &HeaderMap) -> Result<Caller, Response> {
+    let (paths, cfg) = load_or_init_config(vault_root)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        });
+    let remote = headers
+        .get(REMOTE_CLIENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    // A damaged client list must not lock out the other tokens.
+    let named = provided.and_then(|token| {
+        remote_client_for_token(&paths, token).unwrap_or_else(|e| {
+            tracing::warn!("could not check named remote tokens: {e:#}");
+            None
+        })
+    });
+    if named.is_some() {
+        return Ok(Caller {
+            remote: named.clone(),
+            profile: named,
+        });
+    }
+    // The tunnel accepted a named token that has just been revoked.
+    if remote.as_deref().is_some_and(|r| r != SHARED_REMOTE_CLIENT) {
+        return Err(unauthorized(true));
+    }
     if let Some(secret) = effective_mcp_token(&cfg) {
-        let provided = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| {
-                s.strip_prefix("Bearer ")
-                    .or_else(|| s.strip_prefix("bearer "))
-            });
         let ok = provided.is_some_and(|p| constant_time_eq(p.as_bytes(), secret.as_bytes()));
         if !ok {
-            return Err(StatusCode::UNAUTHORIZED);
+            return Err(unauthorized(provided.is_some()));
         }
     } else if !is_loopback_host_header(headers) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into_response());
     }
-    Ok(())
+    Ok(Caller {
+        remote,
+        profile: None,
+    })
+}
+
+fn unauthorized(token_sent: bool) -> Response {
+    let (challenge, code, message) = if token_sent {
+        (
+            "Bearer error=\"invalid_token\"",
+            "invalid_token",
+            "The bearer token is not valid.",
+        )
+    } else {
+        (
+            "Bearer",
+            "missing_token",
+            "Send an Authorization: Bearer header. Run `thing mcp-token` to see the token.",
+        )
+    };
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, challenge)],
+        Json(serde_json::json!({ "error": code, "message": message })),
+    )
+        .into_response()
 }
 
 fn payload_has_initialize(payload: &serde_json::Value) -> bool {
@@ -167,8 +225,8 @@ pub(crate) async fn mcp_http_post(
     headers: HeaderMap,
     Query(query): Query<McpQuery>,
     Json(payload): Json<serde_json::Value>,
-) -> Result<Response, StatusCode> {
-    check_mcp_http_auth(&st.vault_root, &headers)?;
+) -> Result<Response, Response> {
+    let caller = check_mcp_http_auth(&st.vault_root, &headers)?;
 
     let incoming_sid = headers
         .get("mcp-session-id")
@@ -196,7 +254,7 @@ pub(crate) async fn mcp_http_post(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .touch(&sid)
-            .ok_or(StatusCode::NOT_FOUND)?;
+            .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
         (Some(sid), explicit_agent.or(Some(remembered)))
     } else {
         (None, explicit_agent.or(init_client))
@@ -215,7 +273,19 @@ pub(crate) async fn mcp_http_post(
         .with_profile_observer(Arc::new(move || {
             profile_ev.emit(DaemonEventKind::ProfileChanged, None);
         }));
-    if let Some(agent) = effective_agent {
+    if let Some(name) = &caller.remote {
+        let paths = VaultPaths::from_root(&st.vault_root);
+        if let Err(e) = record_remote_client(&paths, name, effective_agent.as_deref()) {
+            tracing::warn!("could not record the visit from remote client {name}: {e:#}");
+        }
+    }
+    if let Some(profile) = &caller.profile {
+        // A named token proves who is calling, so its name replaces whatever the client says it is.
+        server = server
+            .with_launch_profile(profile)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+            .with_agent_name(profile);
+    } else if let Some(agent) = effective_agent {
         server = server.with_agent_name(&agent);
     }
 
@@ -234,7 +304,7 @@ pub(crate) async fn mcp_http_post(
 pub(crate) async fn mcp_http_get(
     State(st): State<DaemonState>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
     check_mcp_http_auth(&st.vault_root, &headers)?;
     let session_cancel = if let Some(sid) = headers
         .get("mcp-session-id")
@@ -247,7 +317,7 @@ pub(crate) async fn mcp_http_get(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .touch(sid)
-            .ok_or(StatusCode::NOT_FOUND)?;
+            .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
         Some(cancel)
     } else {
         None
@@ -258,7 +328,7 @@ pub(crate) async fn mcp_http_get(
         .map(|s| s.contains("text/event-stream"))
         .unwrap_or(false);
     if !accepts_sse {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
+        return Err(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
     let shutdown = st.shutdown.subscribe();
     let stream = stream::unfold(
@@ -292,7 +362,7 @@ pub(crate) async fn mcp_http_get(
 pub(crate) async fn mcp_http_delete(
     State(st): State<DaemonState>,
     headers: HeaderMap,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, Response> {
     check_mcp_http_auth(&st.vault_root, &headers)?;
     if let Some(sid) = headers
         .get("mcp-session-id")
@@ -305,7 +375,7 @@ pub(crate) async fn mcp_http_delete(
             .unwrap_or_else(|p| p.into_inner())
             .remove(sid)
     {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
     Ok(StatusCode::NO_CONTENT)
 }
