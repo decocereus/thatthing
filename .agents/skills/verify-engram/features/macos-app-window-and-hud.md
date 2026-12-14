@@ -5,7 +5,7 @@ The native macOS SwiftUI + AppKit app (`EngramMac`) implements the Graphite Quie
 ## Sub-features
 
 - `macos-swift-tests` runs `./scripts/check.sh --macos` (`swiftlint --strict`, `scripts/lint-macos.py`, and `cd apps/macos && xcrun swift test`) covering Markdown block/table/citation parsing, OCR title cleaning, protocol decoding, diagnostic log rotation, Quick Capture draft/auto-context lifecycle, `ContextGrabber` parsing/visibility rules, and headless SwiftUI rendering.
-- `macos-ui-snapshots` runs `.agents/skills/verify-engram/scripts/render-ui-snapshots.sh "$EVIDENCE_DIR/macos-ui/snapshots" --rebuild` to produce 2x Retina offscreen PNGs of Quick Capture (YouTube dark/light, loading skeleton, screenshot + quote, Save & Ask) and Settings -> Capture without requiring Desktop 3 to be on-screen.
+- `macos-ui-snapshots` runs `.agents/skills/verify-engram/scripts/render-ui-snapshots.sh "$EVIDENCE_DIR/macos-ui/snapshots" --rebuild` to produce 2x Retina offscreen PNGs of Quick Capture (YouTube dark/light, loading skeleton, screenshot + quote, Save & Ask) and the General and Capture settings panes without requiring Desktop 3 to be on-screen.
 - `macos-isolated-connect` launches `EngramMac` pointed at the isolated daemon (`ENGRAM_DAEMON_URL` + `ENGRAM_BIN`), isolated on Desktop 3 (`ENGRAM_DEV_SPACE`) with logs redirected to `ENGRAM_LOG_DIR` and Keychain redirected via `ENGRAM_KEYCHAIN_BACKEND`.
 - `macos-surfaces-dev-hooks` opens Ask/Brain/Library (`ENGRAM_START_TAB`), Settings panes (`ENGRAM_DEV_SETTINGS`), Quick Capture (`ENGRAM_DEV_CAPTURE=1`), and Onboarding (`ENGRAM_DEV_ONBOARDING=0..5`) without touching the user's active desktop.
 - `macos-diagnostics` verifies `ENGRAM_LOG_DIR/app.jsonl` records `app_launched` and no unexpected `http_error` / `daemon_spawn_failed` entries.
@@ -13,6 +13,7 @@ The native macOS SwiftUI + AppKit app (`EngramMac`) implements the Graphite Quie
 ## How to get to it (user POV)
 
 - Open `/Applications/Engram.app` to launch the main window (`Ask`, `Brain`, `Library`) and menu bar item.
+- Close the last regular window with the red button or `⌘W`. By default the Dock icon disappears. Choose `Open That Thing` in the menu bar to bring it back. Quick Capture and Recall leave it hidden. Enable `Settings -> General -> Keep in Dock after closing all windows` to keep it visible.
 - Press the configured Capture shortcut (`⌥Space`, fallback `⌥⌘E`) or `File -> Capture` (`⌘N`) to open Quick Capture.
 - Press `⌥⌘K` to jump to Ask, or `⌘,` to open Settings (`General`, `Capture`, `Agents`, `Sync and devices`, `Vault`, `Updates`, `About`).
 - Click `Settings -> About -> Show logs` to open `~/Library/Logs/Engram/` (`daemon.log` and `app.jsonl`).
@@ -47,4 +48,5 @@ Preconditions:
 
 - Never launch `EngramMac` in tests without `ENGRAM_DEV_SPACE`, `ENGRAM_DAEMON_URL`, `ENGRAM_LOG_DIR`, and `ENGRAM_KEYCHAIN_BACKEND` — otherwise it can pop windows onto the user's active desktop, attach to port `47821` / `~/Engram`, or write to `~/Library/Logs/Engram/` and the real Keychain.
 - `DevSpace` (`ENGRAM_DEV_SPACE`) intentionally disables Dock icon, menu bar item, global hotkeys, and `NSApp.activate` so automated runs never steal focus.
+- Check the Dock policy with `testDockFollowsLastWindowAndRespectsPreferenceAndDevSpace` and inspect the switch in `settings-general-light.png`. An isolated launch cannot show the live Dock transition.
 - Always run `.agents/skills/verify-engram/scripts/cleanup.sh "$STATE_FILE"` at the end so the test `EngramMac` and daemon PIDs are stopped and `/tmp/engram-verify-run-*` is deleted while `$EVIDENCE_DIR` is preserved.

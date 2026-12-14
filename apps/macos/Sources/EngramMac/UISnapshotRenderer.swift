@@ -236,6 +236,14 @@ enum UISnapshotRenderer {
             backdrop: NSColor(Palette.ground),
             to: dir.appendingPathComponent("settings-sync-light.png")
         )
+        app.settingsPane = .general
+        try writeSnapshot(
+            SettingsView(app: app, client: client),
+            size: NSSize(width: 760, height: 520),
+            appearance: .aqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("settings-general-light.png")
+        )
         app.settingsPane = .capture
         try writeSnapshot(
             SettingsView(app: app, client: client),

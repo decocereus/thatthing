@@ -166,6 +166,7 @@ struct NotWiredNote: View {
 
 private struct GeneralPane: View {
     @ObservedObject var app: AppModel
+    @AppStorage(DockVisibility.keepInDockKey) private var keepInDock = false
     @State private var openAtLogin = LoginItem.isOn
     @State private var loginError: String?
 
@@ -191,6 +192,11 @@ private struct GeneralPane: View {
             }
             SettingRow(title: "Open at login", detail: loginError, detailColor: Palette.text3) {
                 Toggle("", isOn: $openAtLogin).toggleStyle(QuietToggleStyle())
+            }
+            SettingRow(title: "Keep in Dock after closing all windows", detail: "That Thing stays in the menu bar either way.") {
+                Toggle("", isOn: $keepInDock)
+                    .toggleStyle(QuietToggleStyle())
+                    .accessibilityLabel("Keep in Dock after closing all windows")
             }
             SettingRow(
                 title: "Hand off to",

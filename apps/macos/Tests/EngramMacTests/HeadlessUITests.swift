@@ -41,6 +41,31 @@ private final class MockDaemonURLProtocol: URLProtocol {
 }
 
 final class HeadlessUITests: XCTestCase {
+    @MainActor
+    func testDockFollowsLastWindowAndRespectsPreferenceAndDevSpace() throws {
+        _ = NSApplication.shared
+        let suite = "DockVisibilityTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let main = NSWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+        let settings = NSWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+        var dock = DockVisibility()
+        dock.openWindows.insert(main)
+        dock.openWindows.insert(main)
+        dock.openWindows.insert(settings)
+        dock.openWindows.remove(main)
+        XCTAssertEqual(dock.activationPolicy(inDevSpace: false, defaults: defaults), .regular)
+        dock.openWindows.remove(settings)
+        XCTAssertEqual(dock.activationPolicy(inDevSpace: false, defaults: defaults), .accessory)
+
+        dock.openWindows.insert(main)
+        XCTAssertEqual(dock.activationPolicy(inDevSpace: false, defaults: defaults), .regular)
+        defaults.set(true, forKey: DockVisibility.keepInDockKey)
+        XCTAssertEqual(dock.activationPolicy(inDevSpace: true, defaults: defaults), .accessory)
+        dock.openWindows.remove(main)
+        XCTAssertEqual(dock.activationPolicy(inDevSpace: false, defaults: defaults), .regular)
+    }
+
     private func makeMockSession(
         handler: @escaping (URLRequest) throws -> (Int, [String: String], Data)
     ) -> URLSession {

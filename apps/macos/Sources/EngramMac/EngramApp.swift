@@ -27,6 +27,18 @@ enum EngramMain {
     }
 }
 
+struct DockVisibility {
+    static let keepInDockKey = "keepInDock"
+
+    // Hidden and minimized windows stay open. Floating capture and recall panels never count.
+    var openWindows = Set<NSWindow>()
+
+    func activationPolicy(inDevSpace: Bool, defaults: UserDefaults = .standard) -> NSApplication.ActivationPolicy {
+        if inDevSpace { return .accessory }
+        return !openWindows.isEmpty || defaults.bool(forKey: Self.keepInDockKey) ? .regular : .accessory
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let client = DaemonClient()
@@ -40,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var mainWindow: MainWindow?
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
+    private var dock = DockVisibility()
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -165,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showMain() }
+        if !flag || dock.openWindows.isEmpty { showMain() }
         return true
     }
 
@@ -207,12 +220,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return nil
     }
 
+    private func updateDockVisibility() {
+        let policy = dock.activationPolicy(inDevSpace: DevSpace.isOn)
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+    }
+
+    private func showWindow(_ window: NSWindow) {
+        dock.openWindows.insert(window)
+        updateDockVisibility()
+        DevSpace.activate()
+        DevSpace.show(window)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, dock.openWindows.remove(window) != nil else { return }
+        // Let the close finish and any replacement window (such as after onboarding) open first.
+        DispatchQueue.main.async { [weak self] in self?.updateDockVisibility() }
+    }
+
     func showMain() {
         let isNew = mainWindow == nil
         let window = mainWindow ?? makeMainWindow()
         mainWindow = window
-        DevSpace.activate()
-        DevSpace.show(window)
+        showWindow(window)
         if isNew { window.layoutTrafficLights() }
     }
 
@@ -241,8 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let window = settingsWindow ?? makeSettingsWindow()
         settingsWindow = window
         if let pane { app.settingsPane = pane }
-        DevSpace.activate()
-        DevSpace.show(window)
+        showWindow(window)
         (window as? MainWindow)?.layoutTrafficLights()
     }
 
@@ -270,8 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func showOnboarding() {
         let window = onboardingWindow ?? makeOnboardingWindow()
         onboardingWindow = window
-        DevSpace.activate()
-        DevSpace.show(window)
+        showWindow(window)
         (window as? MainWindow)?.layoutTrafficLights()
     }
 
