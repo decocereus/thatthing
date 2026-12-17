@@ -152,6 +152,8 @@ cat >"$APP_DIR/Contents/Info.plist" <<PLIST
     <true/>
     <key>SURequireSignedFeed</key>
     <true/>
+    <key>SURequireFeedBundleIdentifier</key>
+    <true/>
     <key>SUAllowsPackageUpdates</key>
     <false/>
 </dict>
