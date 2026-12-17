@@ -5,9 +5,7 @@
 use crate::routes::APP_EDITOR;
 use crate::state::{ApiError, DaemonState};
 use engram_core::{extract_domain, normalize_url_for_dedup, slugify};
-use engram_index::{
-    SaveItem, SaveStatus, Saver, SemanticEngine, UngroupedVector, cluster_ungrouped,
-};
+use engram_index::{CenteredLibrary, SaveItem, SaveStatus, Saver, SemanticEngine};
 use engram_protocol::{
     CapturePatchRequest, CaptureRequest, CaptureType, DaemonEventKind, ImportGroup,
     ImportGroupChoice, ImportJob, ImportJobState, ImportResult, ImportSource, LinkSource,
@@ -35,10 +33,10 @@ const SAVE_CHUNK: usize = 25;
 const NOTE_BATCH: usize = 50;
 const EMBED_CONCURRENCY: usize = 4;
 const EMBED_TIMEOUT: Duration = Duration::from_secs(120);
-/// Cosine floor for average-linkage clustering of mean-centered vectors. Centering removes the
-/// similarity every pair of short titles shares (0.92 to 0.96 raw with Apple's model), so this
-/// sits far below the auto-link floor. Measured on Apple's model: related titles average about
-/// 0.3 after centering and unrelated ones about -0.15; at 0.15 unrelated leftovers start to merge.
+/// Library-relative similarity ([`CenteredLibrary`]) a topic group must average. Centering removes
+/// the similarity every pair of short titles shares (0.92 to 0.96 raw with Apple's model).
+/// Measured on Apple's model: related titles average about 0.3 after centering and unrelated ones
+/// about -0.15; at 0.15 unrelated leftovers start to merge.
 const CENTERED_FLOOR: f32 = 0.25;
 const KEEP_FINISHED_JOBS: Duration = Duration::from_secs(30 * 60);
 const MAX_JOBS: usize = 8;
@@ -951,42 +949,11 @@ pub(crate) fn keyword_clusters(items: &[GroupItem]) -> Vec<Vec<usize>> {
     groups
 }
 
-fn unit(v: &mut [f32]) -> bool {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if !norm.is_finite() || norm <= f32::EPSILON {
-        return false;
-    }
-    v.iter_mut().for_each(|x| *x /= norm);
-    true
-}
-
-/// Subtracts the batch mean and re-normalizes. Embeddings of short titles all lean the same way,
-/// which makes everything look similar; centering leaves what tells them apart. No shared
-/// centering helper exists in `engram_index` yet, so this one is local.
-fn center_vectors(vectors: &mut [Vec<f32>]) {
-    let Some(dim) = vectors.first().map(Vec::len) else {
-        return;
-    };
-    let mut mean = vec![0f32; dim];
-    for v in vectors.iter().filter(|v| v.len() == dim) {
-        for (m, x) in mean.iter_mut().zip(v) {
-            *m += x;
-        }
-    }
-    let n = vectors.len() as f32;
-    mean.iter_mut().for_each(|m| *m /= n);
-    for v in vectors.iter_mut().filter(|v| v.len() == dim) {
-        for (x, m) in v.iter_mut().zip(&mean) {
-            *x -= m;
-        }
-        unit(v);
-    }
-}
-
 async fn embedding_clusters(
     engine: Arc<SemanticEngine>,
     items: &[GroupItem],
 ) -> Option<Vec<Vec<usize>>> {
+    let model = engine.model_id().to_string();
     let texts: Vec<String> = items.iter().map(GroupItem::embed_text).collect();
     let embeds = texts.into_iter().map(move |text| {
         let engine = engine.clone();
@@ -1000,30 +967,20 @@ async fn embedding_clusters(
     )
     .await
     .ok()?;
-    let (idx, mut vectors): (Vec<usize>, Vec<Vec<f32>>) = embedded
+    let entries: Vec<(String, Vec<f32>)> = embedded
         .into_iter()
         .enumerate()
-        .filter_map(|(i, v)| v.filter(|v| !v.is_empty()).map(|v| (i, v)))
-        .unzip();
-    if vectors.len() < MIN_GROUP_SIZE {
+        .filter_map(|(i, v)| v.filter(|v| !v.is_empty()).map(|v| (format!("{i:06}"), v)))
+        .collect();
+    if entries.len() < MIN_GROUP_SIZE {
         return None;
     }
-    center_vectors(&mut vectors);
-    let input = idx
-        .iter()
-        .zip(vectors)
-        .map(|(&i, vector)| UngroupedVector {
-            id: format!("{i:06}"),
-            title: items[i].title.clone(),
-            intent: String::new(),
-            tags: Vec::new(),
-            vector,
-        })
-        .collect();
-    let clusters = cluster_ungrouped(input, CENTERED_FLOOR, MIN_GROUP_SIZE);
-    let out: Vec<Vec<usize>> = clusters
+    // Centered on this batch, not the whole library: the new saves are not embedded yet.
+    let batch = CenteredLibrary::build(model, entries);
+    let out: Vec<Vec<usize>> = batch
+        .clusters(CENTERED_FLOOR, MIN_GROUP_SIZE)
         .into_iter()
-        .map(|c| c.iter().filter_map(|v| v.id.parse().ok()).collect())
+        .map(|c| c.iter().filter_map(|id| id.parse().ok()).collect())
         .collect();
     (!out.is_empty()).then_some(out)
 }
@@ -1092,9 +1049,12 @@ pub(crate) fn label_terms(items: &[GroupItem], group: &[usize]) -> Vec<String> {
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let best = scored.first().map(|s| s.1).unwrap_or(0.0);
+    // "price" and "pricing" are one word for a label; the higher-scoring form is kept.
+    let mut stems = HashSet::new();
     let mut chosen: Vec<(String, f32, f32, String)> = scored
         .into_iter()
         .filter(|s| s.1 > 0.0 && s.1 >= best * 0.5)
+        .filter(|s| stems.insert(label_stem(&s.0).to_string()))
         .take(MAX_LABEL_TERMS)
         .collect();
     // Names such as "SwiftUI" or "YouTube" lead ("SwiftUI animation"); otherwise keep the
@@ -1110,6 +1070,17 @@ pub(crate) fn label_terms(items: &[GroupItem], group: &[usize]) -> Vec<String> {
         .into_iter()
         .map(|(_, _, _, surface)| surface)
         .collect()
+}
+
+/// Rough stem for comparing label terms: "pricing", "priced" and "price" all give "pric".
+fn label_stem(term: &str) -> &str {
+    let base = ["ing", "ed"]
+        .iter()
+        .find_map(|suffix| term.strip_suffix(suffix).filter(|b| b.len() >= 3))
+        .unwrap_or(term);
+    base.strip_suffix('e')
+        .filter(|b| b.len() >= 3)
+        .unwrap_or(base)
 }
 
 /// How a term is written in titles: as-is when it has inner capitals ("SwiftUI"), capitalized when
@@ -1721,6 +1692,32 @@ mod tests {
                 domain: Some(format!("site{n}.example")),
             })
             .collect()
+    }
+
+    #[test]
+    fn one_word_in_two_forms_labels_once() {
+        let titles = [
+            "How to price a SaaS product",
+            "Usage-based pricing explained",
+            "Pricing page teardown: Linear",
+            "Raising prices without losing customers",
+            "Freemium vs free trial pricing",
+            "Sourdough starter guide",
+            "Rust async book",
+        ];
+        let items: Vec<GroupItem> = titles
+            .iter()
+            .enumerate()
+            .map(|(n, t)| GroupItem {
+                id: format!("p{n}"),
+                title: t.to_string(),
+                folder: Vec::new(),
+                domain: None,
+            })
+            .collect();
+        let terms = label_terms(&items, &[0, 1, 2, 3, 4]);
+        assert_eq!(terms.len(), 1, "{terms:?}");
+        assert_eq!(label_stem(&terms[0].to_lowercase()), "pric");
     }
 
     #[test]
