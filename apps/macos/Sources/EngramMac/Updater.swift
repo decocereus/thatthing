@@ -118,6 +118,9 @@ private final class UpdaterEvents: NSObject, SPUUpdaterDelegate, SPUStandardUser
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        let ns = error as NSError
+        // Sparkle ends every check that finds nothing with SUNoUpdateError; updaterDidNotFindUpdate logs it.
+        if ns.domain == SUSparkleErrorDomain, ns.code == Int(SUError.noUpdateError.rawValue) { return }
         Self.logError("update_aborted", error)
     }
 
