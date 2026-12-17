@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    {
+      "source": "/appcast.xml",
+      "destination": "https://github.com/decocereus/engram/releases/latest/download/appcast.xml",
+      "permanent": false
+    }
+  ]
+}
