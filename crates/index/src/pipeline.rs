@@ -165,9 +165,10 @@ pub fn enrichment_target(req: &CaptureRequest) -> Option<String> {
 
 /// A saved link that was never read: it has a source URL but no `enrichment_status` and nothing
 /// a page read would have filled in. Saves that were enriched while the request waited used to
-/// get no status either, so those are recognised by their summary, thumbnail, duration or author.
-/// Every save derives a summary from its own body, so only a summary that differs from that one
-/// counts as read. Screenshots and archived captures are never swept.
+/// get no status either, so those are recognised by their summary, thumbnail or duration. The
+/// author does not count: share sheets and Quick Capture fill it in from page metadata before any
+/// read. Every save derives a summary from its own body, so only a summary that differs from that
+/// one counts as read. Screenshots and archived captures are never swept.
 pub fn needs_enrichment_sweep(item: &CaptureItem) -> bool {
     let fm = &item.frontmatter;
     fm.status != "archived"
@@ -184,7 +185,6 @@ pub fn needs_enrichment_sweep(item: &CaptureItem) -> bool {
             .is_none_or(|s| s.trim().is_empty() || derive_summary(&item.body).as_deref() == Some(s))
         && fm.thumbnail_url.is_none()
         && fm.duration_secs.is_none()
-        && fm.author.is_none()
 }
 
 pub fn classification_content(req: &CaptureRequest) -> String {
@@ -2367,6 +2367,10 @@ mod tests {
         assert!(needs_enrichment_sweep(&item(serde_json::json!({
             "summary": derive_summary("Agents that write correct code")
         }))));
+        // Saved from a share sheet: the author came from page metadata, nothing was read.
+        assert!(needs_enrichment_sweep(&item(
+            serde_json::json!({"author": "Luke Pierce"})
+        )));
         for done in [
             serde_json::json!({"enrichment_status": "done"}),
             serde_json::json!({"enrichment_status": "failed"}),
@@ -2378,7 +2382,6 @@ mod tests {
             serde_json::json!({"source_url": "file:///tmp/x"}),
             // Read while the save waited, before such saves recorded a status.
             serde_json::json!({"thumbnail_url": "https://i.ytimg.com/vi/abc/hqdefault.jpg"}),
-            serde_json::json!({"author": "AI Engineer"}),
             serde_json::json!({"summary": "How a team ships with agents."}),
         ] {
             assert!(!needs_enrichment_sweep(&item(done.clone())), "{done}");
