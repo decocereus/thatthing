@@ -1,6 +1,6 @@
 use crate::enrich::is_youtube_url;
 use crate::hybrid::{QueryPlan, stem};
-use engram_protocol::{CaptureType, SourceAnchor};
+use thatthing_protocol::{CaptureType, SourceAnchor};
 
 const MAX_SCAN_BYTES: usize = 256 * 1024;
 const PREFIX_MATCH_MIN_CHARS: usize = 4;
@@ -104,7 +104,7 @@ pub(crate) fn locate_passage(
     let chars: Vec<char> = display.chars().collect();
     let (start, end) = snippet_window(&chars, scored.first_hit, max_chars);
     let window: String = chars[start..end].iter().collect();
-    let mut snippet = engram_core::collapse_whitespace(&window);
+    let mut snippet = thatthing_core::collapse_whitespace(&window);
     if start > 0 {
         snippet.insert(0, '…');
     }

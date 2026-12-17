@@ -1,6 +1,6 @@
-name: EngramCapture
+name: ThatThingCapture
 options:
-  bundleIdPrefix: ai.engram
+  bundleIdPrefix: app.thatthing
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
@@ -16,27 +16,27 @@ settings:
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     SWIFT_STRICT_CONCURRENCY: complete
 packages:
-  EngramCaptureKit:
-    path: EngramCaptureKit
+  ThatThingCaptureKit:
+    path: ThatThingCaptureKit
 targets:
-  EngramCapture:
+  ThatThingCapture:
     type: application
     productName: That Thing
     platform: iOS
     sources:
-      - EngramCapture
+      - ThatThingCapture
     dependencies:
-      - package: EngramCaptureKit
-      - target: EngramShare
+      - package: ThatThingCaptureKit
+      - target: ThatThingShare
         embed: true
         codeSign: true
     entitlements:
-      path: EngramCapture/EngramCapture.entitlements
+      path: ThatThingCapture/ThatThingCapture.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.ai.engram.capture
+          - group.app.thatthing.capture
     info:
-      path: EngramCapture/Info.plist
+      path: ThatThingCapture/Info.plist
       properties:
         CFBundleDisplayName: That Thing
         CFBundleShortVersionString: $(MARKETING_VERSION)
@@ -54,29 +54,29 @@ targets:
         UIBackgroundModes:
           - fetch
         BGTaskSchedulerPermittedIdentifiers:
-          - ai.engram.capture.sync
+          - app.thatthing.capture.sync
         NSPhotoLibraryUsageDescription: That Thing attaches the photos you pick to a capture.
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: ai.engram.capture
+        PRODUCT_BUNDLE_IDENTIFIER: app.thatthing.capture
         PRODUCT_NAME: That Thing
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-  EngramShare:
+  ThatThingShare:
     type: app-extension
     productName: ThatThingShare
     platform: iOS
     sources:
-      - EngramShare
+      - ThatThingShare
     dependencies:
-      - package: EngramCaptureKit
+      - package: ThatThingCaptureKit
     entitlements:
-      path: EngramShare/EngramShare.entitlements
+      path: ThatThingShare/ThatThingShare.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.ai.engram.capture
+          - group.app.thatthing.capture
     info:
-      path: EngramShare/Info.plist
+      path: ThatThingShare/Info.plist
       properties:
         CFBundleDisplayName: That Thing
         CFBundleShortVersionString: $(MARKETING_VERSION)
@@ -91,15 +91,15 @@ targets:
               NSExtensionActivationSupportsImageWithMaxCount: 1
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: ai.engram.capture.share
+        PRODUCT_BUNDLE_IDENTIFIER: app.thatthing.capture.share
         PRODUCT_NAME: ThatThingShare
         APPLICATION_EXTENSION_API_ONLY: YES
 schemes:
-  EngramCapture:
+  ThatThingCapture:
     build:
       targets:
-        EngramCapture: all
-        EngramShare: all
+        ThatThingCapture: all
+        ThatThingShare: all
     run:
       config: Debug
     archive:

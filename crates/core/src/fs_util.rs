@@ -94,7 +94,7 @@ pub fn atomic_write(
     let _ = mode;
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".engram-tmp-{}-{seq}.tmp", std::process::id()));
+    let tmp = parent.join(format!(".thatthing-tmp-{}-{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> Result<()> {
         let mut opts = fs::OpenOptions::new();

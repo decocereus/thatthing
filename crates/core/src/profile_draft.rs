@@ -8,11 +8,11 @@ use crate::config::VaultPaths;
 use crate::fs_util::{collapse_whitespace, truncate_chars};
 use crate::profile::load_profile;
 use crate::sensitive::find_sensitive;
-use engram_protocol::{ProfileDraftLine, ProfileDraftSection, ProfileSource, ProjectSuggestion};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use thatthing_protocol::{ProfileDraftLine, ProfileDraftSection, ProfileSource, ProjectSuggestion};
 
 /// Section names in profile order, matching `DEFAULT_PROFILE_TEMPLATE`.
 pub const PROFILE_SECTIONS: [&str; 5] = [
@@ -181,7 +181,7 @@ fn is_about_me_tag(tag: &str) -> bool {
     squashed == "aboutme"
 }
 
-fn about_me_captures(paths: &VaultPaths) -> Vec<engram_protocol::CaptureItem> {
+fn about_me_captures(paths: &VaultPaths) -> Vec<thatthing_protocol::CaptureItem> {
     list_captures(paths)
         .unwrap_or_default()
         .into_iter()
@@ -1088,7 +1088,7 @@ Working on Tidepool, a tide chart app for surfers. The launch is set for March.\
             "# About Me\n\n## Tools & Taste\n- Keeps a paper notebook for sketches\n\n## Communication\n- \n",
         )
         .unwrap();
-        let req = engram_protocol::CaptureRequest {
+        let req = thatthing_protocol::CaptureRequest {
             content: "I grew up in Porto and moved to Lisbon in 2019.".into(),
             intent: "about me".into(),
             tags: vec!["About Me".into()],

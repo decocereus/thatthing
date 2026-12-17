@@ -1,5 +1,5 @@
 [package]
-name = "engram-protocol"
+name = "thatthing-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

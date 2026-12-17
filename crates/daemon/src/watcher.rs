@@ -1,10 +1,10 @@
 use crate::state::DaemonState;
 use anyhow::Result;
-use engram_core::{VaultPaths, capture_write_lock, parse_capture_markdown};
-use engram_index::{BrainIndex, VaultStore};
-use engram_protocol::DaemonEventKind;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use thatthing_core::{VaultPaths, capture_write_lock, parse_capture_markdown};
+use thatthing_index::{BrainIndex, VaultStore};
+use thatthing_protocol::DaemonEventKind;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PathChange {
@@ -30,7 +30,7 @@ pub(crate) fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Re
     let canon_root = std::fs::canonicalize(&paths.root).ok();
 
     std::thread::Builder::new()
-        .name("engram-capture-watcher".into())
+        .name("thatthing-capture-watcher".into())
         .spawn(move || {
             let _keep_alive = debouncer;
             let _runtime = runtime.enter();
@@ -150,7 +150,7 @@ fn sync_capture_path_with_root(
     if rel == "profile.md" {
         return Ok(PathChange::ProfileChanged);
     }
-    if !rel.starts_with("captures/") || engram_core::is_auxiliary_capture_file(&rel) {
+    if !rel.starts_with("captures/") || thatthing_core::is_auxiliary_capture_file(&rel) {
         return Ok(PathChange::Ignored);
     }
     if !abs.exists() {

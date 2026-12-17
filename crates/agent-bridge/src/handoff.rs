@@ -1,10 +1,10 @@
 use crate::proc::{redact, truncate_chars};
 use anyhow::{Context, Result, anyhow, bail};
-use engram_protocol::{CaptureItem, LinkTargetKind};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 use std::time::Duration;
+use thatthing_protocol::{CaptureItem, LinkTargetKind};
 use url::Url;
 
 fn shared_mcp_client() -> Result<&'static reqwest::Client> {
@@ -447,7 +447,7 @@ pub fn handoff_title(instruction: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use engram_protocol::{CaptureFrontmatter, CaptureLink, CaptureType, LinkSource};
+    use thatthing_protocol::{CaptureFrontmatter, CaptureLink, CaptureType, LinkSource};
 
     pub(crate) fn capture(id: &str, title: &str, body: &str) -> CaptureItem {
         CaptureItem {

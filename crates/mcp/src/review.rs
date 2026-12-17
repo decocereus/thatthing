@@ -1,9 +1,9 @@
 use crate::policy::{EffectivePolicy, SpaceScope};
 use crate::{arg_str, card, ok_json};
 use anyhow::Result;
-use engram_index::{CaptureFilter, OverlapReason, ReviewOptions, SemanticEngine, VaultStore};
-use engram_protocol::SearchHit;
 use serde_json::{Value, json};
+use thatthing_index::{CaptureFilter, OverlapReason, ReviewOptions, SemanticEngine, VaultStore};
+use thatthing_protocol::SearchHit;
 
 const DEFAULT_STALE_DAYS: u64 = 180;
 const DEFAULT_LIMIT: u64 = 20;

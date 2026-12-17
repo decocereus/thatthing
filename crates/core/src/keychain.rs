@@ -1,14 +1,14 @@
 use anyhow::{Context, Result, bail};
-use engram_protocol::EngramConfig;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use thatthing_protocol::ThatThingConfig;
 
 use crate::config::expand_tilde;
 use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
 
-pub const KEYCHAIN_BACKEND_ENV: &str = "ENGRAM_KEYCHAIN_BACKEND";
-pub const SYNC_TOKEN_SERVICE: &str = "ai.engram.sync";
+pub const KEYCHAIN_BACKEND_ENV: &str = "THATTHING_KEYCHAIN_BACKEND";
+pub const SYNC_TOKEN_SERVICE: &str = "app.thatthing.sync";
 
 const MAX_ACCOUNT_PART_BYTES: usize = 200;
 /// Kept well under macOS `/usr/bin/security -i`'s 4096-byte `fgets` line buffer (after
@@ -66,14 +66,14 @@ impl SecretStore {
                 check_token(token)?;
                 let _lock = lock_file_store(path)?;
                 let mut map = read_file_store(path)?;
-                map.insert(file_key(&account), token.to_string());
+                map.insert(file_key(SYNC_TOKEN_SERVICE, &account), token.to_string());
                 write_file_store(path, &map)?;
                 Ok(true)
             }
             Self::MacKeychain => {
                 let account = sync_account(vault_id, device_id)?;
                 check_token(token)?;
-                mac::store(&account, token)
+                mac::store(SYNC_TOKEN_SERVICE, &account, token)
             }
         }
     }
@@ -83,9 +83,9 @@ impl SecretStore {
             Self::Disabled => Ok(None),
             Self::File(path) => {
                 let account = sync_account(vault_id, device_id)?;
-                Ok(read_file_store(path)?.remove(&file_key(&account)))
+                Ok(read_file_store(path)?.remove(&file_key(SYNC_TOKEN_SERVICE, &account)))
             }
-            Self::MacKeychain => mac::load(&sync_account(vault_id, device_id)?),
+            Self::MacKeychain => mac::load(SYNC_TOKEN_SERVICE, &sync_account(vault_id, device_id)?),
         }
     }
 
@@ -94,9 +94,11 @@ impl SecretStore {
             Self::Disabled => Ok(false),
             Self::File(path) => {
                 let account = sync_account(vault_id, device_id)?;
-                Ok(read_file_store(path)?.contains_key(&file_key(&account)))
+                Ok(read_file_store(path)?.contains_key(&file_key(SYNC_TOKEN_SERVICE, &account)))
             }
-            Self::MacKeychain => mac::exists(&sync_account(vault_id, device_id)?),
+            Self::MacKeychain => {
+                mac::exists(SYNC_TOKEN_SERVICE, &sync_account(vault_id, device_id)?)
+            }
         }
     }
 
@@ -107,16 +109,61 @@ impl SecretStore {
                 let account = sync_account(vault_id, device_id)?;
                 let _lock = lock_file_store(path)?;
                 let mut map = read_file_store(path)?;
-                if map.remove(&file_key(&account)).is_some() {
+                if map
+                    .remove(&file_key(SYNC_TOKEN_SERVICE, &account))
+                    .is_some()
+                {
                     write_file_store(path, &map)?;
                 }
                 Ok(())
             }
-            Self::MacKeychain => mac::delete(&sync_account(vault_id, device_id)?),
+            Self::MacKeychain => {
+                mac::delete(SYNC_TOKEN_SERVICE, &sync_account(vault_id, device_id)?)
+            }
         }
     }
 
-    pub fn resolve_sync_token(&self, cfg: &EngramConfig) -> Option<String> {
+    /// Moves the sync token for `vault_id`/`device_id` from the item stored under
+    /// `old_service` to [`SYNC_TOKEN_SERVICE`]. Returns whether a token moved. Reads the old
+    /// item once and touches nothing when the store is disabled or holds no old token.
+    pub fn move_sync_token(
+        &self,
+        old_service: &str,
+        vault_id: &str,
+        device_id: &str,
+    ) -> Result<bool> {
+        if old_service == SYNC_TOKEN_SERVICE {
+            return Ok(false);
+        }
+        let account = sync_account(vault_id, device_id)?;
+        match self {
+            Self::Disabled => Ok(false),
+            Self::File(path) => {
+                let _lock = lock_file_store(path)?;
+                let mut map = read_file_store(path)?;
+                let Some(token) = map.remove(&file_key(old_service, &account)) else {
+                    return Ok(false);
+                };
+                map.entry(file_key(SYNC_TOKEN_SERVICE, &account))
+                    .or_insert(token);
+                write_file_store(path, &map)?;
+                Ok(true)
+            }
+            Self::MacKeychain => {
+                let Some(token) = mac::load(old_service, &account)? else {
+                    return Ok(false);
+                };
+                if !mac::exists(SYNC_TOKEN_SERVICE, &account)? {
+                    check_token(&token)?;
+                    mac::store(SYNC_TOKEN_SERVICE, &account, &token)?;
+                }
+                mac::delete(old_service, &account)?;
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn resolve_sync_token(&self, cfg: &ThatThingConfig) -> Option<String> {
         let stored = cfg
             .sync
             .vault_id
@@ -174,8 +221,8 @@ fn lock_file_store(path: &Path) -> Result<FileLock> {
     FileLock::acquire(&parent.join(format!(".{name}.lock")))
 }
 
-fn file_key(account: &str) -> String {
-    format!("{SYNC_TOKEN_SERVICE}/{account}")
+fn file_key(service: &str, account: &str) -> String {
+    format!("{service}/{account}")
 }
 
 fn read_file_store(path: &Path) -> Result<BTreeMap<String, String>> {
@@ -194,7 +241,7 @@ fn write_file_store(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
 }
 
 mod mac {
-    use super::{MAX_SECURITY_CMD_BYTES, SYNC_TOKEN_SERVICE};
+    use super::MAX_SECURITY_CMD_BYTES;
     use anyhow::{Context, Result, anyhow, bail};
     use std::io::{Read, Write};
     use std::process::{Child, Command, Stdio};
@@ -306,10 +353,10 @@ mod mac {
         })
     }
 
-    pub(super) fn store(account: &str, token: &str) -> Result<bool> {
+    pub(super) fn store(service: &str, account: &str, token: &str) -> Result<bool> {
         // `-U` replaces an existing item. The command goes over stdin so the token stays out of `ps`.
         let command = format!(
-            "add-generic-password -U -l \"That Thing sync\" -s \"{SYNC_TOKEN_SERVICE}\" -a \"{account}\" -w \"{token}\"\n"
+            "add-generic-password -U -l \"That Thing sync\" -s \"{service}\" -a \"{account}\" -w \"{token}\"\n"
         );
         if command.len() > MAX_SECURITY_CMD_BYTES {
             bail!("Keychain command exceeds macOS security line buffer");
@@ -322,22 +369,15 @@ mod mac {
                 ran.code
             );
         }
-        if !exists(account)? {
+        if !exists(service, account)? {
             bail!("the Keychain did not keep the sync token");
         }
         Ok(true)
     }
 
-    pub(super) fn load(account: &str) -> Result<Option<String>> {
+    pub(super) fn load(service: &str, account: &str) -> Result<Option<String>> {
         let ran = run(
-            &[
-                "find-generic-password",
-                "-s",
-                SYNC_TOKEN_SERVICE,
-                "-a",
-                account,
-                "-w",
-            ],
+            &["find-generic-password", "-s", service, "-a", account, "-w"],
             None,
         )?;
         match ran.code {
@@ -354,15 +394,9 @@ mod mac {
         }
     }
 
-    pub(super) fn exists(account: &str) -> Result<bool> {
+    pub(super) fn exists(service: &str, account: &str) -> Result<bool> {
         let ran = run(
-            &[
-                "find-generic-password",
-                "-s",
-                SYNC_TOKEN_SERVICE,
-                "-a",
-                account,
-            ],
+            &["find-generic-password", "-s", service, "-a", account],
             None,
         )?;
         match ran.code {
@@ -372,15 +406,9 @@ mod mac {
         }
     }
 
-    pub(super) fn delete(account: &str) -> Result<()> {
+    pub(super) fn delete(service: &str, account: &str) -> Result<()> {
         let ran = run(
-            &[
-                "delete-generic-password",
-                "-s",
-                SYNC_TOKEN_SERVICE,
-                "-a",
-                account,
-            ],
+            &["delete-generic-password", "-s", service, "-a", account],
             None,
         )?;
         match ran.code {
@@ -465,15 +493,15 @@ mod tests {
         assert!(!tmp.path().join("keychain.json").exists());
     }
 
-    fn sync_cfg(vault: Option<&str>, config_token: Option<&str>) -> EngramConfig {
-        EngramConfig {
+    fn sync_cfg(vault: Option<&str>, config_token: Option<&str>) -> ThatThingConfig {
+        ThatThingConfig {
             version: 1,
             vault_dir: "/tmp/unused".into(),
             device_id: "dev-a".into(),
             device_name: "test".into(),
             spaces: vec![],
             decisions: Default::default(),
-            sync: engram_protocol::SyncConfig {
+            sync: thatthing_protocol::SyncConfig {
                 vault_id: vault.map(str::to_string),
                 auth_token: config_token.map(str::to_string),
                 ..Default::default()

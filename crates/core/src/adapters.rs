@@ -1,15 +1,67 @@
 use crate::fs_util::{SymlinkPolicy, atomic_write};
+use crate::legacy::{LEGACY_BINARY_NAME, LEGACY_MCP_SERVER_NAME};
 use crate::secrets::scrub_mcp_server;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use engram_protocol::{HarnessId, HarnessReport, McpServerDef, McpTransport, ScanReport};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use thatthing_protocol::{HarnessId, HarnessReport, McpServerDef, McpTransport, ScanReport};
 
-pub use engram_protocol::McpRegistration;
+pub use thatthing_protocol::McpRegistration;
+
+/// The name That Thing registers its MCP server under in each app's config.
+pub const MCP_SERVER_NAME: &str = "thatthing";
+/// The CLI binary that serves MCP over stdio.
+pub const BINARY_NAME: &str = "thing";
+
+/// Whether `def` runs That Thing's stdio MCP server: the `thing` binary (or its name from
+/// before the rename) with the `mcp` subcommand. Other entries, including HTTP ones, are the
+/// user's and are never rewritten or removed under a legacy name.
+pub fn launches_our_server(def: &McpServerDef) -> bool {
+    let McpTransport::Stdio { command, args, .. } = &def.transport else {
+        return false;
+    };
+    let bin = Path::new(command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    matches!(bin, BINARY_NAME | LEGACY_BINARY_NAME) && args.iter().any(|a| a == "mcp")
+}
+
+/// Whether an entry named `def.name` counts as That Thing's server: every entry under
+/// [`MCP_SERVER_NAME`], and an entry under the pre-rename name only when it launches ours.
+fn is_our_entry(def: &McpServerDef) -> bool {
+    def.name == MCP_SERVER_NAME || (def.name == LEGACY_MCP_SERVER_NAME && launches_our_server(def))
+}
+
+/// Whether the config at `path` has a pre-rename entry that launches our server, so
+/// registering or disconnecting may remove it.
+fn has_our_legacy_entry(path: &Path, format: &str) -> bool {
+    path.exists()
+        && parse_mcps(path, format).is_ok_and(|defs| {
+            defs.iter()
+                .any(|d| d.name == LEGACY_MCP_SERVER_NAME && launches_our_server(d))
+        })
+}
+
+/// The apps whose MCP config already runs That Thing over stdio, under the current name or
+/// the pre-rename one.
+pub fn harnesses_running_our_server(home: &Path) -> Vec<HarnessId> {
+    builtin_adapters(home)
+        .into_iter()
+        .filter(|a| {
+            a.mcp_path.exists()
+                && parse_mcps(&a.mcp_path, a.mcp_format).is_ok_and(|defs| {
+                    defs.iter()
+                        .any(|d| is_our_entry(d) && launches_our_server(d))
+                })
+        })
+        .map(|a| a.id)
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 struct AdapterDef {
@@ -80,7 +132,7 @@ fn builtin_adapters(home: &Path) -> Vec<AdapterDef> {
 }
 
 /// Whether the app is installed under `home`: its config folder or MCP file exists.
-/// The same test `scan_machine_with_home` and `register_engram_mcp_all` use.
+/// The same test `scan_machine_with_home` and `register_mcp_all` use.
 pub fn harness_detected(home: &Path, harness: &HarnessId) -> bool {
     builtin_adapters(home)
         .iter()
@@ -121,9 +173,7 @@ fn scan_adapter(adapter: &AdapterDef) -> HarnessReport {
         Vec::new()
     };
 
-    let engram_connected = mcps
-        .iter()
-        .any(|m| matches!(m.name.as_str(), "thatthing" | "engram"));
+    let connected = mcps.iter().any(is_our_entry);
 
     HarnessReport {
         id: adapter.id.clone(),
@@ -132,7 +182,7 @@ fn scan_adapter(adapter: &AdapterDef) -> HarnessReport {
         root_dir: adapter.root_dir.to_string_lossy().to_string(),
         mcps,
         warnings,
-        engram_connected,
+        connected,
     }
 }
 
@@ -355,26 +405,23 @@ fn parse_codex_mcp_entry(
     None
 }
 
-pub fn register_engram_mcp(
+pub fn register_mcp(
     home: &Path,
     harness: &HarnessId,
-    engram_bin: &str,
+    thing_bin: &str,
     vault_dir: &str,
 ) -> Result<PathBuf> {
     let adapter = builtin_adapters(home)
         .into_iter()
         .find(|a| &a.id == harness)
         .with_context(|| format!("unknown harness {}", harness))?;
-    register_adapter_mcp(&adapter, engram_bin, vault_dir)
+    register_adapter_mcp(&adapter, thing_bin, vault_dir)
 }
 
-fn register_adapter_mcp(
-    adapter: &AdapterDef,
-    engram_bin: &str,
-    vault_dir: &str,
-) -> Result<PathBuf> {
+fn register_adapter_mcp(adapter: &AdapterDef, thing_bin: &str, vault_dir: &str) -> Result<PathBuf> {
     let mcp_path = &adapter.mcp_path;
     let profile = adapter.id.as_str();
+    let drop_legacy = has_our_legacy_entry(mcp_path, adapter.mcp_format);
 
     match adapter.mcp_format {
         "claude_json" | "antigravity_json" => {
@@ -387,11 +434,13 @@ fn register_adapter_mcp(
             let servers = servers
                 .as_object_mut()
                 .context("mcpServers must be an object")?;
-            servers.remove("engram");
+            if drop_legacy {
+                servers.remove(LEGACY_MCP_SERVER_NAME);
+            }
             servers.insert(
-                "thatthing".into(),
+                MCP_SERVER_NAME.into(),
                 serde_json::json!({
-                    "command": engram_bin,
+                    "command": thing_bin,
                     "args": ["--vault", vault_dir, "mcp", "--profile", profile]
                 }),
             );
@@ -410,12 +459,14 @@ fn register_adapter_mcp(
                 .entry("mcp")
                 .or_insert_with(|| serde_json::json!({}));
             let servers = servers.as_object_mut().context("mcp must be an object")?;
-            servers.remove("engram");
+            if drop_legacy {
+                servers.remove(LEGACY_MCP_SERVER_NAME);
+            }
             servers.insert(
-                "thatthing".into(),
+                MCP_SERVER_NAME.into(),
                 serde_json::json!({
                     "type": "local",
-                    "command": [engram_bin, "--vault", vault_dir, "mcp", "--profile", profile],
+                    "command": [thing_bin, "--vault", vault_dir, "mcp", "--profile", profile],
                     "enabled": true
                 }),
             );
@@ -441,7 +492,7 @@ fn register_adapter_mcp(
                 .and_then(toml_edit::Item::as_table_like_mut)
                 .context("mcp_servers in Codex config must be a table")?;
             let mut entry = toml_edit::Table::new();
-            entry["command"] = toml_edit::value(engram_bin);
+            entry["command"] = toml_edit::value(thing_bin);
             let mut args = toml_edit::Array::new();
             args.push("--vault");
             args.push(vault_dir);
@@ -449,8 +500,10 @@ fn register_adapter_mcp(
             args.push("--profile");
             args.push(profile);
             entry["args"] = toml_edit::value(args);
-            servers.remove("engram");
-            servers.insert("thatthing", toml_edit::Item::Table(entry));
+            if drop_legacy {
+                servers.remove(LEGACY_MCP_SERVER_NAME);
+            }
+            servers.insert(MCP_SERVER_NAME, toml_edit::Item::Table(entry));
             atomic_write(
                 mcp_path,
                 doc.to_string().as_bytes(),
@@ -472,13 +525,13 @@ pub struct McpUnregistration {
     pub removed: bool,
 }
 
-pub fn unregister_engram_mcp(home: &Path, harness: &HarnessId) -> Result<McpUnregistration> {
+pub fn unregister_mcp(home: &Path, harness: &HarnessId) -> Result<McpUnregistration> {
     let adapter = builtin_adapters(home)
         .into_iter()
         .find(|a| &a.id == harness)
         .with_context(|| format!("unknown harness {}", harness))?;
     let removed = if adapter.mcp_path.exists() {
-        remove_engram_entry(&adapter.mcp_path, adapter.mcp_format)?
+        remove_mcp_entry(&adapter.mcp_path, adapter.mcp_format)?
     } else {
         false
     };
@@ -490,7 +543,8 @@ pub fn unregister_engram_mcp(home: &Path, harness: &HarnessId) -> Result<McpUnre
     })
 }
 
-fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
+fn remove_mcp_entry(path: &Path, format: &str) -> Result<bool> {
+    let drop_legacy = has_our_legacy_entry(path, format);
     match format {
         "claude_json" | "antigravity_json" | "opencode_json" => {
             let key = if format == "opencode_json" {
@@ -503,7 +557,8 @@ fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
                 .get_mut(key)
                 .and_then(JsonValue::as_object_mut)
                 .is_some_and(|servers| {
-                    servers.remove("thatthing").is_some() | servers.remove("engram").is_some()
+                    servers.remove(MCP_SERVER_NAME).is_some()
+                        | (drop_legacy && servers.remove(LEGACY_MCP_SERVER_NAME).is_some())
                 });
             if removed {
                 atomic_write(
@@ -525,7 +580,8 @@ fn remove_engram_entry(path: &Path, format: &str) -> Result<bool> {
                 .get_mut("mcp_servers")
                 .and_then(toml_edit::Item::as_table_like_mut)
                 .is_some_and(|servers| {
-                    servers.remove("thatthing").is_some() | servers.remove("engram").is_some()
+                    servers.remove(MCP_SERVER_NAME).is_some()
+                        | (drop_legacy && servers.remove(LEGACY_MCP_SERVER_NAME).is_some())
                 });
             if removed {
                 atomic_write(
@@ -553,15 +609,11 @@ fn read_json_config(path: &Path) -> Result<JsonValue> {
     serde_json::from_str(&raw).with_context(|| format!("{} is not valid JSON", path.display()))
 }
 
-pub fn register_engram_mcp_all(
-    home: &Path,
-    engram_bin: &str,
-    vault_dir: &str,
-) -> Vec<McpRegistration> {
+pub fn register_mcp_all(home: &Path, thing_bin: &str, vault_dir: &str) -> Vec<McpRegistration> {
     builtin_adapters(home)
         .into_iter()
         .filter(|a| a.root_dir.exists() || a.mcp_path.exists())
-        .map(|a| match register_adapter_mcp(&a, engram_bin, vault_dir) {
+        .map(|a| match register_adapter_mcp(&a, thing_bin, vault_dir) {
             Ok(p) => McpRegistration {
                 harness: a.id.clone(),
                 display_name: a.display_name.clone(),
@@ -610,7 +662,7 @@ mod tests {
             .find(|h| h.id == HarnessId::ClaudeCode)
             .unwrap();
         assert!(claude.detected);
-        assert!(!claude.engram_connected);
+        assert!(!claude.connected);
         assert_eq!(claude.mcps.len(), 1);
         assert_eq!(claude.mcps[0].scrubbed_secrets, vec!["Authorization"]);
 
@@ -624,38 +676,13 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_updates_the_legacy_server_in_place() {
-        let home = TempDir::new().unwrap();
-        let path = home.path().join(".cursor/mcp.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"mcpServers":{"engram":{"command":"legacy"},"other":{"command":"unchanged"}}}"#,
-        )
-        .unwrap();
-        let report = scan_machine_with_home(home.path()).unwrap();
-        assert!(
-            report
-                .harnesses
-                .iter()
-                .any(|h| h.id == HarnessId::Cursor && h.engram_connected)
-        );
-        register_engram_mcp(home.path(), &HarnessId::Cursor, "/bin/thing", "/vault").unwrap();
-        let config = read_json_config(&path).unwrap();
-        assert!(config["mcpServers"].get("engram").is_none());
-        assert_eq!(config["mcpServers"]["thatthing"]["command"], "/bin/thing");
-        assert_eq!(config["mcpServers"]["other"]["command"], "unchanged");
-    }
-
-    #[test]
-    fn register_engram_mcp_across_all_builtin_harnesses() {
+    fn register_mcp_across_all_builtin_harnesses() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
-        let vault = init_vault(home.join("Engram")).unwrap();
+        let vault = init_vault(home.join("ThatThing")).unwrap();
 
         for h in HarnessId::builtins() {
-            let written =
-                register_engram_mcp(home, h, "/usr/local/bin/engram", &vault.vault_dir).unwrap();
+            let written = register_mcp(home, h, "/usr/local/bin/thing", &vault.vault_dir).unwrap();
             assert!(written.exists());
         }
 
@@ -663,23 +690,19 @@ mod tests {
         for h in report.harnesses {
             assert!(
                 h.mcps.iter().any(|m| m.name == "thatthing"),
-                "engram MCP missing in {}",
+                "That Thing MCP missing in {}",
                 h.display_name
             );
-            assert!(
-                h.engram_connected,
-                "{} not marked connected",
-                h.display_name
-            );
+            assert!(h.connected, "{} not marked connected", h.display_name);
             assert!(h.detected);
         }
     }
 
     #[test]
-    fn unregister_removes_only_engram_from_json_and_codex_toml() {
+    fn unregister_removes_only_our_entries_from_json_and_codex_toml() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
-        let vault = init_vault(home.join("Engram")).unwrap();
+        let vault = init_vault(home.join("ThatThing")).unwrap();
 
         fs::create_dir_all(home.join(".cursor")).unwrap();
         fs::write(
@@ -687,12 +710,12 @@ mod tests {
             r#"{"mcpServers":{"github":{"command":"gh-mcp"}},"other":1}"#,
         )
         .unwrap();
-        register_engram_mcp(home, &HarnessId::Cursor, "/bin/engram", &vault.vault_dir).unwrap();
+        register_mcp(home, &HarnessId::Cursor, "/bin/thing", &vault.vault_dir).unwrap();
         let read = |p: &str| -> JsonValue {
             serde_json::from_str(&fs::read_to_string(home.join(p)).unwrap()).unwrap()
         };
         assert!(read(".cursor/mcp.json")["mcpServers"]["thatthing"].is_object());
-        let out = unregister_engram_mcp(home, &HarnessId::Cursor).unwrap();
+        let out = unregister_mcp(home, &HarnessId::Cursor).unwrap();
         assert!(out.removed);
         assert_eq!(out.display_name, "Cursor");
         let cursor = read(".cursor/mcp.json");
@@ -700,11 +723,7 @@ mod tests {
         assert_eq!(cursor["mcpServers"]["github"]["command"], "gh-mcp");
         assert_eq!(cursor["other"], 1);
         let before = fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
-        assert!(
-            !unregister_engram_mcp(home, &HarnessId::Cursor)
-                .unwrap()
-                .removed
-        );
+        assert!(!unregister_mcp(home, &HarnessId::Cursor).unwrap().removed);
         assert_eq!(
             fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             before
@@ -716,16 +735,12 @@ mod tests {
             r#"{"mcp":{"linear":{"type":"remote"}},"theme":"x"}"#,
         )
         .unwrap();
-        register_engram_mcp(home, &HarnessId::OpenCode, "/bin/engram", &vault.vault_dir).unwrap();
+        register_mcp(home, &HarnessId::OpenCode, "/bin/thing", &vault.vault_dir).unwrap();
         assert_eq!(
             read(".config/opencode/opencode.json")["mcp"]["thatthing"]["command"][5],
             "opencode"
         );
-        assert!(
-            unregister_engram_mcp(home, &HarnessId::OpenCode)
-                .unwrap()
-                .removed
-        );
+        assert!(unregister_mcp(home, &HarnessId::OpenCode).unwrap().removed);
         let oc = read(".config/opencode/opencode.json");
         assert!(oc["mcp"].get("thatthing").is_none());
         assert_eq!(
@@ -736,37 +751,37 @@ mod tests {
         fs::create_dir_all(home.join(".codex")).unwrap();
         let original = "# my codex config\nmodel = \"o4\"\n\n[mcp_servers.node_repl]\ncommand = \"node\" # keep me\n";
         fs::write(home.join(".codex/config.toml"), original).unwrap();
-        register_engram_mcp(home, &HarnessId::Codex, "/bin/engram", &vault.vault_dir).unwrap();
+        register_mcp(home, &HarnessId::Codex, "/bin/thing", &vault.vault_dir).unwrap();
         let registered = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(registered.contains("[mcp_servers.thatthing]"));
         assert!(registered.contains(r#""--profile""#) && registered.contains(r#""codex""#));
-        let out = unregister_engram_mcp(home, &HarnessId::Codex).unwrap();
+        let out = unregister_mcp(home, &HarnessId::Codex).unwrap();
         assert!(out.removed);
         assert!(out.file.ends_with("config.toml"));
         assert_eq!(
             fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
             original
         );
-        assert!(
-            !unregister_engram_mcp(home, &HarnessId::Codex)
-                .unwrap()
-                .removed
-        );
+        assert!(!unregister_mcp(home, &HarnessId::Codex).unwrap().removed);
 
-        let windsurf = unregister_engram_mcp(home, &HarnessId::Windsurf).unwrap();
+        let windsurf = unregister_mcp(home, &HarnessId::Windsurf).unwrap();
         assert!(!windsurf.removed);
         assert!(!home.join(".codeium/windsurf/mcp_config.json").exists());
         for dir in [".cursor", ".codex", ".config/opencode"] {
             let stray = fs::read_dir(home.join(dir))
                 .unwrap()
                 .filter_map(|e| e.ok())
-                .any(|e| e.file_name().to_string_lossy().starts_with(".engram-tmp-"));
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".thatthing-tmp-")
+                });
             assert!(!stray, "temp file left in {dir}");
         }
 
         let report = scan_machine_with_home(home).unwrap();
-        assert!(report.harnesses.iter().all(|h| !h.engram_connected));
-        assert!(unregister_engram_mcp(home, &HarnessId::Custom("nope".into())).is_err());
+        assert!(report.harnesses.iter().all(|h| !h.connected));
+        assert!(unregister_mcp(home, &HarnessId::Custom("nope".into())).is_err());
     }
 
     #[cfg(unix)]
@@ -777,13 +792,13 @@ mod tests {
         fs::create_dir_all(home.join("dotfiles")).unwrap();
         fs::write(
             home.join("dotfiles/claude.json"),
-            r#"{"mcpServers":{"engram":{"command":"x"},"a":{"command":"y"}}}"#,
+            r#"{"mcpServers":{"thatthing":{"command":"x"},"a":{"command":"y"}}}"#,
         )
         .unwrap();
         std::os::unix::fs::symlink(home.join("dotfiles/claude.json"), home.join(".claude.json"))
             .unwrap();
         assert!(
-            unregister_engram_mcp(home, &HarnessId::ClaudeCode)
+            unregister_mcp(home, &HarnessId::ClaudeCode)
                 .unwrap()
                 .removed
         );
@@ -796,7 +811,7 @@ mod tests {
         let v: JsonValue =
             serde_json::from_str(&fs::read_to_string(home.join("dotfiles/claude.json")).unwrap())
                 .unwrap();
-        assert!(v["mcpServers"].get("engram").is_none());
+        assert!(v["mcpServers"].get("thatthing").is_none());
         assert_eq!(v["mcpServers"]["a"]["command"], "y");
     }
 
@@ -804,7 +819,7 @@ mod tests {
     fn register_all_targets_only_installed_harnesses_and_preserves_keys() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
-        let vault = init_vault(home.join("Engram")).unwrap();
+        let vault = init_vault(home.join("ThatThing")).unwrap();
 
         fs::create_dir_all(home.join(".cursor")).unwrap();
         fs::write(
@@ -815,7 +830,7 @@ mod tests {
         fs::create_dir_all(home.join(".codeium/windsurf")).unwrap();
         fs::write(home.join(".codeium/windsurf/mcp_config.json"), "").unwrap();
 
-        let results = register_engram_mcp_all(home, "/bin/engram", &vault.vault_dir);
+        let results = register_mcp_all(home, "/bin/thing", &vault.vault_dir);
         let ids: Vec<HarnessId> = results.iter().map(|r| r.harness.clone()).collect();
         assert_eq!(ids, vec![HarnessId::Cursor, HarnessId::Windsurf]);
         assert!(results.iter().all(|r| r.error.is_none()));
@@ -836,6 +851,6 @@ mod tests {
             .find(|h| h.id == HarnessId::ClaudeDesktop)
             .unwrap();
         assert!(!claude_desktop.detected);
-        assert!(!claude_desktop.engram_connected);
+        assert!(!claude_desktop.connected);
     }
 }

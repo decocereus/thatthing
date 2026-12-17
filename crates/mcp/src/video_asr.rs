@@ -4,14 +4,14 @@ use crate::video::{
     sanitize_stderr,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use engram_index::CaptionSegment;
-use engram_protocol::{
-    DetectedAsrModel, VideoModelDownloadState, VideoTranscriptionConfig, VideoTranscriptionStatus,
-};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thatthing_index::CaptionSegment;
+use thatthing_protocol::{
+    DetectedAsrModel, VideoModelDownloadState, VideoTranscriptionConfig, VideoTranscriptionStatus,
+};
 use tokio::sync::watch;
 
 pub const COHERE_MODEL_ID: &str = "mlx-community/cohere-transcribe-2.0-8bit";
@@ -446,7 +446,7 @@ pub fn detect_local_asr_status(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let custom = engram_core::config::expand_tilde(raw_custom);
+        let custom = thatthing_core::config::expand_tilde(raw_custom);
         if let Some(bytes) = inspect_cohere_mlx_dir(&custom) {
             if seen_paths.insert(custom.clone()) {
                 detected.push(DetectedAsrModel {
@@ -723,7 +723,7 @@ pub async fn transcribe_media_locally(
     })?;
 
     let tmp = tempfile::Builder::new()
-        .prefix("engram-asr-")
+        .prefix("thatthing-asr-")
         .tempdir()
         .context("failed to create temporary directory for local transcription")?;
     let wav_path = tmp.path().join("audio16k.wav");

@@ -1,4 +1,4 @@
-You are helping me build or update my personal context profile in That Thing (`~/Engram/profile.md`), which any AI harness connected to That Thing can read on demand via `brain_profile_get`.
+You are helping me build or update my personal context profile in That Thing (`~/ThatThing/profile.md`), which any AI harness connected to That Thing can read on demand via `brain_profile_get`.
 
 Follow these rules strictly:
 1. First call `brain_profile_get` to see what That Thing already knows so you never re-ask facts I already shared.

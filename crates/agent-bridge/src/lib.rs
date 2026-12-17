@@ -16,18 +16,18 @@ pub use handoff::{
 };
 pub use probe::{HARNESSES, T3_CODE_ID};
 
-use engram_protocol::{
-    AgentBridgeConfig, AskEvent, CaptureItem, HandoffRequest, HandoffResponse, HarnessAuthState,
-    HarnessProtocol, HarnessStatus,
-};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use thatthing_protocol::{
+    AgentBridgeConfig, AskEvent, CaptureItem, HandoffRequest, HandoffResponse, HarnessAuthState,
+    HarnessProtocol, HarnessStatus,
+};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
-pub const T3_MCP_URL_ENV: &str = "ENGRAM_T3_MCP_URL";
-pub const SEARCH_PATH_ENV: &str = "ENGRAM_HARNESS_SEARCH_PATH";
+pub const T3_MCP_URL_ENV: &str = "THATTHING_T3_MCP_URL";
+pub const SEARCH_PATH_ENV: &str = "THATTHING_HARNESS_SEARCH_PATH";
 
 /// Which That Thing tools an Ask harness may call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

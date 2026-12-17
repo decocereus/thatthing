@@ -8,21 +8,21 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use engram_agent_bridge::{AgentBridge, BridgeError, BridgeOptions, McpEndpoint};
-use engram_core::{ConfigFileLock, SecretStore, VaultPaths, load_or_init_config, lock_config};
-use engram_crypto::VaultKey;
-use engram_index::{
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use thatthing_agent_bridge::{AgentBridge, BridgeError, BridgeOptions, McpEndpoint};
+use thatthing_core::{ConfigFileLock, SecretStore, VaultPaths, load_or_init_config, lock_config};
+use thatthing_crypto::VaultKey;
+use thatthing_index::{
     DecisionEngine, ENRICHMENT_PENDING, LocalDecisionsEngine, PatchError, SemanticEngine,
     SpaceError, VaultStore, build_decision_engine, needs_enrichment_sweep, relink_automatic,
     relink_is_current, titles,
 };
-use engram_protocol::{
+use thatthing_protocol::{
     ApiErrorBody, CaptureItem, DaemonEvent, DaemonEventKind, VideoModelDownloadState,
 };
-use engram_sync::{CaptureTouch, SyncCycleReport, SyncEngine, VaultIndexSink};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use thatthing_sync::{CaptureTouch, SyncCycleReport, SyncEngine, VaultIndexSink};
 use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 
 pub(crate) const MAX_BACKGROUND_ENRICHMENTS: usize = 4;
@@ -143,7 +143,7 @@ impl VaultIndexSink for VaultStoreIndexSink {
     }
 }
 
-pub(crate) fn log_reindex(result: anyhow::Result<engram_index::ReindexReport>) {
+pub(crate) fn log_reindex(result: anyhow::Result<thatthing_index::ReindexReport>) {
     match result {
         Ok(report) => {
             for line in report.warnings() {
@@ -180,7 +180,7 @@ pub struct DaemonState {
     harness_home: Option<PathBuf>,
     pub(crate) mcp_sessions: Arc<std::sync::Mutex<McpSessions>>,
     pub(crate) video_download: Arc<std::sync::Mutex<VideoModelDownloadTracker>>,
-    pub(crate) video_tools: engram_mcp::video::VideoToolConfig,
+    pub(crate) video_tools: thatthing_mcp::video::VideoToolConfig,
     pub(crate) import_jobs: Arc<std::sync::Mutex<crate::import::ImportJobs>>,
 }
 
@@ -222,7 +222,7 @@ impl DaemonState {
             harness_home: None,
             mcp_sessions: Arc::default(),
             video_download: Arc::default(),
-            video_tools: engram_mcp::video::VideoToolConfig::default(),
+            video_tools: thatthing_mcp::video::VideoToolConfig::default(),
             import_jobs: Arc::default(),
             store,
             vault_root,
@@ -232,7 +232,7 @@ impl DaemonState {
     #[cfg(test)]
     pub(crate) fn with_video_tools(
         mut self,
-        video_tools: engram_mcp::video::VideoToolConfig,
+        video_tools: thatthing_mcp::video::VideoToolConfig,
     ) -> Self {
         self.video_tools = video_tools;
         self
@@ -292,7 +292,7 @@ impl DaemonState {
     }
 
     pub fn configured_bridge(vault_root: &Path, mcp: Option<McpEndpoint>) -> AgentBridge {
-        let config = engram_core::load_config(&VaultPaths::from_root(vault_root))
+        let config = thatthing_core::load_config(&VaultPaths::from_root(vault_root))
             .map(|c| c.agent_bridge)
             .unwrap_or_default();
         let mut opts = BridgeOptions::from_env(config, vault_root);
@@ -306,7 +306,7 @@ impl DaemonState {
     }
 
     pub fn configured_decisions(vault_root: &Path) -> Arc<dyn DecisionEngine> {
-        match engram_core::load_config(&VaultPaths::from_root(vault_root)) {
+        match thatthing_core::load_config(&VaultPaths::from_root(vault_root)) {
             Ok(cfg) => build_decision_engine(&cfg),
             Err(_) => Arc::new(LocalDecisionsEngine::new(Default::default())),
         }
@@ -554,7 +554,7 @@ impl DaemonState {
         });
     }
 
-    /// Gives a note saved without a title a few-word one ([`engram_index::titles`]): from an
+    /// Gives a note saved without a title a few-word one ([`thatthing_index::titles`]): from an
     /// installed agent harness when one is ready, else from the note's first sentence. Runs in the
     /// background; a title the user sets meanwhile is kept.
     pub fn spawn_short_title(&self, id: String) {

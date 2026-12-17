@@ -1,12 +1,12 @@
 use crate::state::{ApiError, ApiResult, DaemonState};
 use axum::{Json, extract::State, http::StatusCode};
-use engram_crypto::VaultKey;
-use engram_protocol::{
-    EngramConfig, RegisterDeviceResponse, SyncRegisterRequest, SyncRegisterResponse,
-};
-use engram_sync::SyncCycleReport;
 use serde::Deserialize;
 use std::path::PathBuf;
+use thatthing_crypto::VaultKey;
+use thatthing_protocol::{
+    RegisterDeviceResponse, SyncRegisterRequest, SyncRegisterResponse, ThatThingConfig,
+};
+use thatthing_sync::SyncCycleReport;
 use tokio::sync::OwnedMutexGuard;
 
 #[derive(Deserialize)]
@@ -65,7 +65,7 @@ async fn commit_registration_surviving_cancellation(
     key: VaultKey,
     target_changed: bool,
     sync_guard: OwnedMutexGuard<()>,
-) -> Result<(EngramConfig, OwnedMutexGuard<()>), ApiError> {
+) -> Result<(ThatThingConfig, OwnedMutexGuard<()>), ApiError> {
     let committed = tokio::spawn(async move {
         let _config = st.config_lock.lock().await;
         let cfg = st
@@ -88,7 +88,7 @@ pub(crate) async fn api_sync_register(
     State(st): State<DaemonState>,
     Json(req): Json<SyncRegisterRequest>,
 ) -> ApiResult<SyncRegisterResponse> {
-    let server_url = engram_agent_bridge::validate_http_url(&req.server_url, "server_url")
+    let server_url = thatthing_agent_bridge::validate_http_url(&req.server_url, "server_url")
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let server_url = server_url.as_str().trim_end_matches('/').to_string();
     if req.passphrase.trim().is_empty() {

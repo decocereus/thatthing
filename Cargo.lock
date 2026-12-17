@@ -580,231 +580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engram-agent-bridge"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "chrono",
- "dirs",
- "engram-protocol",
- "futures-util",
- "reqwest",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "engram-cli"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "dirs",
- "engram-core",
- "engram-crypto",
- "engram-daemon",
- "engram-index",
- "engram-mcp",
- "engram-protocol",
- "engram-server",
- "engram-sync",
- "reqwest",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "engram-core"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "blake3",
- "chrono",
- "dirs",
- "engram-crypto",
- "engram-protocol",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "toml",
- "toml_edit",
- "ulid",
- "url",
- "uuid",
- "walkdir",
-]
-
-[[package]]
-name = "engram-crypto"
-version = "2.0.1"
-dependencies = [
- "argon2",
- "base64 0.22.1",
- "blake3",
- "chacha20poly1305",
- "rand 0.8.8",
- "thiserror",
- "zeroize",
-]
-
-[[package]]
-name = "engram-daemon"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "chrono",
- "dirs",
- "engram-agent-bridge",
- "engram-core",
- "engram-crypto",
- "engram-index",
- "engram-mcp",
- "engram-protocol",
- "engram-server",
- "engram-sync",
- "futures-util",
- "notify-debouncer-mini",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "engram-index"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "blake3",
- "cc",
- "chrono",
- "engram-core",
- "engram-protocol",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "engram-mcp"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "dirs",
- "engram-core",
- "engram-index",
- "engram-protocol",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "engram-protocol"
-version = "2.0.1"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "engram-server"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "chrono",
- "engram-protocol",
- "hex",
- "hmac",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "engram-sync"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "engram-core",
- "engram-crypto",
- "engram-protocol",
- "engram-server",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "url",
- "walkdir",
-]
-
-[[package]]
-name = "engram-tunnel"
-version = "2.0.1"
-dependencies = [
- "anyhow",
- "axum",
- "engram-core",
- "reqwest",
- "serde_json",
- "subtle",
- "tempfile",
- "tokio",
- "tower",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2673,6 +2448,231 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "thatthing-agent-bridge"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "dirs",
+ "futures-util",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "thatthing-protocol",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "thatthing-cli"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "dirs",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "thatthing-core",
+ "thatthing-crypto",
+ "thatthing-daemon",
+ "thatthing-index",
+ "thatthing-mcp",
+ "thatthing-protocol",
+ "thatthing-server",
+ "thatthing-sync",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "thatthing-core"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "dirs",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thatthing-crypto",
+ "thatthing-protocol",
+ "toml",
+ "toml_edit",
+ "ulid",
+ "url",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "thatthing-crypto"
+version = "2.0.1"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "blake3",
+ "chacha20poly1305",
+ "rand 0.8.8",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "thatthing-daemon"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "dirs",
+ "futures-util",
+ "notify-debouncer-mini",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thatthing-agent-bridge",
+ "thatthing-core",
+ "thatthing-crypto",
+ "thatthing-index",
+ "thatthing-mcp",
+ "thatthing-protocol",
+ "thatthing-server",
+ "thatthing-sync",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "thatthing-index"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "blake3",
+ "cc",
+ "chrono",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thatthing-core",
+ "thatthing-protocol",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "thatthing-mcp"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "dirs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thatthing-core",
+ "thatthing-index",
+ "thatthing-protocol",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "thatthing-protocol"
+version = "2.0.1"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "thatthing-server"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "hex",
+ "hmac",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thatthing-protocol",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "thatthing-sync"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thatthing-core",
+ "thatthing-crypto",
+ "thatthing-protocol",
+ "thatthing-server",
+ "tokio",
+ "tracing",
+ "url",
+ "walkdir",
+]
+
+[[package]]
+name = "thatthing-tunnel"
+version = "2.0.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "reqwest",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thatthing-core",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

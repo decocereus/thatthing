@@ -18,17 +18,17 @@ members = [
 version = "2.0.1"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/engram-ai/engram"
+repository = "https://github.com/decocereus/thatthing"
 
 [workspace.dependencies]
-engram-protocol = { path = "crates/protocol" }
-engram-crypto = { path = "crates/crypto" }
-engram-core = { path = "crates/core" }
-engram-index = { path = "crates/index" }
-engram-sync = { path = "crates/sync" }
-engram-mcp = { path = "crates/mcp" }
-engram-agent-bridge = { path = "crates/agent-bridge" }
-engram-daemon = { path = "crates/daemon" }
+thatthing-protocol = { path = "crates/protocol" }
+thatthing-crypto = { path = "crates/crypto" }
+thatthing-core = { path = "crates/core" }
+thatthing-index = { path = "crates/index" }
+thatthing-sync = { path = "crates/sync" }
+thatthing-mcp = { path = "crates/mcp" }
+thatthing-agent-bridge = { path = "crates/agent-bridge" }
+thatthing-daemon = { path = "crates/daemon" }
 
 anyhow = "1"
 thiserror = "2"

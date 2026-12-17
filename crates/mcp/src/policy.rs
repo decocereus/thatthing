@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, bail};
-use engram_core::{SymlinkPolicy, VaultPaths, atomic_write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
+use thatthing_core::{SymlinkPolicy, VaultPaths, atomic_write};
 
 pub const POLICY_FILE_NAME: &str = "agent-policy.toml";
 pub const DEFAULT_PROFILE: &str = "default";

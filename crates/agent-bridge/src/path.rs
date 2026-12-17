@@ -8,8 +8,8 @@ use std::time::Duration;
 
 pub const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(2);
 
-const PATH_START_SENTINEL: &str = "__ENGRAM_PATH_START__";
-const PATH_END_SENTINEL: &str = "__ENGRAM_PATH_END__";
+const PATH_START_SENTINEL: &str = "__THATTHING_PATH_START__";
+const PATH_END_SENTINEL: &str = "__THATTHING_PATH_END__";
 
 const SYSTEM_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn sentinel_extracts_path_between_banners_and_logout_noise() {
-        let raw = "Welcome banner\n__ENGRAM_PATH_START__/opt/homebrew/bin:/usr/bin\n__ENGRAM_PATH_END__logout msg\n";
+        let raw = "Welcome banner\n__THATTHING_PATH_START__/opt/homebrew/bin:/usr/bin\n__THATTHING_PATH_END__logout msg\n";
         assert_eq!(
             extract_sentinel_path(raw).as_deref(),
             Some("/opt/homebrew/bin:/usr/bin")

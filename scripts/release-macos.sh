@@ -19,9 +19,9 @@ Options:
   --force          Replace an existing dist/<version>/.
 
 Environment:
-  NOTARY_PROFILE            notarytool keychain profile (default: thatthing-notary).
-  SPARKLE_KEY_ACCOUNT       Keychain account of the Sparkle EdDSA key (default: thatthing).
-  ENGRAM_CODESIGN_IDENTITY  Developer ID Application identity to sign with.
+  NOTARY_PROFILE               notarytool keychain profile (default: thatthing-notary).
+  SPARKLE_KEY_ACCOUNT          Keychain account of the Sparkle EdDSA key (default: thatthing).
+  THATTHING_CODESIGN_IDENTITY  Developer ID Application identity to sign with.
 EOF
 }
 
@@ -47,7 +47,7 @@ done
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 MAC_DIR="$ROOT_DIR/apps/macos"
-GITHUB_REPO="decocereus/engram"
+GITHUB_REPO="decocereus/thatthing"
 NOTARY_PROFILE="${NOTARY_PROFILE:-thatthing-notary}"
 SPARKLE_KEY_ACCOUNT="${SPARKLE_KEY_ACCOUNT:-thatthing}"
 
@@ -86,7 +86,7 @@ fi
 mkdir -p "$OUT"
 
 step "Building That Thing $VERSION ($BUILD)"
-ENGRAM_APP_OUTPUT="$APP" "$ROOT_DIR/scripts/build-macos-app.sh" --release
+THATTHING_APP_OUTPUT="$APP" "$ROOT_DIR/scripts/build-macos-app.sh" --release
 
 SPARKLE_BIN="$MAC_DIR/.build/artifacts/sparkle/Sparkle/bin"
 test -x "$SPARKLE_BIN/generate_appcast" || fail "Sparkle tools are missing from $SPARKLE_BIN"

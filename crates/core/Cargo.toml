@@ -1,12 +1,12 @@
 [package]
-name = "engram-core"
+name = "thatthing-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-engram-protocol.workspace = true
-engram-crypto.workspace = true
+thatthing-protocol.workspace = true
+thatthing-crypto.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 blake3.workspace = true

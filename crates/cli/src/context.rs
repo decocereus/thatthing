@@ -7,11 +7,11 @@
 //! nothing to say. Set `THING_CONTEXT_DEBUG=1` to see why on stderr.
 
 use clap::Args;
-use engram_daemon::resolve_stdio_daemon_url;
 use serde_json::Value;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thatthing_daemon::resolve_stdio_daemon_url;
 
 /// Most characters printed, about 1,500 tokens.
 pub const MAX_CONTEXT_CHARS: usize = 6_000;
@@ -279,13 +279,13 @@ mod tests {
     fn renders_heading_profile_and_saves() {
         let out = render(
             Some("# About Me\n- Builds That Thing\n"),
-            Some("engram"),
+            Some("thatthing"),
             &[save(1), save(2)],
         );
         assert_eq!(
             out,
             format!(
-                "{HEADING}\n\n# About Me\n- Builds That Thing\n\nSaves about engram:\n- Title 1 (why: reason 1) [01ID1]\n- Title 2 (why: reason 2) [01ID2]"
+                "{HEADING}\n\n# About Me\n- Builds That Thing\n\nSaves about thatthing:\n- Title 1 (why: reason 1) [01ID1]\n- Title 2 (why: reason 2) [01ID2]"
             )
         );
         let no_intent = Save {
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn profile_skips_the_empty_template() {
-        let template = json!({"exists": true, "content": engram_core::DEFAULT_PROFILE_TEMPLATE});
+        let template = json!({"exists": true, "content": thatthing_core::DEFAULT_PROFILE_TEMPLATE});
         assert_eq!(profile_text(&template), None);
         assert_eq!(
             profile_text(&json!({"exists": false, "content": "x"})),

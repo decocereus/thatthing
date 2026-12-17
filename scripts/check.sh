@@ -6,8 +6,8 @@ RUFF_VERSION="0.15.7"
 SHELL_SCRIPTS=(
     "$ROOT_DIR"/scripts/*.sh
     "$ROOT_DIR"/scripts/pre-push
-    "$ROOT_DIR"/.agents/skills/verify-engram/scripts/*.sh
-    "$ROOT_DIR"/.agents/skills/verify-engram-sync-formal/run-tlc.sh
+    "$ROOT_DIR"/.agents/skills/verify-thatthing/scripts/*.sh
+    "$ROOT_DIR"/.agents/skills/verify-thatthing-sync-formal/run-tlc.sh
 )
 PYTHON_PATHS=("$ROOT_DIR/scripts" "$ROOT_DIR/evals")
 
@@ -28,7 +28,7 @@ run_ruff() {
 }
 
 run_macos() {
-    echo "==> [macos] SwiftLint (correctness + Engram custom rules)"
+    echo "==> [macos] SwiftLint (correctness + That Thing custom rules)"
     require swiftlint "brew install swiftlint"
     swiftlint lint \
         --config "$ROOT_DIR/apps/macos/.swiftlint.yml" \
@@ -38,24 +38,24 @@ run_macos() {
         "$ROOT_DIR/apps/macos/Tests"
     echo "[swiftlint] OK"
 
-    echo "==> [macos] Engram semantic invariants (scripts/lint-macos.py)"
+    echo "==> [macos] That Thing semantic invariants (scripts/lint-macos.py)"
     python3 "$ROOT_DIR/scripts/lint-macos.py"
 
     echo "==> [macos] Swift unit & headless UI tests"
     (cd "$ROOT_DIR/apps/macos" && xcrun swift test)
     echo "==> [macos] Shared iPhone capture and folder handoff tests"
-    xcrun swift test --package-path "$ROOT_DIR/apps/ios/EngramCaptureKit"
+    xcrun swift test --package-path "$ROOT_DIR/apps/ios/ThatThingCaptureKit"
 }
 
 run_rust() {
     echo "==> [rust] cargo test --workspace --all-targets"
-    (cd "$ROOT_DIR" && ENGRAM_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets --locked)
+    (cd "$ROOT_DIR" && THATTHING_KEYCHAIN_BACKEND=none cargo test --workspace --all-targets --locked)
 }
 
 lint_rust() {
     echo "==> [lint-rust] rustfmt + clippy"
     (cd "$ROOT_DIR" && cargo fmt --all --check)
-    (cd "$ROOT_DIR" && ENGRAM_KEYCHAIN_BACKEND=none cargo clippy --workspace --all-targets --locked -- -D warnings)
+    (cd "$ROOT_DIR" && THATTHING_KEYCHAIN_BACKEND=none cargo clippy --workspace --all-targets --locked -- -D warnings)
 }
 
 lint_swift() {

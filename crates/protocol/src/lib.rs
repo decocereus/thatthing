@@ -226,7 +226,7 @@ pub struct HarnessReport {
     pub mcps: Vec<McpServerDef>,
     pub warnings: Vec<String>,
     #[serde(default)]
-    pub engram_connected: bool,
+    pub connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,7 +236,7 @@ pub struct ScanReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EngramConfig {
+pub struct ThatThingConfig {
     pub version: u32,
     pub vault_dir: String,
     #[serde(default)]
@@ -286,7 +286,7 @@ pub struct AgentBridgeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_harness: Option<String>,
     /// T3 Code MCP endpoint for handoffs, e.g. `http://127.0.0.1:3773/mcp`.
-    /// `ENGRAM_T3_MCP_URL` is used when this is unset.
+    /// `THATTHING_T3_MCP_URL` is used when this is unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t3_code_mcp_url: Option<String>,
     pub ask_timeout_secs: u64,
@@ -561,7 +561,7 @@ impl LinkTargetKind {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum LinkSource {
-    /// Found by Engram (embedding similarity). Never overwrites `agent` or `user` links.
+    /// Found by That Thing (embedding similarity). Never overwrites `agent` or `user` links.
     Auto,
     /// Made by an AI agent over MCP. Never overwritten by `auto` links.
     Agent,

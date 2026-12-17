@@ -2,14 +2,14 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use engram_index::{BrainIndex, CaptureFilter, SemanticQuery};
-use engram_protocol::{CaptureFrontmatter, CaptureItem, CaptureType, SearchHit};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
+use thatthing_index::{BrainIndex, CaptureFilter, SemanticQuery};
+use thatthing_protocol::{CaptureFrontmatter, CaptureItem, CaptureType, SearchHit};
 
 pub const TOP_K: usize = 10;
 pub const CLASSES: &[&str] = &[
@@ -249,10 +249,10 @@ pub struct TempBrain {
 impl TempBrain {
     pub fn new(label: &str) -> Result<Self> {
         let dir = tempfile::Builder::new()
-            .prefix(&format!("engram-{label}-"))
+            .prefix(&format!("thatthing-{label}-"))
             .tempdir()
             .context("creating temp vault")?;
-        let index = BrainIndex::open(dir.path().join(".engram").join("index.db"))?;
+        let index = BrainIndex::open(dir.path().join(".thatthing").join("index.db"))?;
         Ok(Self { index, dir })
     }
 

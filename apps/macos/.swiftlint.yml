@@ -23,39 +23,39 @@ only_rules:
 
 excluded:
   - .build
-  - Engram.app
+  - That Thing.app
 
 custom_rules:
   no_silently_dropped_applescript_error:
-    included: "Sources/EngramMac/.*\\.swift$"
+    included: "Sources/ThatThingMac/.*\\.swift$"
     name: "No Silently Dropped AppleScript Error"
     regex: 'executeAndReturnError\s*\(\s*nil\s*\)'
     message: "Capture AppleScript errors into a dictionary and log failures via Diagnostics.log (e.g. -1743 Automation denied)."
     severity: error
 
   no_main_thread_sleep_in_context_grabber:
-    included: "Sources/EngramMac/ContextGrabber\\.swift$"
+    included: "Sources/ThatThingMac/ContextGrabber\\.swift$"
     name: "No Blocking Sleep in ContextGrabber"
     regex: 'Thread\.sleep|usleep\(|sleep\('
     message: "ContextGrabber.capture runs synchronously on the Capture hotkey path; never sleep on the main thread."
     severity: error
 
   no_raw_has_content_for_draft_keep:
-    included: "Sources/EngramMac/UI/Capture/.*\\.swift$"
+    included: "Sources/ThatThingMac/UI/Capture/.*\\.swift$"
     name: "Use hasUserDraft, Not hasContent, for Draft Persistence"
     regex: 'hadDraft\s*=\s*(?:self\.)?model\.hasContent'
     message: "Use model.prepareForOpen(with:) / model.hasUserDraft so untouched auto-attached context does not get stuck as a draft."
     severity: error
 
   no_implicit_origin_apply_in_ui:
-    included: "Sources/EngramMac/UI/Capture/.*\\.swift$"
+    included: "Sources/ThatThingMac/UI/Capture/.*\\.swift$"
     name: "Explicit AttachmentOrigin Required on model.apply"
     regex: 'model\.apply\s*\([^,\n)]+\)'
     message: "Use model.prepareForOpen(with:) for auto-attached context or model.apply(_:, origin: .user) for explicit drops."
     severity: error
 
   no_direct_pasteboard_in_ui:
-    included: "Sources/EngramMac/UI/.*\\.swift$"
+    included: "Sources/ThatThingMac/UI/.*\\.swift$"
     name: "No Direct Clipboard Reads in UI Views"
     regex: 'NSPasteboard\.general'
     message: "Do not silently read NSPasteboard.general in UI code; read it only inside the explicit ⌘V paste handler, behind swiftlint:disable:next."
@@ -65,5 +65,5 @@ custom_rules:
     included: "(Sources|Tests)/.*\\.swift$"
     name: "No pkill/killall in Swift Code"
     regex: '"\s*(pkill|killall)\b'
-    message: "Never invoke pkill or killall; track exact PIDs so live user Engram processes are never touched."
+    message: "Never invoke pkill or killall; track exact PIDs so live user That Thing processes are never touched."
     severity: error

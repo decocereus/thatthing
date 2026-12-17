@@ -10,7 +10,7 @@ That Thing saves a note, link, or screenshot on a Mac. The design should help pe
 
 The red sun over three ink strokes follows the reflection in the lake illustration. On a dark background the strokes turn warm white. The menu bar uses a single color so macOS can adapt it to the desktop. In Quick Capture each keystroke moves one wave. When a note is saved, the sun briefly takes the color of its destination.
 
-The web mark lives in [Mark.astro](../../apps/web/src/components/Mark.astro). [EngramMark.swift](../../apps/macos/Sources/EngramMac/UI/Design/EngramMark.swift) draws the native mark and Dock icon. Update the [Finder icon](../../apps/macos/Engram.icns) and [favicon](../../apps/web/public/favicon.svg) with any changes to the silhouette.
+The web mark lives in [Mark.astro](../../apps/web/src/components/Mark.astro). [ThatThingMark.swift](../../apps/macos/Sources/ThatThingMac/UI/Design/ThatThingMark.swift) draws the native mark and Dock icon. Update the [Finder icon](../../apps/macos/ThatThing.icns) and [favicon](../../apps/web/public/favicon.svg) with any changes to the silhouette.
 
 ## Mac workspace
 

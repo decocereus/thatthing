@@ -1,15 +1,15 @@
 [package]
-name = "engram-server"
+name = "thatthing-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "engram-server"
+name = "thatthing-server"
 path = "src/main.rs"
 
 [dependencies]
-engram-protocol.workspace = true
+thatthing-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

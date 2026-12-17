@@ -21,7 +21,7 @@ python3 evals/profile-interview/eval.py --mode fixture
 python3 evals/profile-interview/eval.py --mode score --input path/to/runs.json
 
 # 3. Self-simulation smoke test against local Claude or Codex CLIs (MCP + tools disabled;
-#    cannot touch ~/Engram; scores draft-quality checks only)
+#    cannot touch ~/ThatThing; scores draft-quality checks only)
 python3 evals/profile-interview/eval.py --mode live --harness claude --persona indie-founder-video
 python3 evals/profile-interview/eval.py --mode live --harness codex --persona indie-founder-video
 ```

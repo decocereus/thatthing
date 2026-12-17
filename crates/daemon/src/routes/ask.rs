@@ -5,16 +5,16 @@ use axum::{
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
 };
-use engram_agent_bridge::{AskTools, build_ask_prompt};
-use engram_index::CaptureFilter;
-use engram_protocol::{
-    AskEvent, AskRequest, AskTurn, CaptureHandoff, DaemonEventKind, HandoffRequest,
-    HandoffResponse, HarnessStatus, LinkTargetKind, SearchHit,
-};
 use futures_util::{Stream, StreamExt, stream};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::Duration;
+use thatthing_agent_bridge::{AskTools, build_ask_prompt};
+use thatthing_index::CaptureFilter;
+use thatthing_protocol::{
+    AskEvent, AskRequest, AskTurn, CaptureHandoff, DaemonEventKind, HandoffRequest,
+    HandoffResponse, HarnessStatus, LinkTargetKind, SearchHit,
+};
 
 const ASK_DEFAULT_SOURCES: usize = 8;
 const ASK_MAX_SOURCES: usize = 20;
@@ -53,7 +53,7 @@ fn retrieval_query(query: &str, history: &[&AskTurn]) -> String {
         let q = turn.question.trim();
         if !q.is_empty() {
             out.push(' ');
-            out.push_str(&engram_core::truncate_chars(q, RETRIEVAL_HISTORY_CHARS));
+            out.push_str(&thatthing_core::truncate_chars(q, RETRIEVAL_HISTORY_CHARS));
         }
     }
     out

@@ -10,20 +10,20 @@ use axum::http::{HeaderMap, Request as HttpRequest, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use engram_agent_bridge::{AgentBridge, BridgeOptions};
-use engram_core::{SecretStore, VaultPaths, init_vault, read_capture_by_id, save_config};
-use engram_crypto::VaultKey;
-use engram_index::{BrainIndex, LocalDecisionsEngine, SemanticEngine};
-use engram_protocol::{
-    DaemonEvent, DaemonEventKind, HarnessId, LinkSource, LinkTargetKind, SpaceDef,
-};
-use engram_sync::SyncEngine;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use thatthing_agent_bridge::{AgentBridge, BridgeOptions};
+use thatthing_core::{SecretStore, VaultPaths, init_vault, read_capture_by_id, save_config};
+use thatthing_crypto::VaultKey;
+use thatthing_index::{BrainIndex, LocalDecisionsEngine, SemanticEngine};
+use thatthing_protocol::{
+    DaemonEvent, DaemonEventKind, HarnessId, LinkSource, LinkTargetKind, SpaceDef,
+};
+use thatthing_sync::SyncEngine;
 use tower::ServiceExt;
 
 pub(crate) fn test_state(vault_root: PathBuf, key: Option<VaultKey>) -> DaemonState {
@@ -134,7 +134,7 @@ async fn capture_crud_pin_search_and_attachments() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ct.as_deref(), Some("image/png"));
     assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G']);
-    for bad in ["..%2Fengram.toml", ".hidden", "a%2Fb.png"] {
+    for bad in ["..%2Fthatthing.toml", ".hidden", "a%2Fb.png"] {
         let (st, _, _) = send(&app, "GET", &format!("/api/attachments/{bad}"), None).await;
         assert!(
             st == StatusCode::BAD_REQUEST || st == StatusCode::NOT_FOUND,
@@ -193,7 +193,7 @@ async fn capture_crud_pin_search_and_attachments() {
 }
 
 async fn mcp_search(paths: &VaultPaths, query: &str) -> String {
-    let server = engram_mcp::McpServer::new(paths.root.clone()).offline(true);
+    let server = thatthing_mcp::McpServer::new(paths.root.clone()).offline(true);
     let resp = server
         .handle_value(serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -219,7 +219,7 @@ async fn screenshot_with_ocr_text_is_searchable_in_one_request() {
             "intent": "Retention Hook",
             "attachment_base64": "iVBORw0KGgo=",
             "attachment_ext": "png",
-            "ocr_text": "Engram Creative Brain\nRetention Hook 04:12\n\nKeep the zebrafish metaphor before the first cut.",
+            "ocr_text": "That Thing Creative Brain\nRetention Hook 04:12\n\nKeep the zebrafish metaphor before the first cut.",
             "skip_enrich": true
         })),
     )
@@ -229,7 +229,7 @@ async fn screenshot_with_ocr_text_is_searchable_in_one_request() {
     assert_eq!(item["frontmatter"]["type"], "screenshot");
     let body = item["body"].as_str().unwrap();
     assert!(
-        body.starts_with("## Text in Image\n\nEngram Creative Brain"),
+        body.starts_with("## Text in Image\n\nThat Thing Creative Brain"),
         "{body}"
     );
     assert!(item["frontmatter"]["word_count"].as_u64().unwrap() > 0);
@@ -237,7 +237,7 @@ async fn screenshot_with_ocr_text_is_searchable_in_one_request() {
         item["frontmatter"]["summary"]
             .as_str()
             .unwrap()
-            .contains("Engram Creative Brain")
+            .contains("That Thing Creative Brain")
     );
 
     let (_, hits) = send_json(&app, "GET", "/api/search?q=zebrafish", None).await;
@@ -515,7 +515,7 @@ fn watcher_sync_handles_external_add_edit_delete() {
         PathChange::Removed(vec![])
     );
 
-    let other = paths.root.join("engram.toml");
+    let other = paths.root.join("thatthing.toml");
     assert_eq!(
         sync_capture_path(&paths, &idx, &other).unwrap(),
         PathChange::Ignored
@@ -786,7 +786,7 @@ const AXES: &[&[&str]] = &[
 ];
 
 #[async_trait::async_trait]
-impl engram_index::Embedder for AxisEmbedder {
+impl thatthing_index::Embedder for AxisEmbedder {
     fn model_id(&self) -> &str {
         "test-axes"
     }
@@ -1126,15 +1126,15 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
     save_config(&paths, &cfg).unwrap();
     let (shot_gate_tx, shot_gate_rx) = tokio::sync::watch::channel(false);
     let (endpoint, seen) = spawn_mock_decisions(Some(shot_gate_rx)).await;
-    let thresholds = engram_index::DecisionThresholds::from_config(&cfg.decisions);
-    let gemini = engram_index::RemoteDecisionsEngine::gemini(
+    let thresholds = thatthing_index::DecisionThresholds::from_config(&cfg.decisions);
+    let gemini = thatthing_index::RemoteDecisionsEngine::gemini(
         &endpoint,
         "gemini-decision-1",
         Some("test-key".into()),
         thresholds,
     )
     .unwrap();
-    let engine = engram_index::FallbackDecisionEngine::new(
+    let engine = thatthing_index::FallbackDecisionEngine::new(
         Arc::new(gemini),
         LocalDecisionsEngine::new(thresholds),
     );
@@ -1371,7 +1371,7 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
 fn connect_all_only_touches_installed_apps() {
     let home = TempDir::new().unwrap();
     std::fs::create_dir_all(home.path().join("Library/Application Support/Claude")).unwrap();
-    let results = connect_harnesses(home.path(), "all", "/bin/engram", "/vault");
+    let results = connect_harnesses(home.path(), "all", "/bin/thing", "/vault");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].harness, HarnessId::ClaudeDesktop);
     assert!(
@@ -1380,7 +1380,7 @@ fn connect_all_only_touches_installed_apps() {
             .exists()
     );
 
-    let one = connect_harnesses(home.path(), "cursor", "/bin/engram", "/vault");
+    let one = connect_harnesses(home.path(), "cursor", "/bin/thing", "/vault");
     assert!(one[0].error.is_none());
     assert!(home.path().join(".cursor/mcp.json").exists());
     assert!(safe_attachment_name("01ABC.png"));
@@ -1432,7 +1432,7 @@ fn bridge_app(
 ) -> (TempDir, Router, VaultPaths, DaemonState) {
     let tmp = TempDir::new().unwrap();
     let mut cfg = init_vault(tmp.path()).unwrap();
-    cfg.agent_bridge = engram_protocol::AgentBridgeConfig {
+    cfg.agent_bridge = thatthing_protocol::AgentBridgeConfig {
         t3_code_mcp_url: t3_url,
         probe_timeout_secs: 15,
         ask_timeout_secs: 30,
@@ -1944,10 +1944,10 @@ async fn spawn_sync_server() -> (TempDir, String) {
     let dir = TempDir::new().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let state = engram_server::build_state_from_env(dir.path().to_path_buf(), base.clone())
+    let state = thatthing_server::build_state_from_env(dir.path().to_path_buf(), base.clone())
         .await
         .unwrap();
-    let router = engram_server::build_router(state);
+    let router = thatthing_server::build_router(state);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (dir, base)
 }
@@ -1982,7 +1982,7 @@ async fn sync_register_unlocks_the_key_and_runs_a_first_sync() {
     let raw = String::from_utf8(bytes).unwrap();
     assert_eq!(code, StatusCode::OK, "{raw}");
     let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let cfg = engram_core::load_config(&paths).unwrap();
+    let cfg = thatthing_core::load_config(&paths).unwrap();
     assert_eq!(resp["synced"], true);
     assert!(resp["warning"].is_null());
     assert_eq!(resp["server_url"], base.as_str());
@@ -2046,9 +2046,9 @@ async fn sync_register_unlocks_the_key_and_runs_a_first_sync() {
 #[tokio::test]
 async fn sync_register_reports_a_failed_first_sync_as_a_warning() {
     async fn register(
-        Json(req): Json<engram_protocol::RegisterDeviceRequest>,
-    ) -> Json<engram_protocol::RegisterDeviceResponse> {
-        Json(engram_protocol::RegisterDeviceResponse {
+        Json(req): Json<thatthing_protocol::RegisterDeviceRequest>,
+    ) -> Json<thatthing_protocol::RegisterDeviceResponse> {
+        Json(thatthing_protocol::RegisterDeviceResponse {
             auth_token: "tok-should-not-leak".into(),
             vault_id: req.vault_id,
             key_salt_b64: req.key_salt_b64,
@@ -2124,7 +2124,7 @@ async fn capture_accepts_large_base64_bodies_while_other_routes_keep_the_default
 }
 
 #[tokio::test]
-async fn unregister_mcp_removes_engram_only_and_rejects_unknown_harnesses() {
+async fn unregister_mcp_removes_ours_only_and_rejects_unknown_harnesses() {
     let (_tmp, app, _paths, state) = test_app_with_state();
     let home = state.harness_home().unwrap();
     std::fs::create_dir_all(home.join(".cursor")).unwrap();
@@ -2622,7 +2622,7 @@ async fn profile_http_and_mcp_emit_profile_changed_and_notify_requires_loopback(
         "PUT",
         "/api/profile",
         Some(serde_json::json!({
-            "content": "# About Me\n\n## Focus & Projects\n- Building Engram"
+            "content": "# About Me\n\n## Focus & Projects\n- Building That Thing"
         })),
     )
     .await;
@@ -2953,7 +2953,7 @@ async fn api_v1_parity_cursor_pagination_structured_errors_and_bearer_only_mcp()
     assert_eq!(act2["items"].as_array().unwrap().len(), 1);
     assert!(act2["next_cursor"].is_null());
 
-    let mut cfg = engram_core::load_config(&paths).unwrap();
+    let mut cfg = thatthing_core::load_config(&paths).unwrap();
     cfg.mcp_http_token = Some("eng_mcp_secret_token".into());
     save_config(&paths, &cfg).unwrap();
 
@@ -2990,9 +2990,9 @@ async fn named_tokens_pick_their_own_permissions_and_show_when_they_were_seen() 
     let state = test_state(tmp.path().to_path_buf(), None);
     let paths = VaultPaths::from_root(tmp.path());
     let app = build_app(state);
-    let zuko = engram_core::create_remote_client(&paths, "zuko").unwrap();
+    let zuko = thatthing_core::create_remote_client(&paths, "zuko").unwrap();
     std::fs::write(
-        engram_mcp::policy::policy_path(&paths),
+        thatthing_mcp::policy::policy_path(&paths),
         "[profiles.zuko]\nwrite = true\nprofile = \"write\"\n",
     )
     .unwrap();
@@ -3006,7 +3006,7 @@ async fn named_tokens_pick_their_own_permissions_and_show_when_they_were_seen() 
             req = req.header("authorization", format!("Bearer {token}"));
         }
         if let Some(name) = remote {
-            req = req.header(engram_core::REMOTE_CLIENT_HEADER, name);
+            req = req.header(thatthing_core::REMOTE_CLIENT_HEADER, name);
         }
         let response = app
             .clone()
@@ -3042,7 +3042,7 @@ async fn named_tokens_pick_their_own_permissions_and_show_when_they_were_seen() 
         edit("# Two"),
     )
     .await;
-    let versions = engram_core::profile_versions(&paths).unwrap();
+    let versions = thatthing_core::profile_versions(&paths).unwrap();
     assert_eq!(
         versions[0].replaced_by, "zuko",
         "?agent= must not rename it"
@@ -3061,14 +3061,14 @@ async fn named_tokens_pick_their_own_permissions_and_show_when_they_were_seen() 
     assert_eq!(names, [("default", true), ("zuko", true)]);
 
     // With a daemon token set, both kinds of token still work and others get a challenge.
-    let mut cfg = engram_core::load_config(&paths).unwrap();
+    let mut cfg = thatthing_core::load_config(&paths).unwrap();
     cfg.mcp_http_token = Some("eng_mcp_daemon".into());
     save_config(&paths, &cfg).unwrap();
     for token in [zuko.as_str(), "eng_mcp_daemon"] {
         let (status, ..) = call(Some(token), None, "brain_list_spaces", json!({})).await;
         assert_eq!(status, StatusCode::OK);
     }
-    engram_core::revoke_remote_client(&paths, "zuko").unwrap();
+    thatthing_core::revoke_remote_client(&paths, "zuko").unwrap();
     for (token, code) in [
         (Some(zuko.as_str()), "invalid_token"),
         (None, "missing_token"),
@@ -3096,7 +3096,7 @@ async fn a_token_revoked_on_the_way_in_is_not_treated_as_a_local_caller() {
         .header("host", "127.0.0.1:47821")
         .header("content-type", "application/json")
         .header("authorization", "Bearer eng_mcp_revoked")
-        .header(engram_core::REMOTE_CLIENT_HEADER, "zuko")
+        .header(thatthing_core::REMOTE_CLIENT_HEADER, "zuko")
         .body(Body::from(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
         ))

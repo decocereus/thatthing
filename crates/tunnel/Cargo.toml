@@ -1,11 +1,15 @@
 [package]
-name = "engram-tunnel"
+name = "thatthing-tunnel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "thing-tunnel"
+path = "src/main.rs"
+
 [dependencies]
-engram-core.workspace = true
+thatthing-core.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 reqwest.workspace = true

@@ -1,13 +1,13 @@
 use super::APP_EDITOR;
 use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
 use axum::{Json, extract::State, http::StatusCode};
-use engram_core::{
+use serde::{Deserialize, Serialize};
+use thatthing_core::{
     DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, PROFILE_EXPORT_PROMPT_V1,
     PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, PROFILE_INTERVIEW_VERSION, ProfileEdit,
     ProfileSnapshot, ProfileWriteOutcome, edit_profile, load_profile,
 };
-use engram_protocol::DaemonEventKind;
-use serde::{Deserialize, Serialize};
+use thatthing_protocol::DaemonEventKind;
 
 #[derive(Deserialize)]
 pub(crate) struct PutProfileReq {

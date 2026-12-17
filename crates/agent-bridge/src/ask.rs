@@ -5,12 +5,12 @@ use crate::proc::{
     truncate_chars,
 };
 use async_trait::async_trait;
-use engram_protocol::{AskEvent, AskTurn, SearchHit};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
+use thatthing_protocol::{AskEvent, AskTurn, SearchHit};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -84,9 +84,9 @@ impl AskBackend for AcpDriver {
     }
 }
 
-const ALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__thatthing__brain_search,mcp__thatthing__brain_recent,mcp__thatthing__brain_get,mcp__thatthing__brain_related,mcp__thatthing__brain_graph,mcp__thatthing__brain_list_spaces,mcp__thatthing__brain_profile_get";
+const ALLOWED_ASK_TOOLS: &str = "mcp__thatthing__brain_search,mcp__thatthing__brain_recent,mcp__thatthing__brain_get,mcp__thatthing__brain_related,mcp__thatthing__brain_graph,mcp__thatthing__brain_list_spaces,mcp__thatthing__brain_profile_get";
 
-const DISALLOWED_ENGRAM_ASK_TOOLS: &str = "mcp__thatthing__brain_capture,mcp__thatthing__brain_update,mcp__thatthing__brain_delete,mcp__thatthing__brain_link,mcp__thatthing__brain_unlink,mcp__thatthing__brain_space_create,mcp__thatthing__brain_space_delete,mcp__thatthing__brain_profile_update,mcp__thatthing__brain_video_transcript,mcp__thatthing__brain_video_frames,Bash,Edit,Write,NotebookEdit";
+const DISALLOWED_ASK_TOOLS: &str = "mcp__thatthing__brain_capture,mcp__thatthing__brain_update,mcp__thatthing__brain_delete,mcp__thatthing__brain_link,mcp__thatthing__brain_unlink,mcp__thatthing__brain_space_create,mcp__thatthing__brain_space_delete,mcp__thatthing__brain_profile_update,mcp__thatthing__brain_video_transcript,mcp__thatthing__brain_video_frames,Bash,Edit,Write,NotebookEdit";
 
 struct TempMcpConfig(PathBuf);
 
@@ -171,15 +171,10 @@ impl AskBackend for ClaudeCliDriver {
             "",
             "--strict-mcp-config",
             "--disallowedTools",
-            DISALLOWED_ENGRAM_ASK_TOOLS,
+            DISALLOWED_ASK_TOOLS,
         ];
         if let Some(path) = mcp_path.as_deref() {
-            args.extend([
-                "--mcp-config",
-                path,
-                "--allowedTools",
-                ALLOWED_ENGRAM_ASK_TOOLS,
-            ]);
+            args.extend(["--mcp-config", path, "--allowedTools", ALLOWED_ASK_TOOLS]);
         }
         run_jsonl_cli(inv, &inv.cwd, &args, tx, |v| parser.parse(v)).await
     }

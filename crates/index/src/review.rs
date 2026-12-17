@@ -1,10 +1,10 @@
 use crate::sqlite::{BrainIndex, CaptureFilter};
 use anyhow::Result;
 use chrono::{Days, Utc};
-use engram_core::fact_day;
-use engram_protocol::SearchHit;
 use rusqlite::params_from_iter;
 use std::collections::HashSet;
+use thatthing_core::fact_day;
+use thatthing_protocol::SearchHit;
 
 /// Comparing every pair grows with the square of this.
 const MAX_FACTS: usize = 500;
@@ -181,8 +181,8 @@ fn last_known_true(hit: &SearchHit) -> chrono::NaiveDate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_core::{VaultPaths, init_vault, write_capture};
-    use engram_protocol::CaptureRequest;
+    use thatthing_core::{VaultPaths, init_vault, write_capture};
+    use thatthing_protocol::CaptureRequest;
 
     fn topical(topic: usize, jitter: f32) -> Vec<f32> {
         let mut v = vec![0.0f32; 10];

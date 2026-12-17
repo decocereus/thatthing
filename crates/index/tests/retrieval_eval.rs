@@ -30,7 +30,7 @@ fn lexical_retrieval_meets_floors() {
 
     eprintln!("{}", eval::render_table(&report));
     eprintln!("{}", eval::render_failures(&report, 60));
-    if let Some(path) = std::env::var_os("ENGRAM_EVAL_REPORT") {
+    if let Some(path) = std::env::var_os("THATTHING_EVAL_REPORT") {
         eval::write_report_json(std::path::Path::new(&path), &report).expect("write report");
     }
 
@@ -52,7 +52,7 @@ fn lexical_retrieval_meets_floors() {
     );
 
     let floors = eval::floors_path();
-    if std::env::var_os("ENGRAM_EVAL_UPDATE_FLOORS").is_some() {
+    if std::env::var_os("THATTHING_EVAL_UPDATE_FLOORS").is_some() {
         eval::write_floors(&floors, &report).expect("write floors");
         eprintln!("wrote {}", floors.display());
         return;
@@ -61,7 +61,7 @@ fn lexical_retrieval_meets_floors() {
     assert!(
         violations.is_empty(),
         "retrieval quality fell below evals/retrieval/floors.json:\n{}\n\
-         If the drop is intended, rerun with ENGRAM_EVAL_UPDATE_FLOORS=1 and commit the new floors.",
+         If the drop is intended, rerun with THATTHING_EVAL_UPDATE_FLOORS=1 and commit the new floors.",
         violations.join("\n")
     );
 }

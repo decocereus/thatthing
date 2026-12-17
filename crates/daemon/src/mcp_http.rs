@@ -8,18 +8,18 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use engram_core::{
-    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, load_or_init_config,
-    record_remote_client, remote_client_for_token,
-};
-use engram_mcp::McpServer;
-use engram_protocol::{DaemonEventKind, EngramConfig};
 use futures_util::stream;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
+use thatthing_core::{
+    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, load_or_init_config,
+    record_remote_client, remote_client_for_token,
+};
+use thatthing_mcp::McpServer;
+use thatthing_protocol::{DaemonEventKind, ThatThingConfig};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -86,8 +86,8 @@ impl McpSessions {
     }
 }
 
-pub fn effective_mcp_token(cfg: &EngramConfig) -> Option<String> {
-    std::env::var("ENGRAM_MCP_TOKEN")
+pub fn effective_mcp_token(cfg: &ThatThingConfig) -> Option<String> {
+    std::env::var("THATTHING_MCP_TOKEN")
         .ok()
         .or_else(|| cfg.mcp_http_token.clone())
         .map(|s| s.trim().to_string())
@@ -213,7 +213,7 @@ fn mcp_http_agent(headers: &HeaderMap, query: &McpQuery) -> Option<String> {
         .clone()
         .or_else(|| {
             headers
-                .get("x-engram-agent")
+                .get("x-thatthing-agent")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         })

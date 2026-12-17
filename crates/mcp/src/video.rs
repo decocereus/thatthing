@@ -4,12 +4,6 @@ pub use crate::video_asr::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use engram_core::VaultPaths;
-use engram_index::{
-    CaptionSegment, YouTubeCaptionOutcome, fetch_youtube_captions_on_demand,
-    format_transcript_checked, is_youtube_url,
-};
-use engram_protocol::{VideoModelDownloadState, VideoTranscriptionConfig};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::fs;
@@ -18,6 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+use thatthing_core::VaultPaths;
+use thatthing_index::{
+    CaptionSegment, YouTubeCaptionOutcome, fetch_youtube_captions_on_demand,
+    format_transcript_checked, is_youtube_url,
+};
+use thatthing_protocol::{VideoModelDownloadState, VideoTranscriptionConfig};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -234,7 +234,7 @@ pub async fn fetch_video_transcript(
         .map_err(|_| anyhow!("video worker pool closed"))?;
 
     let tmp = tempfile::Builder::new()
-        .prefix("engram-subs-")
+        .prefix("thatthing-subs-")
         .tempdir()
         .context("failed to create temporary directory for subtitles")?;
     let out_tmpl = tmp.path().join("sub.%(ext)s");
@@ -691,7 +691,7 @@ pub async fn extract_video_frames(
         "media_cached": media_cached,
         "partial": partial,
         "frames": frames,
-        "note": "Frames and temporary cached media live under .engram/cache/ (local-only, never synced, auto-pruned). Follow-up timestamp requests reuse the cached video. Inspect frames with your image/file reader tool."
+        "note": "Frames and temporary cached media live under .thatthing/cache/ (local-only, never synced, auto-pruned). Follow-up timestamp requests reuse the cached video. Inspect frames with your image/file reader tool."
     }))
 }
 
@@ -728,7 +728,7 @@ async fn ensure_cached_media(
     }
 
     let tmp_dir = tempfile::Builder::new()
-        .prefix("engram-dl-")
+        .prefix("thatthing-dl-")
         .tempdir_in(&cache_root)
         .context("failed to create temporary download directory")?;
     let out_tmpl = tmp_dir.path().join("media.%(ext)s");
@@ -830,7 +830,7 @@ fn prune_media_cache(cache_root: &Path) {
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with("engram-dl-") {
+        if name.starts_with("thatthing-dl-") {
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(3600) {
                 let _ = fs::remove_dir_all(&path);

@@ -5,18 +5,18 @@ use axum::{
     extract::{Path as AxPath, State},
     http::StatusCode,
 };
-use engram_index::{
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use thatthing_index::{
     UngroupedVector, build_group_naming_prompt, clamp_min_cluster_size, cluster_ungrouped,
     default_similarity_floor, group_name_collides, sanitize_generated_group_name,
     suggest_local_group_name,
 };
-use engram_protocol::{
+use thatthing_protocol::{
     AutoGroupCreated, AutoGroupRequest, AutoGroupResponse, DaemonEventKind, HarnessAuthState,
     HarnessStatus, SpaceDef,
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 pub(crate) const AUTO_GROUP_COOLDOWN: Duration = Duration::from_secs(300);
 pub(crate) const AUTO_GROUP_TRIGGER_MIN: usize = 6;
@@ -328,7 +328,7 @@ pub(crate) async fn api_auto_group(
         .map(str::trim)
         .filter(|h| !h.is_empty())
         && !id.eq_ignore_ascii_case("local")
-        && !engram_agent_bridge::HARNESSES
+        && !thatthing_agent_bridge::HARNESSES
             .iter()
             .any(|h| h.id == id && h.supports_ask)
     {
@@ -361,11 +361,13 @@ mod tests {
     use super::*;
     use crate::build_app;
     use crate::tests::{send_json, test_app_with_state};
-    use engram_agent_bridge::{AgentBridge, AskBackend, AskFailure, AskInvocation, BridgeOptions};
-    use engram_core::{VaultPaths, init_vault, read_capture_by_id};
-    use engram_index::{BrainIndex, SemanticEngine, update_capture};
-    use engram_protocol::{AskEvent, CaptureRequest, HarnessProtocol};
     use tempfile::TempDir;
+    use thatthing_agent_bridge::{
+        AgentBridge, AskBackend, AskFailure, AskInvocation, BridgeOptions,
+    };
+    use thatthing_core::{VaultPaths, init_vault, read_capture_by_id};
+    use thatthing_index::{BrainIndex, SemanticEngine, update_capture};
+    use thatthing_protocol::{AskEvent, CaptureRequest, HarnessProtocol};
     use tokio::sync::mpsc;
 
     struct TopicEmbedder;
@@ -376,7 +378,7 @@ mod tests {
     ];
 
     #[async_trait::async_trait]
-    impl engram_index::Embedder for TopicEmbedder {
+    impl thatthing_index::Embedder for TopicEmbedder {
         fn model_id(&self) -> &str {
             "test-topics"
         }
@@ -426,7 +428,7 @@ mod tests {
             intent: intent.into(),
             ..Default::default()
         };
-        let item = engram_core::write_capture(paths, &req, space.into(), vec![], 0.9).unwrap();
+        let item = thatthing_core::write_capture(paths, &req, space.into(), vec![], 0.9).unwrap();
         BrainIndex::open(&paths.index_db)
             .unwrap()
             .upsert_capture(&item)

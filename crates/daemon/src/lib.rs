@@ -17,18 +17,17 @@ use axum::{
     middleware,
     routing::{delete, get, patch, post},
 };
-use engram_core::{
-    FileLock, VaultPaths, list_captures, load_or_init_config, register_engram_mcp,
-    register_engram_mcp_all,
-};
-use engram_crypto::VaultKey;
-use engram_index::{BrainIndex, VaultStore};
-use engram_protocol::{DaemonStatus, EngramConfig, HarnessId, McpRegistration};
-use engram_sync::SyncEngine;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use thatthing_core::{
+    FileLock, VaultPaths, list_captures, load_or_init_config, register_mcp, register_mcp_all,
+};
+use thatthing_crypto::VaultKey;
+use thatthing_index::{BrainIndex, VaultStore};
+use thatthing_protocol::{DaemonStatus, HarnessId, McpRegistration, ThatThingConfig};
+use thatthing_sync::SyncEngine;
 
 pub use mcp_http::effective_mcp_token;
 pub use state::{ApiError, ApiResult, DaemonState, EventBus, VaultStoreIndexSink};
@@ -66,7 +65,7 @@ impl Drop for DaemonUrlFile {
 }
 
 pub fn resolve_stdio_daemon_url(vault_root: &Path) -> Option<String> {
-    let raw = std::env::var("ENGRAM_DAEMON_URL")
+    let raw = std::env::var("THATTHING_DAEMON_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -93,7 +92,7 @@ pub fn resolve_stdio_daemon_url(vault_root: &Path) -> Option<String> {
     Some(raw.trim_end_matches('/').to_string())
 }
 
-pub fn build_status(cfg: &EngramConfig, idx: &BrainIndex, sync: &SyncEngine) -> DaemonStatus {
+pub fn build_status(cfg: &ThatThingConfig, idx: &BrainIndex, sync: &SyncEngine) -> DaemonStatus {
     DaemonStatus {
         version: env!("CARGO_PKG_VERSION").into(),
         vault_dir: cfg.vault_dir.clone(),
@@ -118,10 +117,10 @@ pub fn connect_harnesses(
     vault_dir: &str,
 ) -> Vec<McpRegistration> {
     if harness.trim().eq_ignore_ascii_case("all") {
-        return register_engram_mcp_all(home, bin, vault_dir);
+        return register_mcp_all(home, bin, vault_dir);
     }
     let h = HarnessId::parse(harness);
-    let res = register_engram_mcp(home, &h, bin, vault_dir);
+    let res = register_mcp(home, &h, bin, vault_dir);
     vec![McpRegistration {
         display_name: h.display_name().to_string(),
         harness: h,
@@ -361,7 +360,7 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
     };
     let daemon_url = format!("http://{}", SocketAddr::new(mcp_host, local_addr.port()));
     let _daemon_url_guard = DaemonUrlFile::write(&paths, &daemon_url);
-    let mcp = engram_agent_bridge::McpEndpoint {
+    let mcp = thatthing_agent_bridge::McpEndpoint {
         url: format!("{daemon_url}/mcp"),
         bearer: effective_mcp_token(&cfg),
     };

@@ -1,12 +1,12 @@
 use crate::sqlite::{PendingEmbedding, SemanticQuery};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use engram_protocol::{CaptureItem, EmbeddingConfig};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use thatthing_protocol::{CaptureItem, EmbeddingConfig};
 
 pub const APPLE_MODEL_ID: &str = "apple-nl-contextual-en-v1";
 /// Library-relative similarity an automatic link needs when a model sets no value of its own.
@@ -86,7 +86,7 @@ fn truncate_chars(s: &str, max: usize) -> &str {
 }
 
 fn collapse_ws(s: &str) -> String {
-    engram_core::collapse_whitespace(s)
+    thatthing_core::collapse_whitespace(s)
 }
 
 pub fn l2_normalize(v: &mut [f32]) -> bool {
@@ -175,15 +175,15 @@ mod apple {
     use std::ffi::{c_char, c_int, c_void};
 
     unsafe extern "C" {
-        fn engram_nl_embedder_create(out_dim: *mut usize) -> *mut c_void;
-        fn engram_nl_embedder_embed(
+        fn thatthing_nl_embedder_create(out_dim: *mut usize) -> *mut c_void;
+        fn thatthing_nl_embedder_embed(
             handle: *mut c_void,
             utf8: *const c_char,
             len: usize,
             out_buf: *mut f32,
             buf_len: usize,
         ) -> c_int;
-        fn engram_nl_embedder_destroy(handle: *mut c_void);
+        fn thatthing_nl_embedder_destroy(handle: *mut c_void);
     }
 
     struct Handle(*mut c_void);
@@ -194,8 +194,8 @@ mod apple {
 
     impl Drop for Handle {
         fn drop(&mut self) {
-            // SAFETY: the pointer came from `engram_nl_embedder_create` and is released once.
-            unsafe { engram_nl_embedder_destroy(self.0) }
+            // SAFETY: the pointer came from `thatthing_nl_embedder_create` and is released once.
+            unsafe { thatthing_nl_embedder_destroy(self.0) }
         }
     }
 
@@ -210,7 +210,7 @@ mod apple {
         pub fn load() -> Option<Self> {
             let mut dim = 0usize;
             // SAFETY: `dim` is a valid out-pointer for the duration of the call.
-            let ptr = unsafe { engram_nl_embedder_create(&mut dim) };
+            let ptr = unsafe { thatthing_nl_embedder_create(&mut dim) };
             if ptr.is_null() {
                 return None;
             }
@@ -237,7 +237,7 @@ mod apple {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // SAFETY: `text` is valid UTF-8 of `text.len()` bytes and `out` holds `dim` floats.
             unsafe {
-                engram_nl_embedder_embed(
+                thatthing_nl_embedder_embed(
                     guard.0,
                     text.as_ptr().cast(),
                     text.len(),
@@ -301,7 +301,7 @@ pub struct OpenAiCompatEmbedder {
 
 impl OpenAiCompatEmbedder {
     pub fn new(cfg: &EmbeddingConfig) -> Result<Self> {
-        let endpoint = engram_core::validate_http_url(&cfg.endpoint)
+        let endpoint = thatthing_core::validate_http_url(&cfg.endpoint)
             .with_context(|| format!("invalid embeddings.endpoint {:?}", cfg.endpoint))?;
         if cfg.model.trim().is_empty() {
             bail!("embeddings.model is empty");

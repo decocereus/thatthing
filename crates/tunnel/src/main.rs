@@ -9,15 +9,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use engram_core::{
-    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, default_vault_dir, load_config,
-    remote_client_for_token,
-};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
+use thatthing_core::{
+    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, load_config, remote_client_for_token,
+    resolve_vault_root,
+};
 use tokio::{
     net::TcpListener,
     process::Command,
@@ -190,7 +190,7 @@ async fn forward(State(state): State<Ingress>, req: Request) -> Result<Response,
         "mcp-session-id",
         "mcp-protocol-version",
         "last-event-id",
-        "x-engram-agent",
+        "x-thatthing-agent",
     ] {
         if let Some(value) = headers.get(key) {
             upstream = upstream.header(key, value);
@@ -256,7 +256,7 @@ async fn main() -> Result<()> {
     let ingress = Ingress::new(
         host,
         dir.join("mcp.token"),
-        VaultPaths::from_root(default_vault_dir()),
+        VaultPaths::from_root(resolve_vault_root(None)),
         daemon_port,
     )?;
     read_token(&ingress.token).await?;

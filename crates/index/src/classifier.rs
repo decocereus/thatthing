@@ -1,5 +1,5 @@
-use engram_protocol::{CaptureType, SpaceDef};
 use std::collections::HashSet;
+use thatthing_protocol::{CaptureType, SpaceDef};
 
 #[derive(Debug, Clone)]
 pub struct ClassifyInput {
@@ -343,7 +343,7 @@ fn strip_url_hosts(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_core::default_spaces;
+    use thatthing_core::default_spaces;
 
     #[test]
     fn local_classifier_routes_and_respects_word_boundaries() {

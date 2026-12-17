@@ -8,7 +8,7 @@ SYNC_PATHS=(
     crates/server/src/lib.rs
     crates/server/src/store.rs
     crates/protocol/src/lib.rs
-    .agents/skills/verify-engram-sync-formal
+    .agents/skills/verify-thatthing-sync-formal
 )
 
 head_sha="$(git rev-parse HEAD)"
@@ -43,8 +43,8 @@ fi
 for path in "${SYNC_PATHS[@]}"; do
     if grep -q "^$path" <<<"$changed_files"; then
         echo "==> [pre-push] sync code changed; running the TLA+ sync model"
-        tlc_out="$(mktemp -d "${TMPDIR:-/tmp}/engram-tlc.XXXXXX")"
-        if ! TLC_OUT="$tlc_out" "$ROOT_DIR/.agents/skills/verify-engram-sync-formal/run-tlc.sh"; then
+        tlc_out="$(mktemp -d "${TMPDIR:-/tmp}/thatthing-tlc.XXXXXX")"
+        if ! TLC_OUT="$tlc_out" "$ROOT_DIR/.agents/skills/verify-thatthing-sync-formal/run-tlc.sh"; then
             echo "[pre-push] TLA+ sync model failed; traces are in $tlc_out" >&2
             exit 1
         fi

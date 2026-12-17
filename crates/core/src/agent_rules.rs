@@ -15,10 +15,10 @@
 use crate::adapters::harness_detected;
 use crate::fs_util::{SymlinkPolicy, atomic_write};
 use anyhow::{Context, Result, bail};
-use engram_protocol::{HarnessId, RulesStatus, RulesTarget};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use thatthing_protocol::{HarnessId, RulesStatus, RulesTarget};
 
 pub const RULES_START: &str = "<!-- thatthing:rules:start -->";
 pub const RULES_END: &str = "<!-- thatthing:rules:end -->";

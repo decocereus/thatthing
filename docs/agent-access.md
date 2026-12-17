@@ -29,7 +29,7 @@ With no policy file, every agent has full access, the same as before. To start w
 thing agents set default
 ```
 
-That creates `<vault>/.engram/agent-policy.toml`. The `.engram` folder is never synced, so permissions stay
+That creates `<vault>/.thatthing/agent-policy.toml`. The `.thatthing` folder is never synced, so permissions stay
 on this Mac. Once the file exists, the defaults are:
 
 | Setting   | Default | Covers |
@@ -65,7 +65,7 @@ A client can't change it. A name with no entry in the policy file uses `default`
 same access as the shared token. A name you already use for a local app, such as `codex`, shares that app's
 permissions.
 
-Only a hash of each token is kept, in `<vault>/.engram/remote-clients.json`. Rotating or revoking takes effect on
+Only a hash of each token is kept, in `<vault>/.thatthing/remote-clients.json`. Rotating or revoking takes effect on
 the next request. The shared token keeps working until you rotate it. `setup_status` lists remote clients with the
 time each was last seen. An agent limited to some Spaces only sees itself there.
 
@@ -73,7 +73,7 @@ time each was last seen. An agent limited to some Spaces only sees itself there.
 
 `brain_profile_get` returns `can_update`, so an agent knows whether it may call `brain_profile_update` before it
 starts an interview or export. Each change keeps the text it replaced, with the time and the agent that made it, in
-`<vault>/.engram/history/profile/`. The newest 50 versions are kept on this Mac and never sync.
+`<vault>/.thatthing/history/profile/`. The newest 50 versions are kept on this Mac and never sync.
 
 Only agents with `profile = "write"` can list, read or restore earlier versions, because a version may hold text
 you removed on purpose.
@@ -122,7 +122,7 @@ nothing changes until it sends `overwrite: true`. A note you archived stays arch
 `brain_capture_batch` saves up to 50 notes and links, and the connections between them, in one call. If any item
 fails, nothing is saved. Sending the same batch twice adds nothing.
 
-Each edit keeps the text it replaced in `<vault>/.engram/history/captures/`. Agents with `write = true` can list
+Each edit keeps the text it replaced in `<vault>/.thatthing/history/captures/`. Agents with `write = true` can list
 earlier versions and read one through `brain_get`. Deleting a note for good also deletes its earlier versions.
 
 ## Facts and review
@@ -168,7 +168,7 @@ When `spaces` is not `*`, the server checks every way a tool can reach a capture
 
 ## Recent reads
 
-Each tool call is appended to `<vault>/.engram/agent-audit.jsonl` (mode 0600). The file rotates to
+Each tool call is appended to `<vault>/.thatthing/agent-audit.jsonl` (mode 0600). The file rotates to
 `agent-audit.1.jsonl` after 2 MB. Each line records the time, the profile, whether that profile came from
 a trusted launch, the client's self-reported name, the tool, its class, whether it was allowed, the
 reason for a refusal, and the capture IDs it returned or touched.
@@ -185,6 +185,6 @@ thing agents reads --json
 
 - The policy covers MCP only. The daemon's REST API on `127.0.0.1` serves the That Thing app and is not
   filtered by agent profile.
-- An agent that can run shell commands as you can edit `.engram/agent-policy.toml` or start
+- An agent that can run shell commands as you can edit `.thatthing/agent-policy.toml` or start
   `thing mcp --profile <other>`. The policy is meant for agents that only reach That Thing through MCP. It
   doesn't sandbox an agent that has shell access.

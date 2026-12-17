@@ -1,6 +1,6 @@
 xcuserdata/
 *.xcuserstate
-EngramCaptureKit/.build/
-EngramCaptureKit/.swiftpm/
+ThatThingCaptureKit/.build/
+ThatThingCaptureKit/.swiftpm/
 build/
 DerivedData/

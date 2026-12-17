@@ -3,12 +3,12 @@ use crate::facts::merge_fact;
 use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write, collapse_whitespace, truncate_chars};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use engram_protocol::{
-    CaptureFrontmatter, CaptureItem, CaptureLink, CaptureRequest, CaptureType, LinkTargetKind,
-};
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path};
+use thatthing_protocol::{
+    CaptureFrontmatter, CaptureItem, CaptureLink, CaptureRequest, CaptureType, LinkTargetKind,
+};
 use ulid::Ulid;
 use url::Url;
 use walkdir::WalkDir;
@@ -190,7 +190,7 @@ pub fn synced_content_hash(fm: &CaptureFrontmatter, body: &str) -> String {
         body.trim().replace("\r\n", "\n")
     };
     let text = [fm.title.trim(), fm.intent.trim(), body.as_str()].join("\0");
-    engram_crypto::blake3_hex(text.as_bytes())[..16].to_string()
+    thatthing_crypto::blake3_hex(text.as_bytes())[..16].to_string()
 }
 
 pub fn normalize_group_path(raw: &str) -> Option<String> {
@@ -957,7 +957,7 @@ pub fn remove_capture_files_unlocked(
 }
 
 pub fn is_auxiliary_capture_file(path: &str) -> bool {
-    path.contains(".conflict-") || path.contains(".engram-tmp-")
+    path.contains(".conflict-") || path.contains(".thatthing-tmp-")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -1400,7 +1400,7 @@ mod tests {
             ),
             attachment_ext: Some("png".into()),
             ocr_text: Some(
-                "Engram Creative Brain\nRetention Hook 04:12 keeps viewers past the first cut."
+                "That Thing Creative Brain\nRetention Hook 04:12 keeps viewers past the first cut."
                     .into(),
             ),
             ..Default::default()
@@ -1408,7 +1408,7 @@ mod tests {
         let item = write_capture(&paths, &req, "inbox".into(), vec![], 1.0).unwrap();
         assert!(
             item.body
-                .starts_with("## Text in Image\n\nEngram Creative Brain")
+                .starts_with("## Text in Image\n\nThat Thing Creative Brain")
         );
         assert!(item.frontmatter.word_count.unwrap() >= 10);
         assert!(
@@ -1416,11 +1416,12 @@ mod tests {
                 .summary
                 .as_deref()
                 .unwrap()
-                .starts_with("Engram Creative Brain")
+                .starts_with("That Thing Creative Brain")
         );
         let on_disk = fs::read_to_string(paths.root.join(&item.rel_path)).unwrap();
         assert!(
-            on_disk.contains("\n## Text in Image\n\nEngram Creative Brain\nRetention Hook 04:12")
+            on_disk
+                .contains("\n## Text in Image\n\nThat Thing Creative Brain\nRetention Hook 04:12")
         );
 
         let tagged_req = CaptureRequest {
@@ -1491,7 +1492,11 @@ mod tests {
             &conflict_raw,
         )
         .unwrap();
-        fs::write(paths.captures_dir.join(".engram-tmp-123.md"), &conflict_raw).unwrap();
+        fs::write(
+            paths.captures_dir.join(".thatthing-tmp-123.md"),
+            &conflict_raw,
+        )
+        .unwrap();
 
         let listed = list_captures(&paths).unwrap();
         assert_eq!(listed.len(), 1);
@@ -1521,7 +1526,7 @@ mod tests {
         fs::write(paths.captures_dir.join("zz-copy.md"), &raw).unwrap();
         fs::write(paths.captures_dir.join("broken.md"), "no frontmatter here").unwrap();
         fs::write(paths.captures_dir.join("x.conflict-mac-r1-1.md"), "junk").unwrap();
-        fs::write(paths.captures_dir.join(".engram-tmp-9.md"), "junk").unwrap();
+        fs::write(paths.captures_dir.join(".thatthing-tmp-9.md"), "junk").unwrap();
 
         let scan = scan_captures(&paths).unwrap();
         assert_eq!(scan.items.len(), 1);
@@ -1583,7 +1588,7 @@ mod tests {
         assert!(!scan.blocks_removal_of("captures/nested-other.md"));
     }
 
-    fn link(target: &str, source: engram_protocol::LinkSource, weight: f32) -> CaptureLink {
+    fn link(target: &str, source: thatthing_protocol::LinkSource, weight: f32) -> CaptureLink {
         CaptureLink {
             target: target.into(),
             target_kind: LinkTargetKind::Capture,
@@ -1648,7 +1653,7 @@ mod tests {
 
     #[test]
     fn merge_links_respects_user_over_agent_over_auto() {
-        use engram_protocol::LinkSource::{Agent, Auto, User};
+        use thatthing_protocol::LinkSource::{Agent, Auto, User};
         let mut links = vec![link("A", User, 1.0), link("B", Agent, 0.8)];
 
         assert!(merge_links(
@@ -1708,7 +1713,7 @@ mod tests {
             intent: "hook reference".into(),
             group: Some("Storytelling / Hooks".into()),
             media_category: Some("Tweet".into()),
-            links: vec![link("01TARGET", engram_protocol::LinkSource::User, 1.0)],
+            links: vec![link("01TARGET", thatthing_protocol::LinkSource::User, 1.0)],
             ..Default::default()
         };
         let mut item = write_capture(&paths, &req, "video-editing".into(), vec![], 1.0).unwrap();
@@ -1721,7 +1726,7 @@ mod tests {
 
         item.frontmatter
             .handoffs
-            .push(engram_protocol::CaptureHandoff {
+            .push(thatthing_protocol::CaptureHandoff {
                 harness: "claude-code".into(),
                 thread_id: Some("t-1".into()),
                 thread_url: None,
@@ -1733,7 +1738,7 @@ mod tests {
             target: "building".into(),
             target_kind: LinkTargetKind::Space,
             reason: Some("same idea".into()),
-            source: engram_protocol::LinkSource::Auto,
+            source: thatthing_protocol::LinkSource::Auto,
             weight: 0.875,
         });
         save_capture_item(&paths, &item).unwrap();
@@ -1759,7 +1764,7 @@ mod tests {
         let parsed = parse_capture_markdown(hand, "captures/h.md").unwrap();
         assert_eq!(
             parsed.frontmatter.links,
-            vec![link("01OTHER", engram_protocol::LinkSource::User, 1.0)]
+            vec![link("01OTHER", thatthing_protocol::LinkSource::User, 1.0)]
         );
     }
 

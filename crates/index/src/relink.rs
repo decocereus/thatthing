@@ -4,9 +4,9 @@ use crate::pipeline::{MAX_AUTO_LINKS, update_capture};
 use crate::pool::BrainPool;
 use crate::sqlite::auto_capture_link;
 use anyhow::Result;
-use engram_core::{VaultPaths, merge_links};
-use engram_protocol::{LinkSource, LinkTargetKind};
 use std::collections::{BTreeMap, BTreeSet};
+use thatthing_core::{VaultPaths, merge_links};
+use thatthing_protocol::{LinkSource, LinkTargetKind};
 
 /// Bump when the automatic-link rule changes so every library is re-linked once.
 /// 1: library-relative rule (centered vectors, top neighbours, 90th percentile).
@@ -175,7 +175,7 @@ mod tests {
     use super::*;
     use crate::pipeline::link_capture;
     use crate::sqlite::BrainIndex;
-    use engram_protocol::{CaptureItem, CaptureLink, CaptureRequest};
+    use thatthing_protocol::{CaptureItem, CaptureLink, CaptureRequest};
 
     fn topical(topic: usize, jitter: f32) -> Vec<f32> {
         let mut v = vec![0.0f32; 10];
@@ -187,7 +187,7 @@ mod tests {
     }
 
     fn note(paths: &VaultPaths, title: &str) -> CaptureItem {
-        let item = engram_core::write_capture(
+        let item = thatthing_core::write_capture(
             paths,
             &CaptureRequest {
                 content: format!("{title} body"),
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn relink_replaces_stale_auto_links_and_keeps_user_and_agent_links() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cfg = engram_core::init_vault(tmp.path()).unwrap();
+        let cfg = thatthing_core::init_vault(tmp.path()).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
         let names = ["a1", "a2", "b1", "b2", "c", "d", "e", "f"];
         let items: Vec<CaptureItem> = names.iter().map(|n| note(&paths, n)).collect();
@@ -295,11 +295,11 @@ mod tests {
         })
         .unwrap();
         // The newer capture of a pair holds the link, as when it was saved.
-        let a2 = engram_core::read_capture_by_id(&paths, &id("a2"))
+        let a2 = thatthing_core::read_capture_by_id(&paths, &id("a2"))
             .unwrap()
             .unwrap();
         assert!(a2.frontmatter.links.iter().any(|l| l.target == id("a1")));
-        let b2 = engram_core::read_capture_by_id(&paths, &id("b2"))
+        let b2 = thatthing_core::read_capture_by_id(&paths, &id("b2"))
             .unwrap()
             .unwrap();
         let kept = b2.frontmatter.links.iter().find(|l| l.target == id("b1"));

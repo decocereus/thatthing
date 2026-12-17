@@ -12,11 +12,11 @@
 
 use crate::fs_util::{SymlinkPolicy, atomic_write};
 use anyhow::{Context, Result, bail};
-use engram_protocol::HookStatus;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use thatthing_protocol::HookStatus;
 
 /// Every command containing this is ours.
 pub const HOOK_MARKER: &str = " context --hook session-start";
@@ -192,7 +192,7 @@ mod tests {
     use tempfile::TempDir;
 
     const CMD: &str =
-        "'/Apps/That Thing/engram' --vault '/Users/me/Engram' context --hook session-start";
+        "'/Apps/That Thing/thing' --vault '/Users/me/ThatThing' context --hook session-start";
 
     fn settings(home: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(claude_settings_path(home)).unwrap()).unwrap()
@@ -212,8 +212,8 @@ mod tests {
     #[test]
     fn command_quotes_paths() {
         assert_eq!(
-            claude_hook_command("/a b/engram", "/v/it's"),
-            r"'/a b/engram' --vault '/v/it'\''s' context --hook session-start"
+            claude_hook_command("/a b/thing", "/v/it's"),
+            r"'/a b/thing' --vault '/v/it'\''s' context --hook session-start"
         );
     }
 
@@ -246,7 +246,7 @@ mod tests {
             json!({"matcher": "", "hooks": [{"type": "command", "command": CMD, "timeout": 10}]})
         );
 
-        let moved = "'/new/engram' --vault '/v' context --hook session-start";
+        let moved = "'/new/thing' --vault '/v' context --hook session-start";
         install_claude_hook(home, moved).unwrap();
         let s = settings(home);
         assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().len(), 2);

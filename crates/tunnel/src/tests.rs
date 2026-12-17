@@ -1,7 +1,7 @@
 use super::*;
 use axum::http::Request;
-use engram_core::{create_remote_client, init_vault, revoke_remote_client, save_config};
 use std::{fs, os::unix::fs::PermissionsExt};
+use thatthing_core::{create_remote_client, init_vault, revoke_remote_client, save_config};
 use tower::ServiceExt;
 
 const HOST: &str = "mcp.example.org";

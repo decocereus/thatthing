@@ -8,18 +8,18 @@ use crate::similarity::CenteredLibrary;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use engram_core::{
-    CaptureScan, CaptureScanIssue, VaultPaths, normalize_group_path, normalize_media_category,
-    normalize_url_for_dedup, scan_captures,
-};
-use engram_protocol::{
-    ActivityRow, CaptureItem, CaptureLink, CaptureType, LinkSource, LinkTargetKind, RelatedHit,
-    SearchHit, SpaceCount, SpaceDef,
-};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use thatthing_core::{
+    CaptureScan, CaptureScanIssue, VaultPaths, normalize_group_path, normalize_media_category,
+    normalize_url_for_dedup, scan_captures,
+};
+use thatthing_protocol::{
+    ActivityRow, CaptureItem, CaptureLink, CaptureType, LinkSource, LinkTargetKind, RelatedHit,
+    SearchHit, SpaceCount, SpaceDef,
+};
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct ReindexReport {
@@ -38,7 +38,7 @@ impl ReindexReport {
         let mut out: Vec<String> = self.issues.iter().map(ToString::to_string).collect();
         if !self.preserved.is_empty() {
             out.push(format!(
-                "kept {} indexed capture(s) whose files could not be read ({}); fix or remove those files, then run `engram reindex`",
+                "kept {} indexed capture(s) whose files could not be read ({}); fix or remove those files, then run `thing reindex`",
                 self.preserved.len(),
                 self.preserved.join(", ")
             ));
@@ -591,10 +591,10 @@ impl BrainIndex {
             .links
             .iter()
             .cloned()
-            .filter_map(engram_core::sanitize_link)
+            .filter_map(thatthing_core::sanitize_link)
             .filter(|l| !(l.target_kind == LinkTargetKind::Capture && l.target == fm.id))
             .collect();
-        engram_core::merge_links(&mut normalized_links, cleaned_incoming);
+        thatthing_core::merge_links(&mut normalized_links, cleaned_incoming);
 
         let tags_json = serde_json::to_string(&fm.tags)?;
         let tags_text = [
@@ -1116,7 +1116,7 @@ impl BrainIndex {
         Ok(out)
     }
 
-    pub fn handoffs(&self, capture_id: &str) -> Result<Vec<engram_protocol::CaptureHandoff>> {
+    pub fn handoffs(&self, capture_id: &str) -> Result<Vec<thatthing_protocol::CaptureHandoff>> {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -2079,7 +2079,9 @@ fn row_to_candidate(r: &rusqlite::Row<'_>, fts_score: Option<f64>) -> rusqlite::
             last_handoff: r
                 .get::<_, Option<String>>(26)?
                 .filter(|s| s.len() > 2)
-                .and_then(|s| serde_json::from_str::<Vec<engram_protocol::CaptureHandoff>>(&s).ok())
+                .and_then(|s| {
+                    serde_json::from_str::<Vec<thatthing_protocol::CaptureHandoff>>(&s).ok()
+                })
                 .and_then(|mut v| v.pop()),
             source_anchor: None,
             key: r.get(27)?,
@@ -2155,21 +2157,21 @@ fn make_snippet(body: &str, max_chars: usize) -> String {
         .collect();
 
     let joined = if content_lines.is_empty() {
-        engram_core::collapse_whitespace(body)
+        thatthing_core::collapse_whitespace(body)
     } else {
         content_lines.join(" ")
     };
 
-    engram_core::truncate_chars(&joined, max_chars)
+    thatthing_core::truncate_chars(&joined, max_chars)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::embedding_text_and_hash;
-    use engram_core::{init_vault, save_capture_item, write_capture};
-    use engram_protocol::CaptureRequest;
     use tempfile::TempDir;
+    use thatthing_core::{init_vault, save_capture_item, write_capture};
+    use thatthing_protocol::CaptureRequest;
 
     fn vault() -> (TempDir, VaultPaths) {
         let tmp = TempDir::new().unwrap();
@@ -2290,7 +2292,7 @@ mod tests {
             cap(
                 paths,
                 "Rust async runtime internals",
-                "deep dive for engram daemon work",
+                "deep dive for thing daemon work",
                 "Tokio schedules tasks with a work-stealing scheduler across worker threads.",
                 "building",
                 &["rust"],
@@ -2394,7 +2396,7 @@ mod tests {
         );
         assert_eq!(
             hits[0].source_anchor,
-            Some(engram_protocol::SourceAnchor {
+            Some(thatthing_protocol::SourceAnchor {
                 line: 7,
                 end_line: 7,
                 seconds: Some(125),
@@ -3210,7 +3212,7 @@ mod tests {
         assert_eq!(report.issues.len(), 1);
         assert_eq!(
             report.issues[0].kind,
-            engram_core::CaptureScanIssueKind::Malformed
+            thatthing_core::CaptureScanIssueKind::Malformed
         );
         assert_eq!(report.issues[0].rel_path, a.rel_path);
         assert!(report.warnings().iter().any(|w| w.contains(&a.rel_path)));
@@ -3218,7 +3220,7 @@ mod tests {
             report
                 .warnings()
                 .iter()
-                .any(|w| w.contains("engram reindex"))
+                .any(|w| w.contains("thing reindex"))
         );
 
         assert_eq!(search_ids(&idx, "quokka"), vec![a_id.clone()]);
@@ -3275,7 +3277,7 @@ mod tests {
         assert!(report.removed.is_empty());
         assert_eq!(
             report.issues[0].kind,
-            engram_core::CaptureScanIssueKind::Walk
+            thatthing_core::CaptureScanIssueKind::Walk
         );
         assert_eq!(search_ids(&idx, "quokka"), vec![a.frontmatter.id.clone()]);
 
@@ -3327,7 +3329,7 @@ mod tests {
         assert!(report.removed.is_empty());
         assert_eq!(
             report.issues[0].kind,
-            engram_core::CaptureScanIssueKind::Walk
+            thatthing_core::CaptureScanIssueKind::Walk
         );
         assert_eq!(report.issues[0].rel_path, "captures/nested");
         assert_eq!(search_ids(&idx, "quokka"), vec![a.frontmatter.id.clone()]);
@@ -3364,7 +3366,10 @@ mod tests {
         assert!(report.removed.is_empty() && report.preserved.is_empty());
         assert_eq!(report.issues.len(), 1);
         let issue = &report.issues[0];
-        assert_eq!(issue.kind, engram_core::CaptureScanIssueKind::DuplicateId);
+        assert_eq!(
+            issue.kind,
+            thatthing_core::CaptureScanIssueKind::DuplicateId
+        );
         assert_eq!(issue.rel_path, format!("captures/{id}-copy.md"));
         assert!(issue.message.contains("captures/zz-moved.md"));
         assert_eq!(
@@ -3838,7 +3843,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let on_disk = engram_core::read_capture_by_id(&paths, &xi)
+        let on_disk = thatthing_core::read_capture_by_id(&paths, &xi)
             .unwrap()
             .unwrap();
         assert_eq!(on_disk.frontmatter.links, updated.frontmatter.links);
@@ -3899,10 +3904,10 @@ mod tests {
         );
         let mut gone = grouped(&paths, "Archived", "video-editing", None, None, vec![]);
         gone.frontmatter.status = "archived".into();
-        engram_core::save_capture_item(&paths, &gone).unwrap();
+        thatthing_core::save_capture_item(&paths, &gone).unwrap();
         let idx = BrainIndex::open(&paths.index_db).unwrap();
         idx.reindex_from_vault(&paths).unwrap();
-        let spaces = engram_core::default_spaces();
+        let spaces = thatthing_core::default_spaces();
         let opts = crate::BrainGraphOptions::default();
         let graph = |root: &str| {
             idx.brain_graph(&spaces, &crate::BrainRoot::parse(root).unwrap(), &opts)
@@ -3912,7 +3917,7 @@ mod tests {
         let before = graph("brain").unwrap();
         assert_eq!(before.total_captures, 2);
         assert_eq!(before.total_links, 1);
-        let maturity = |g: &engram_protocol::BrainGraph, id: &str| {
+        let maturity = |g: &thatthing_protocol::BrainGraph, id: &str| {
             g.nodes.iter().find(|n| n.id == id).unwrap().maturity
         };
         idx.record_access(&a.frontmatter.id, true, Some("mcp"))

@@ -8,26 +8,26 @@ pub mod video;
 mod video_asr;
 
 use anyhow::Result;
-use engram_core::{
-    PROFILE_EXPORT_PROMPT_V1, PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, ProfileEdit,
-    ProfileWriteOutcome, VaultPaths, capture_history_dir, edit_profile, find_version,
-    list_remote_clients, list_versions, load_or_init_config, load_profile, parse_capture_markdown,
-    profile_versions, scan_machine,
-};
-use engram_index::{
-    BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter, SemanticEngine, VaultStore,
-    resolve_link_target,
-};
-use engram_protocol::{
-    BrainGraph, CaptureLink, CaptureLinkInput, CapturePatchRequest, FactMeta, LinkSource,
-    LinkTargetKind, LinksMode, SearchHit,
-};
 use policy::{EffectivePolicy, SpaceScope, ToolClass, deny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use thatthing_core::{
+    PROFILE_EXPORT_PROMPT_V1, PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, ProfileEdit,
+    ProfileWriteOutcome, VaultPaths, capture_history_dir, edit_profile, find_version,
+    list_remote_clients, list_versions, load_or_init_config, load_profile, parse_capture_markdown,
+    profile_versions, scan_machine,
+};
+use thatthing_index::{
+    BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter, SemanticEngine, VaultStore,
+    resolve_link_target,
+};
+use thatthing_protocol::{
+    BrainGraph, CaptureLink, CaptureLinkInput, CapturePatchRequest, FactMeta, LinkSource,
+    LinkTargetKind, LinksMode, SearchHit,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::OnceCell;
 use tracing::debug;
@@ -178,7 +178,7 @@ impl McpServer {
     async fn semantic(
         &self,
         store: &Arc<VaultStore>,
-        cfg: &engram_protocol::EngramConfig,
+        cfg: &thatthing_protocol::ThatThingConfig,
     ) -> Option<Arc<SemanticEngine>> {
         if let Some(engine) = self.semantic.get() {
             return engine.clone();
@@ -912,13 +912,13 @@ impl McpServer {
                 let connected: Vec<&str> = report
                     .harnesses
                     .iter()
-                    .filter(|h| h.engram_connected)
+                    .filter(|h| h.connected)
                     .map(|h| h.id.as_str())
                     .collect();
                 let not_connected: Vec<&str> = report
                     .harnesses
                     .iter()
-                    .filter(|h| h.detected && !h.engram_connected)
+                    .filter(|h| h.detected && !h.connected)
                     .map(|h| h.id.as_str())
                     .collect();
                 let harnesses: Vec<Value> = report
@@ -930,13 +930,13 @@ impl McpServer {
                             json!({
                                 "harness": h.id.as_str(),
                                 "detected": h.detected,
-                                "engram_connected": h.engram_connected,
+                                "connected": h.connected,
                                 "mcps": h.mcps.iter().map(|m| m.name.clone()).collect::<Vec<_>>()
                             })
                         } else {
                             json!({
                                 "harness": h.id.as_str(),
-                                "engram_connected": h.engram_connected,
+                                "connected": h.connected,
                                 "mcps": h.mcps.len()
                             })
                         }
@@ -950,14 +950,14 @@ impl McpServer {
                     ok_json(json!({
                         "detail": "full",
                         "harnesses": harnesses,
-                        "engram_connected": connected,
+                        "connected": connected,
                         "remote_clients": remote
                     }))
                 } else if !scope.is_all() {
                     ok_json(json!({
                         "detail": "summary",
                         "harnesses": harnesses,
-                        "engram_connected": connected,
+                        "connected": connected,
                         "detected_but_not_connected": not_connected,
                         "remote_clients": remote,
                         "agent_profile": policy.profile,
@@ -969,7 +969,7 @@ impl McpServer {
                     ok_json(json!({
                         "detail": "summary",
                         "harnesses": harnesses,
-                        "engram_connected": connected,
+                        "connected": connected,
                         "detected_but_not_connected": not_connected,
                         "remote_clients": remote,
                         "brain": { "captures": captures, "pinned": pinned },
@@ -1238,7 +1238,7 @@ fn guard_link_target(
     }
 }
 
-fn space_exists(cfg: &engram_protocol::EngramConfig, space: &str) -> bool {
+fn space_exists(cfg: &thatthing_protocol::ThatThingConfig, space: &str) -> bool {
     let want = policy::normalize_space(space);
     cfg.spaces
         .iter()
@@ -1247,7 +1247,7 @@ fn space_exists(cfg: &engram_protocol::EngramConfig, space: &str) -> bool {
 
 fn scoped_capture_space(
     policy: &EffectivePolicy,
-    cfg: &engram_protocol::EngramConfig,
+    cfg: &thatthing_protocol::ThatThingConfig,
     requested: Option<String>,
 ) -> Result<Option<String>> {
     let scope = policy.scope();
@@ -1289,7 +1289,7 @@ fn visible_fact(
 fn guard_patch(
     store: &VaultStore,
     policy: &EffectivePolicy,
-    cfg: &engram_protocol::EngramConfig,
+    cfg: &thatthing_protocol::ThatThingConfig,
     id: &str,
     patch: &CapturePatchRequest,
 ) -> Result<()> {
@@ -1353,7 +1353,7 @@ fn scope_graph(graph: &mut BrainGraph, scope: &SpaceScope, total_captures: usize
     graph.cross_area_anchors.retain(|a| scope.allows(&a.space));
     graph.total_captures = total_captures;
     graph.total_links = graph.edges.len();
-    graph.growth_stage = engram_index::growth_stage(total_captures).to_string();
+    graph.growth_stage = thatthing_index::growth_stage(total_captures).to_string();
 }
 
 fn ok_json<T: serde::Serialize>(v: T) -> Result<String> {
@@ -1570,8 +1570,8 @@ fn tool_definitions() -> &'static Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_protocol::CaptureRequest;
     use tempfile::TempDir;
+    use thatthing_protocol::CaptureRequest;
 
     async fn call(server: &McpServer, id: u64, tool: &str, args: Value) -> (bool, String) {
         let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}});
@@ -1801,7 +1801,7 @@ mod tests {
             .await;
         call(&named, 2, "brain_get", json!({"id": id})).await;
         let index =
-            BrainIndex::open(&engram_core::VaultPaths::from_root(tmp.path()).index_db).unwrap();
+            BrainIndex::open(&thatthing_core::VaultPaths::from_root(tmp.path()).index_db).unwrap();
         let rows = index.list_activity(Some(&id), None, 5).unwrap();
         assert_eq!(
             (rows[0].agent_reads, rows[0].last_agent.as_deref()),
@@ -1933,7 +1933,7 @@ mod tests {
         store
             .link_capture(
                 &hook,
-                engram_protocol::CaptureLink {
+                thatthing_protocol::CaptureLink {
                     target: pricing.clone(),
                     target_kind: LinkTargetKind::Capture,
                     reason: Some("mine".into()),
@@ -2055,7 +2055,7 @@ mod tests {
         let validated = store
             .read(|idx| {
                 Ok(
-                    engram_index::validate_capture_patch(idx, &src, &req, LinkSource::Agent)
+                    thatthing_index::validate_capture_patch(idx, &src, &req, LinkSource::Agent)
                         .unwrap(),
                 )
             })

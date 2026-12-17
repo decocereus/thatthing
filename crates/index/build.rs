@@ -8,7 +8,7 @@ fn main() {
         .flag("-fobjc-arc")
         .flag("-fobjc-arc-exceptions")
         .warnings(true)
-        .compile("engram_apple_embed");
+        .compile("thatthing_apple_embed");
     println!("cargo:rustc-link-lib=framework=NaturalLanguage");
     println!("cargo:rustc-link-lib=framework=Foundation");
 }

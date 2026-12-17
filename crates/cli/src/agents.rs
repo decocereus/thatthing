@@ -1,16 +1,16 @@
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use clap::builder::BoolishValueParser;
-use engram_core::{
+use std::path::Path;
+use thatthing_core::{
     FileLock, VaultPaths, create_remote_client, list_remote_clients, load_or_init_config,
     revoke_remote_client, rotate_remote_client,
 };
-use engram_mcp::audit::{self, AuditQuery};
-use engram_mcp::policy::{
+use thatthing_mcp::audit::{self, AuditQuery};
+use thatthing_mcp::policy::{
     AgentPolicyFile, DEFAULT_PROFILE, EffectivePolicy, ProfileAccess, load_policy_file,
     normalize_space, policy_path, save_policy_file, validate_profile_name,
 };
-use std::path::Path;
 
 #[derive(Subcommand)]
 pub enum AgentsCommand {

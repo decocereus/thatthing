@@ -9,20 +9,20 @@ use axum::{
     extract::{Path as AxPath, State},
     http::StatusCode,
 };
-use engram_core::{
+use std::time::Duration;
+use thatthing_core::{
     SourceText, assemble_profile_draft, build_profile_draft_prompt, discover_profile_sources,
     load_profile, parse_agent_profile_draft, project_suggestions_from_profile,
     read_profile_sources, render_profile_draft, slugify,
 };
-use engram_index::{SaveItem, SaveStatus, Saver, SpaceError};
-use engram_protocol::{
+use thatthing_index::{SaveItem, SaveStatus, Saver, SpaceError};
+use thatthing_protocol::{
     ApplyImportGroupsRequest, ApplyImportGroupsResponse, CaptureRequest, CaptureType,
     CreateProjectsRequest, CreateProjectsResponse, CreatedProject, DaemonEventKind,
     HarnessAuthState, HarnessId, ImportJob, ImportRequest, ImportSourcesResponse,
     ProfileDraftRequest, ProfileDraftResponse, ProfileDraftSection, ProfileSourcesResponse,
     ProjectSuggestionsResponse,
 };
-use std::time::Duration;
 
 const DRAFT_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCAL_DRAFTER: &str = "local";
@@ -56,7 +56,7 @@ async fn drafting_agent(st: &DaemonState, requested: Option<&str>) -> Option<(St
         ));
     }
     let statuses = st.agent_bridge.status().await;
-    let ready = |h: &&engram_protocol::HarnessStatus| {
+    let ready = |h: &&thatthing_protocol::HarnessStatus| {
         h.installed
             && h.supports_ask
             && h.binary_path.is_some()
@@ -358,8 +358,8 @@ mod tests {
     use crate::build_app;
     use crate::tests::{send_json, test_state};
     use axum::http::StatusCode;
-    use engram_core::{VaultPaths, init_vault};
     use tempfile::TempDir;
+    use thatthing_core::{VaultPaths, init_vault};
 
     #[tokio::test]
     async fn profile_routes_list_sources_and_draft_locally_without_writing() {

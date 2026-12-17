@@ -21,7 +21,7 @@ pub const DEFAULT_PROFILE_TEMPLATE: &str = "# About Me\n\n## Focus & Projects\n-
 
 pub const HARNESS_PROFILE_SNIPPET: &str = "## That Thing Personal Context\nWhen my personal background, active projects, preferred tools, or communication style would improve your answer, call `brain_profile_get` from the That Thing MCP server first. Only call `brain_profile_update` after showing me the proposed edit and getting my explicit confirmation.";
 
-pub const PROFILE_INTERVIEW_PROMPT_V1: &str = r#"You are helping me build or update my personal context profile in That Thing (`~/Engram/profile.md`), which any AI harness connected to That Thing can read on demand via `brain_profile_get`.
+pub const PROFILE_INTERVIEW_PROMPT_V1: &str = r#"You are helping me build or update my personal context profile in That Thing (`~/ThatThing/profile.md`), which any AI harness connected to That Thing can read on demand via `brain_profile_get`.
 
 Follow these rules strictly:
 1. First call `brain_profile_get` to see what That Thing already knows so you never re-ask facts I already shared.

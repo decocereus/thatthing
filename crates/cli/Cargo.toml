@@ -1,21 +1,21 @@
 [package]
-name = "engram-cli"
+name = "thatthing-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "engram"
+name = "thing"
 path = "src/main.rs"
 
 [dependencies]
-engram-protocol.workspace = true
-engram-crypto.workspace = true
-engram-core.workspace = true
-engram-index.workspace = true
-engram-sync.workspace = true
-engram-mcp.workspace = true
-engram-daemon.workspace = true
+thatthing-protocol.workspace = true
+thatthing-crypto.workspace = true
+thatthing-core.workspace = true
+thatthing-index.workspace = true
+thatthing-sync.workspace = true
+thatthing-mcp.workspace = true
+thatthing-daemon.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -28,5 +28,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-engram-server = { path = "../server" }
+thatthing-server = { path = "../server" }
 tempfile.workspace = true

@@ -1,14 +1,14 @@
 use crate::sqlite::BrainIndex;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use engram_core::normalize_group_path;
-use engram_protocol::{
-    BrainBreadcrumb, BrainEdge, BrainGraph, BrainNode, BrainNodeKind, CaptureType, CrossAreaAnchor,
-    LinkSource, LinkTargetKind, SpaceDef,
-};
 use rusqlite::params;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
+use thatthing_core::normalize_group_path;
+use thatthing_protocol::{
+    BrainBreadcrumb, BrainEdge, BrainGraph, BrainNode, BrainNodeKind, CaptureType, CrossAreaAnchor,
+    LinkSource, LinkTargetKind, SpaceDef,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrainRoot {

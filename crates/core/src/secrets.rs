@@ -1,5 +1,5 @@
-use engram_protocol::{McpServerDef, McpTransport};
 use std::collections::BTreeMap;
+use thatthing_protocol::{McpServerDef, McpTransport};
 
 fn is_single_placeholder(val: &str) -> bool {
     let v = val.trim();

@@ -3,12 +3,12 @@
   "redirects": [
     {
       "source": "/appcast.xml",
-      "destination": "https://github.com/decocereus/engram/releases/latest/download/appcast.xml",
+      "destination": "https://github.com/decocereus/thatthing/releases/latest/download/appcast.xml",
       "permanent": false
     },
     {
       "source": "/download",
-      "destination": "https://github.com/decocereus/engram/releases/latest/download/ThatThing.dmg",
+      "destination": "https://github.com/decocereus/thatthing/releases/latest/download/ThatThing.dmg",
       "permanent": false
     }
   ]

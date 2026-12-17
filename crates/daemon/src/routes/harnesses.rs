@@ -6,15 +6,15 @@ use axum::{
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
 };
-use engram_core::{scan_machine_with_home, unregister_engram_mcp};
-use engram_protocol::{
-    DaemonEvent, DaemonEventKind, DaemonStatus, HarnessId, RegisterMcpResponse, ScanReport,
-    UnregisterMcpResponse,
-};
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::time::Duration;
+use thatthing_core::{scan_machine_with_home, unregister_mcp};
+use thatthing_protocol::{
+    DaemonEvent, DaemonEventKind, DaemonStatus, HarnessId, RegisterMcpResponse, ScanReport,
+    UnregisterMcpResponse,
+};
 use tokio::sync::broadcast;
 
 /// `GET /api/events`: a server-sent event per vault change, starting with `connected`.
@@ -150,7 +150,7 @@ pub(crate) async fn api_unregister_mcp(
         ));
     }
     let home = st.harness_home()?;
-    let out = unregister_engram_mcp(&home, &harness)
+    let out = unregister_mcp(&home, &harness)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(UnregisterMcpResponse {
         unregistered: out.harness.as_str().to_string(),

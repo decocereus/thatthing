@@ -4,11 +4,11 @@
 use super::*;
 use crate::handoff::tests::capture;
 use axum::{Json, Router, extract::State, http::HeaderMap, response::IntoResponse, routing::post};
-use engram_protocol::HarnessAuthState as Auth;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::TempDir;
+use thatthing_protocol::HarnessAuthState as Auth;
 
 /// Write an executable script. `cp` writes the final file in its own process: a write handle
 /// held here could leak into a child another test thread is forking, and exec would then fail

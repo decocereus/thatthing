@@ -1,9 +1,9 @@
 use crate::tests::{send_json, test_app_with_state};
 use axum::http::StatusCode;
-use engram_core::{RULES_START, VaultPaths};
-use engram_mcp::audit::{self, AuditEntry};
 use serde_json::{Value, json};
 use std::fs;
+use thatthing_core::{RULES_START, VaultPaths};
+use thatthing_mcp::audit::{self, AuditEntry};
 
 fn target<'a>(status: &'a Value, harness: &str) -> &'a Value {
     status["targets"]

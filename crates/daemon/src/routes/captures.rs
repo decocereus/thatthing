@@ -6,12 +6,12 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use engram_core::{MAX_ATTACHMENT_BYTES, extract_domain, extract_url_from_content};
-use engram_index::{
+use thatthing_core::{MAX_ATTACHMENT_BYTES, extract_domain, extract_url_from_content};
+use thatthing_index::{
     ClassifyInput, ENRICHMENT_PENDING, LocalClassifier, enrichment_target, initial_capture_type,
     preview_url,
 };
-use engram_protocol::{
+use thatthing_protocol::{
     CaptureItem, CapturePatchRequest, CaptureRequest, DaemonEventKind, DeleteCaptureResponse,
     LinkSource, PreviewRequest, PreviewResponse, SearchHit,
 };

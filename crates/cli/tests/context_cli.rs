@@ -25,18 +25,18 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn engram(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_engram"));
+fn thing(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thing"));
     cmd.env("HOME", home)
-        .env("ENGRAM_KEYCHAIN_BACKEND", "none")
-        .env_remove("ENGRAM_DAEMON_URL")
+        .env("THATTHING_KEYCHAIN_BACKEND", "none")
+        .env_remove("THATTHING_DAEMON_URL")
         .env_remove("GEMINI_API_KEY")
         .env_remove("TYPESAFE_API_KEY");
     cmd
 }
 
 fn run_context(home: &Path, vault: &Path, stdin: &str, env: &[(&str, &str)]) -> Output {
-    let mut child = engram(home)
+    let mut child = thing(home)
         .args([
             "--vault",
             vault.to_str().unwrap(),
@@ -62,7 +62,7 @@ fn run_context(home: &Path, vault: &Path, stdin: &str, env: &[(&str, &str)]) -> 
 async fn start_daemon(home: &Path, vault: &Path) -> (DaemonGuard, String) {
     let bind = format!("127.0.0.1:{}", free_port());
     let base = format!("http://{bind}");
-    let child = engram(home)
+    let child = thing(home)
         .args([
             "--vault",
             vault.to_str().unwrap(),
@@ -96,7 +96,7 @@ async fn session_start_hook_prints_profile_and_project_saves() {
     let home = tmp.path().join("home");
     let vault = tmp.path().join("vault");
     std::fs::create_dir_all(&home).unwrap();
-    let init = engram(&home)
+    let init = thing(&home)
         .args(["--vault", vault.to_str().unwrap(), "init"])
         .output()
         .unwrap();
@@ -172,7 +172,7 @@ fn prints_nothing_and_succeeds_when_the_daemon_is_down() {
         tmp.path(),
         &tmp.path().join("vault"),
         r#"{"cwd": "/tmp"}"#,
-        &[("ENGRAM_DAEMON_URL", url.as_str())],
+        &[("THATTHING_DAEMON_URL", url.as_str())],
     );
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(out.status.success());

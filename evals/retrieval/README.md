@@ -1,6 +1,6 @@
 # Retrieval eval and latency benchmark (`evals/retrieval/`)
 
-Labeled queries against a fixed corpus, scored on the real `BrainIndex` search path (`search_hybrid`, FTS5 + rerank, optional semantic fusion). Every run builds a fresh index in a temp directory. Nothing reads or writes `~/Engram`, the daemon port, or the Keychain.
+Labeled queries against a fixed corpus, scored on the real `BrainIndex` search path (`search_hybrid`, FTS5 + rerank, optional semantic fusion). Every run builds a fresh index in a temp directory. Nothing reads or writes `~/ThatThing`, the daemon port, or the Keychain.
 
 ## Files
 
@@ -32,28 +32,28 @@ Labeled queries against a fixed corpus, scored on the real `BrainIndex` search p
 
 ```bash
 # Regression test: dataset validation, determinism, filter correctness, floors (lexical)
-ENGRAM_KEYCHAIN_BACKEND=none cargo test -p engram-index --test retrieval_eval -- --nocapture
+THATTHING_KEYCHAIN_BACKEND=none cargo test -p thatthing-index --test retrieval_eval -- --nocapture
 
 # Write a JSON report with every query's ranked hits
-ENGRAM_EVAL_REPORT=/tmp/engram-retrieval.json \
-  cargo test -p engram-index --test retrieval_eval -- --nocapture
+THATTHING_EVAL_REPORT=/tmp/thatthing-retrieval.json \
+  cargo test -p thatthing-index --test retrieval_eval -- --nocapture
 
 # Re-baseline floors after an intended change (measured value minus `slack`), then review the diff
-ENGRAM_EVAL_UPDATE_FLOORS=1 cargo test -p engram-index --test retrieval_eval
+THATTHING_EVAL_UPDATE_FLOORS=1 cargo test -p thatthing-index --test retrieval_eval
 
 # Report with per-class table and misses; --class narrows to one class
-cargo run -p engram-index --example retrieval_eval -- --failures 80
-cargo run -p engram-index --example retrieval_eval -- --class confusing --json /tmp/conf.json
+cargo run -p thatthing-index --example retrieval_eval -- --failures 80
+cargo run -p thatthing-index --example retrieval_eval -- --class confusing --json /tmp/conf.json
 
 # Hybrid (lexical + Apple NLContextualEmbedding) quality on macOS 14+
-cargo run --release -p engram-index --example retrieval_eval -- --embedder apple
-cargo run --release -p engram-index --example retrieval_eval -- --embedder apple --write-floors
-cargo run --release -p engram-index --example retrieval_eval -- --embedder apple --check-floors
+cargo run --release -p thatthing-index --example retrieval_eval -- --embedder apple
+cargo run --release -p thatthing-index --example retrieval_eval -- --embedder apple --write-floors
+cargo run --release -p thatthing-index --example retrieval_eval -- --embedder apple --check-floors
 
 # Latency benchmark at seeded synthetic scale (defaults: 1k docs, 512-dim vectors, 200 queries)
-cargo run --release -p engram-index --example retrieval_bench
-cargo run --release -p engram-index --example retrieval_bench -- --sizes 1k,10k --dims 512,1536 --json /tmp/engram-bench.json
-cargo run --release -p engram-index --example retrieval_bench -- --sizes 10k --no-semantic
+cargo run --release -p thatthing-index --example retrieval_bench
+cargo run --release -p thatthing-index --example retrieval_bench -- --sizes 1k,10k --dims 512,1536 --json /tmp/thatthing-bench.json
+cargo run --release -p thatthing-index --example retrieval_bench -- --sizes 10k --no-semantic
 ```
 
 ## Benchmark details

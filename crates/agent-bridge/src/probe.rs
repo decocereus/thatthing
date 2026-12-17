@@ -2,11 +2,11 @@ use crate::acp::{AcpLaunch, probe_acp};
 use crate::handoff::{T3McpClient, validate_mcp_url};
 use crate::path::find_binary_in_dirs;
 use crate::proc::{CmdOutput, RunError, first_line, run_bounded, truncate_chars};
-use engram_protocol::{HarnessAuthState, HarnessProtocol, HarnessStatus};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thatthing_protocol::{HarnessAuthState, HarnessProtocol, HarnessStatus};
 
 pub const T3_CODE_ID: &str = "t3-code";
 
@@ -130,7 +130,7 @@ pub async fn probe_all(env: ProbeEnv<'_>) -> Vec<HarnessStatus> {
 }
 
 fn base_status(spec: &HarnessSpec) -> HarnessStatus {
-    let name = engram_protocol::HarnessDescriptor::by_bridge_id(spec.id)
+    let name = thatthing_protocol::HarnessDescriptor::by_bridge_id(spec.id)
         .map(|d| d.display_name)
         .unwrap_or(spec.name);
     HarnessStatus {

@@ -5,7 +5,7 @@
 #include <math.h>
 #include <stdlib.h>
 
-void *engram_nl_embedder_create(size_t *out_dim) {
+void *thatthing_nl_embedder_create(size_t *out_dim) {
     if (out_dim) *out_dim = 0;
     if (@available(macOS 14.0, *)) {
         @autoreleasepool {
@@ -31,7 +31,7 @@ void *engram_nl_embedder_create(size_t *out_dim) {
     return NULL;
 }
 
-int engram_nl_embedder_embed(void *handle, const char *utf8, size_t len, float *out_buf, size_t buf_len) {
+int thatthing_nl_embedder_embed(void *handle, const char *utf8, size_t len, float *out_buf, size_t buf_len) {
     if (handle == NULL || utf8 == NULL || out_buf == NULL || len == 0 || buf_len == 0) return 0;
     if (@available(macOS 14.0, *)) {
         @autoreleasepool {
@@ -85,7 +85,7 @@ int engram_nl_embedder_embed(void *handle, const char *utf8, size_t len, float *
     return 0;
 }
 
-void engram_nl_embedder_destroy(void *handle) {
+void thatthing_nl_embedder_destroy(void *handle) {
     if (handle == NULL) return;
     @autoreleasepool {
         @try {

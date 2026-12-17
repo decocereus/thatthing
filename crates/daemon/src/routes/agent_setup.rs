@@ -9,17 +9,17 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
-use engram_core::{
+use serde::Deserialize;
+use std::collections::HashMap;
+use thatthing_core::{
     claude_hook_command, claude_hook_status, install_claude_hook, install_rules,
     parse_rules_harnesses, remove_claude_hook, remove_rules, rules_status,
 };
-use engram_mcp::audit::{self, AuditEntry, AuditQuery};
-use engram_protocol::{
+use thatthing_mcp::audit::{self, AuditEntry, AuditQuery};
+use thatthing_protocol::{
     AgentActivityCapture, AgentActivityItem, AgentActivityResponse, HarnessId, HookStatus,
     RulesChangeRequest, RulesStatus,
 };
-use serde::Deserialize;
-use std::collections::HashMap;
 
 const DEFAULT_ACTIVITY: usize = 20;
 const MAX_ACTIVITY: usize = 200;

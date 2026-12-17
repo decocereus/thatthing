@@ -6,15 +6,16 @@ use crate::pipeline::{
 use crate::sqlite::BrainIndex;
 use crate::vault_store::VaultStore;
 use anyhow::{Context, Result, bail};
-use engram_core::{
+use std::collections::HashSet;
+use thatthing_core::{
     FileLock, VaultPaths, capture_write_lock, clean_summary, is_link_capture, merge_fact,
     normalize_tags, normalize_url_for_dedup, read_capture_at, refresh_derived_metadata,
     save_capture_item, split_intent_hashtags, synced_content_hash,
 };
-use engram_protocol::{
-    CaptureItem, CaptureLink, CaptureRequest, CaptureType, EngramConfig, LinkSource, LinkTargetKind,
+use thatthing_protocol::{
+    CaptureItem, CaptureLink, CaptureRequest, CaptureType, LinkSource, LinkTargetKind,
+    ThatThingConfig,
 };
-use std::collections::HashSet;
 use tokio::task::JoinSet;
 
 pub const MAX_BATCH_ITEMS: usize = 50;
@@ -109,7 +110,7 @@ impl VaultStore {
     /// someone else or archived are left alone and reported in their `status`; they don't fail the batch.
     pub async fn save_batch(
         &self,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         mut items: Vec<SaveItem>,
         links: Vec<SaveLink>,
         saver: Saver<'_>,
@@ -249,7 +250,7 @@ fn existing_match(idx: &BrainIndex, item: &SaveItem) -> Result<Option<Match>> {
 fn write_batch(
     paths: &VaultPaths,
     idx: &BrainIndex,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     items: Vec<SaveItem>,
     links: Vec<SaveLink>,
     saver: &Saver<'_>,
@@ -272,7 +273,7 @@ fn write_batch(
 fn write_item(
     paths: &VaultPaths,
     idx: &BrainIndex,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     item: SaveItem,
     saver: &Saver<'_>,
     undo: &mut Undo<'_>,
@@ -516,14 +517,14 @@ impl Undo<'_> {
 mod tests {
     use super::*;
     use crate::{CaptureFilter, OverlapReason, ReviewOptions};
-    use engram_core::{capture_history_dir, init_vault, list_captures, list_versions};
-    use engram_protocol::FactMeta;
     use tempfile::TempDir;
+    use thatthing_core::{capture_history_dir, init_vault, list_captures, list_versions};
+    use thatthing_protocol::FactMeta;
 
     struct Vault {
         _tmp: TempDir,
         store: VaultStore,
-        cfg: EngramConfig,
+        cfg: ThatThingConfig,
     }
 
     impl Vault {

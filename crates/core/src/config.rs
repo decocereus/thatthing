@@ -1,12 +1,21 @@
 use crate::fs_util::{FileLock, SymlinkPolicy, atomic_write};
 use anyhow::{Context, Result};
-use engram_crypto::VaultKey;
-use engram_protocol::{
-    AgentBridgeConfig, EngramConfig, SpaceDef, SyncConfig, VideoTranscriptionConfig,
-};
 use std::fs;
 use std::path::{Path, PathBuf};
+use thatthing_crypto::VaultKey;
+use thatthing_protocol::{
+    AgentBridgeConfig, SpaceDef, SyncConfig, ThatThingConfig, VideoTranscriptionConfig,
+};
 use uuid::Uuid;
+
+/// The vault's settings file, at the top of the vault folder.
+pub const CONFIG_FILE_NAME: &str = "thatthing.toml";
+/// The vault's local-only folder: index, locks, caches and history. Never synced.
+pub const STATE_DIR_NAME: &str = ".thatthing";
+/// The default vault folder's name inside the home folder.
+pub const DEFAULT_VAULT_DIR_NAME: &str = "ThatThing";
+/// Names the vault opener and `thing --vault` take from the environment.
+pub const VAULT_ENV: &str = "THATTHING_VAULT";
 
 #[derive(Debug, Clone)]
 pub struct VaultPaths {
@@ -23,9 +32,9 @@ pub struct VaultPaths {
 impl VaultPaths {
     pub fn from_root(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
-        let local_state_dir = root.join(".engram");
+        let local_state_dir = root.join(STATE_DIR_NAME);
         Self {
-            config_file: root.join("engram.toml"),
+            config_file: root.join(CONFIG_FILE_NAME),
             profile_file: root.join("profile.md"),
             captures_dir: root.join("captures"),
             attachments_dir: root.join("attachments"),
@@ -50,16 +59,20 @@ impl VaultPaths {
     }
 }
 
+/// `$THATTHING_VAULT` when set, else `~/ThatThing`. Callers that open the vault should use
+/// [`crate::resolve_vault_root`], which also moves an install from before the rename.
 pub fn default_vault_dir() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("ENGRAM_VAULT") {
+    if let Ok(env_dir) = std::env::var(VAULT_ENV) {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
             return expand_tilde(trimmed);
         }
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Engram")
+    default_vault_dir_in(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+pub fn default_vault_dir_in(home: &Path) -> PathBuf {
+    home.join(DEFAULT_VAULT_DIR_NAME)
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
@@ -126,20 +139,20 @@ fn default_device_name() -> String {
         })
 }
 
-pub fn init_vault(vault_root: impl AsRef<Path>) -> Result<EngramConfig> {
+pub fn init_vault(vault_root: impl AsRef<Path>) -> Result<ThatThingConfig> {
     let paths = VaultPaths::from_root(vault_root);
     paths.ensure_dirs()?;
     let _lock = lock_config(&paths)?;
     init_vault_locked(&paths)
 }
 
-fn init_vault_locked(paths: &VaultPaths) -> Result<EngramConfig> {
+fn init_vault_locked(paths: &VaultPaths) -> Result<ThatThingConfig> {
     let gitignore = paths.root.join(".gitignore");
     if !gitignore.exists() {
-        fs::write(&gitignore, ".engram/\n.DS_Store\n")?;
+        fs::write(&gitignore, format!("{STATE_DIR_NAME}/\n.DS_Store\n"))?;
     }
 
-    let cfg = EngramConfig {
+    let cfg = ThatThingConfig {
         version: 1,
         vault_dir: paths.root.to_string_lossy().to_string(),
         device_id: Uuid::new_v4().to_string(),
@@ -161,10 +174,10 @@ fn init_vault_locked(paths: &VaultPaths) -> Result<EngramConfig> {
     Ok(cfg)
 }
 
-pub fn load_config(paths: &VaultPaths) -> Result<EngramConfig> {
+pub fn load_config(paths: &VaultPaths) -> Result<ThatThingConfig> {
     let raw = fs::read_to_string(&paths.config_file)
         .with_context(|| format!("failed to read {}", paths.config_file.display()))?;
-    let mut cfg: EngramConfig = toml::from_str(&raw)
+    let mut cfg: ThatThingConfig = toml::from_str(&raw)
         .with_context(|| format!("failed to parse {}", paths.config_file.display()))?;
     cfg.vault_dir = paths.root.to_string_lossy().to_string();
     if cfg.spaces.is_empty() {
@@ -173,7 +186,7 @@ pub fn load_config(paths: &VaultPaths) -> Result<EngramConfig> {
     Ok(cfg)
 }
 
-pub fn load_or_init_config(vault_root: impl AsRef<Path>) -> Result<(VaultPaths, EngramConfig)> {
+pub fn load_or_init_config(vault_root: impl AsRef<Path>) -> Result<(VaultPaths, ThatThingConfig)> {
     let paths = VaultPaths::from_root(vault_root);
     if paths.config_file.exists() {
         let cfg = load_config(&paths)?;
@@ -195,7 +208,7 @@ pub fn lock_config(paths: &VaultPaths) -> Result<ConfigFileLock> {
     FileLock::acquire(&paths.local_state_dir.join("config.lock"))
 }
 
-pub fn save_config(paths: &VaultPaths, cfg: &EngramConfig) -> Result<()> {
+pub fn save_config(paths: &VaultPaths, cfg: &ThatThingConfig) -> Result<()> {
     let serialized = toml::to_string_pretty(cfg)?;
     atomic_write(
         &paths.config_file,

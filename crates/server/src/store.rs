@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use engram_protocol::{
-    PullChangesResponse, PushCommitRequest, PushCommitResponse, RegisterDeviceRequest,
-    RegisterDeviceResponse, SyncEntryMeta,
-};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use std::path::Path;
 use std::sync::Mutex;
+use thatthing_protocol::{
+    PullChangesResponse, PushCommitRequest, PushCommitResponse, RegisterDeviceRequest,
+    RegisterDeviceResponse, SyncEntryMeta,
+};
 use uuid::Uuid;
 
 fn map_sqlite_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncEntryMeta> {

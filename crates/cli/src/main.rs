@@ -4,24 +4,24 @@ mod context;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use engram_core::{
-    VaultPaths, default_vault_dir, init_vault, list_captures, load_or_init_config, lock_config,
-    read_capture_by_id, save_config, scan_machine,
-};
-use engram_crypto::VaultKey;
-use engram_daemon::{
-    VaultStoreIndexSink, build_status, connect_harnesses, resolve_stdio_daemon_url, run_daemon,
-};
-use engram_index::{
-    BrainIndex, CaptureFilter, ClassifyInput, LocalClassifier, ReindexReport, SemanticEngine,
-    VaultStore, capture_with_enrichment, enrich_capture_by_id, update_capture,
-};
-use engram_mcp::McpServer;
-use engram_protocol::{CaptureItem, CaptureRequest, CaptureType};
-use engram_sync::SyncEngine;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use thatthing_core::{
+    VaultPaths, init_vault, list_captures, load_or_init_config, lock_config, read_capture_by_id,
+    resolve_vault_root, save_config, scan_machine,
+};
+use thatthing_crypto::VaultKey;
+use thatthing_daemon::{
+    VaultStoreIndexSink, build_status, connect_harnesses, resolve_stdio_daemon_url, run_daemon,
+};
+use thatthing_index::{
+    BrainIndex, CaptureFilter, ClassifyInput, LocalClassifier, ReindexReport, SemanticEngine,
+    VaultStore, capture_with_enrichment, enrich_capture_by_id, update_capture,
+};
+use thatthing_mcp::McpServer;
+use thatthing_protocol::{CaptureItem, CaptureRequest, CaptureType};
+use thatthing_sync::SyncEngine;
 use uuid::Uuid;
 
 const CLI_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,8 +34,8 @@ const CLI_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
     about = "That Thing saves and searches your personal library on this Mac. https://thatthing.app"
 )]
 struct Cli {
-    /// Path to your That Thing vault folder (defaults to ~/Engram or $ENGRAM_VAULT)
-    #[arg(long, global = true, env = "ENGRAM_VAULT")]
+    /// Path to your That Thing vault folder (defaults to ~/ThatThing or $THATTHING_VAULT)
+    #[arg(long, global = true, env = "THATTHING_VAULT")]
     vault: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -123,7 +123,7 @@ enum Commands {
     },
     /// Run the fast stdio MCP server (used by Claude Code, Codex, OpenCode, Antigravity, T3 Code)
     Mcp {
-        /// Agent permission profile from .engram/agent-policy.toml; `thing connect` sets this per app
+        /// Agent permission profile from .thatthing/agent-policy.toml; `thing connect` sets this per app
         #[arg(long)]
         profile: Option<String>,
     },
@@ -159,14 +159,14 @@ enum Commands {
     },
     /// Run a one-shot E2EE pull/push sync cycle
     Sync {
-        #[arg(long, env = "ENGRAM_PASSPHRASE")]
+        #[arg(long, env = "THATTHING_PASSPHRASE")]
         passphrase: String,
     },
     /// Run the local background daemon + HTTP API (used by the SwiftUI Mac app & Linux VPS background sync)
     Daemon {
         #[arg(long, default_value = "127.0.0.1:47821")]
         bind: String,
-        #[arg(long, env = "ENGRAM_PASSPHRASE")]
+        #[arg(long, env = "THATTHING_PASSPHRASE")]
         passphrase: Option<String>,
     },
 }
@@ -177,12 +177,12 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "engram=info,engram_daemon=info,engram_mcp=warn".into()),
+                .unwrap_or_else(|_| "thing=info,thatthing_daemon=info,thatthing_mcp=warn".into()),
         )
         .init();
 
     let cli = Cli::parse();
-    let vault_root = cli.vault.unwrap_or_else(default_vault_dir);
+    let vault_root = resolve_vault_root(cli.vault);
 
     match cli.command {
         Commands::Init => {
@@ -633,7 +633,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn load_semantic(cfg: &engram_protocol::EngramConfig) -> Option<Arc<SemanticEngine>> {
+async fn load_semantic(cfg: &thatthing_protocol::ThatThingConfig) -> Option<Arc<SemanticEngine>> {
     let embeddings = cfg.embeddings.clone();
     tokio::task::spawn_blocking(move || SemanticEngine::from_config(&embeddings))
         .await
@@ -659,15 +659,11 @@ fn print_reindex_warnings(report: &ReindexReport) {
     }
 }
 
-fn print_scan_report(report: &engram_protocol::ScanReport) {
+fn print_scan_report(report: &thatthing_protocol::ScanReport) {
     println!("That Thing connected apps");
     for h in &report.harnesses {
         let state = if h.detected {
-            if h.engram_connected {
-                "CONNECTED"
-            } else {
-                "DETECTED"
-            }
+            if h.connected { "CONNECTED" } else { "DETECTED" }
         } else {
             "not found"
         };

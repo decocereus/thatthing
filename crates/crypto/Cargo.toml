@@ -1,5 +1,5 @@
 [package]
-name = "engram-crypto"
+name = "thatthing-crypto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

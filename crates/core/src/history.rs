@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_VERSIONS: usize = 50;
 
 /// The text a document held before one change, and who made that change.
-/// Stored under `.engram/history`, so versions stay on this device and never sync.
+/// Stored under `.thatthing/history`, so versions stay on this device and never sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     pub id: String,
@@ -110,6 +110,6 @@ mod tests {
             find_version(&dir, &versions[5].id).unwrap().content,
             versions[5].content
         );
-        assert!(find_version(&dir, "../../engram").is_err());
+        assert!(find_version(&dir, "../../thing").is_err());
     }
 }

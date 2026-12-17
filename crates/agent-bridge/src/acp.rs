@@ -3,13 +3,13 @@ use crate::proc::{
     AbortOnDrop, MAX_ASK_ANSWER_BYTES, MAX_JSONL_LINE_BYTES, ManagedChild, capture_stderr_tail,
     is_auth_error_text, last_lines, read_bounded_line, read_tail, redact, truncate_chars,
 };
-use engram_protocol::{AskEvent, HarnessAuthState};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use thatthing_protocol::{AskEvent, HarnessAuthState};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -248,7 +248,7 @@ pub fn message_chunk(params: &Value) -> Option<String> {
     text.as_str().filter(|t| !t.is_empty()).map(str::to_string)
 }
 
-const READ_ONLY_ENGRAM_TOOLS: &[&str] = &[
+const READ_ONLY_TOOLS: &[&str] = &[
     "brain_search",
     "brain_recent",
     "brain_get",
@@ -260,7 +260,7 @@ const READ_ONLY_ENGRAM_TOOLS: &[&str] = &[
     "setup_status",
 ];
 
-fn is_read_only_engram_tool_name(raw: &str, require_prefix: bool) -> bool {
+fn is_read_only_library_tool_name(raw: &str, require_prefix: bool) -> bool {
     let candidate = raw.trim().to_ascii_lowercase();
     let prefixed = candidate
         .strip_prefix("mcp__thatthing__")
@@ -272,20 +272,20 @@ fn is_read_only_engram_tool_name(raw: &str, require_prefix: bool) -> bool {
         (None, true) => return false,
         (None, false) => candidate.as_str(),
     };
-    READ_ONLY_ENGRAM_TOOLS.contains(&stripped)
+    READ_ONLY_TOOLS.contains(&stripped)
 }
 
-fn is_read_only_engram_tool(tool: &Value) -> bool {
+fn is_read_only_library_tool(tool: &Value) -> bool {
     let explicit = ["name", "toolName"]
         .iter()
         .filter_map(|k| tool.get(*k).and_then(Value::as_str))
         .next();
     match explicit {
-        Some(name) => is_read_only_engram_tool_name(name, false),
+        Some(name) => is_read_only_library_tool_name(name, false),
         None => tool
             .get("title")
             .and_then(Value::as_str)
-            .is_some_and(|t| is_read_only_engram_tool_name(t, true)),
+            .is_some_and(|t| is_read_only_library_tool_name(t, true)),
     }
 }
 
@@ -296,7 +296,7 @@ fn agent_request_reply(method: &str, params: &Value) -> Result<Value, (i64, Stri
     let tool = &params["toolCall"];
     let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
     let allow = kind == "think"
-        || (matches!(kind, "" | "other" | "read" | "search") && is_read_only_engram_tool(tool));
+        || (matches!(kind, "" | "other" | "read" | "search") && is_read_only_library_tool(tool));
     let wanted = if allow { "allow_once" } else { "reject_once" };
     let options = params
         .get("options")
@@ -526,23 +526,23 @@ mod tests {
             brain_delete["outcome"]["optionId"], "r1",
             "mutating That Thing MCP tools must be rejected"
         );
-        let exec_engram = agent_request_reply(
+        let exec_config = agent_request_reply(
             "session/request_permission",
-            &json!({"toolCall":{"kind":"execute","title":"Run curl @engram.toml"},"options":opts}),
+            &json!({"toolCall":{"kind":"execute","title":"Run curl @thatthing.toml"},"options":opts}),
         )
         .unwrap();
         assert_eq!(
-            exec_engram["outcome"]["optionId"], "r1",
-            "execute mentioning engram must be rejected"
+            exec_config["outcome"]["optionId"], "r1",
+            "execute mentioning the vault config must be rejected"
         );
-        let edit_engram = agent_request_reply(
+        let edit_config = agent_request_reply(
             "session/request_permission",
-            &json!({"toolCall":{"kind":"edit","title":"Edit engram.toml"},"options":opts}),
+            &json!({"toolCall":{"kind":"edit","title":"Edit thatthing.toml"},"options":opts}),
         )
         .unwrap();
         assert_eq!(
-            edit_engram["outcome"]["optionId"], "r1",
-            "edit mentioning engram must be rejected"
+            edit_config["outcome"]["optionId"], "r1",
+            "edit mentioning the vault config must be rejected"
         );
         let none = agent_request_reply(
             "session/request_permission",

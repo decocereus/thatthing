@@ -1,14 +1,5 @@
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use engram_core::{
-    FileLock, SecretStore, SymlinkPolicy, VaultPaths, atomic_write, capture_write_lock,
-    is_auxiliary_capture_file, load_capture_file, lock_profile, save_config,
-};
-use engram_crypto::{VaultKey, blake3_hex, blake3_reader_hex};
-use engram_protocol::{
-    BlobUrlResponse, EngramConfig, PullChangesResponse, PushCommitRequest, PushCommitResponse,
-    RegisterDeviceRequest, RegisterDeviceResponse, SyncStatusSummary, UploadUrlRequest,
-};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,6 +7,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use thatthing_core::{
+    FileLock, SecretStore, SymlinkPolicy, VaultPaths, atomic_write, capture_write_lock,
+    is_auxiliary_capture_file, load_capture_file, lock_profile, save_config,
+};
+use thatthing_crypto::{VaultKey, blake3_hex, blake3_reader_hex};
+use thatthing_protocol::{
+    BlobUrlResponse, PullChangesResponse, PushCommitRequest, PushCommitResponse,
+    RegisterDeviceRequest, RegisterDeviceResponse, SyncStatusSummary, ThatThingConfig,
+    UploadUrlRequest,
+};
 use tracing::{info, warn};
 use url::Url;
 use walkdir::WalkDir;
@@ -152,7 +153,7 @@ impl SyncEngine {
         )
     }
 
-    pub fn status_summary(&self, cfg: &EngramConfig) -> SyncStatusSummary {
+    pub fn status_summary(&self, cfg: &ThatThingConfig) -> SyncStatusSummary {
         let state = self.load_state();
         let conflicts = state
             .conflicts
@@ -193,7 +194,7 @@ impl SyncEngine {
 
     pub async fn request_registration(
         &self,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         server_url: &str,
         vault_id_override: Option<String>,
         fresh_salt: bool,
@@ -231,14 +232,14 @@ impl SyncEngine {
         Ok(resp.json().await?)
     }
 
-    /// Atomically commit a completed registration under `<vault>/.engram/config.lock` inside a
+    /// Atomically commit a completed registration under `<vault>/.thatthing/config.lock` inside a
     /// single blocking task so caller cancellation can never drop the lock while a Keychain write,
-    /// `engram.toml` save, or Keychain rollback is still in flight.
+    /// `thatthing.toml` save, or Keychain rollback is still in flight.
     pub async fn commit_registration(
         &self,
         server_url: &str,
         reg: &RegisterDeviceResponse,
-    ) -> Result<EngramConfig> {
+    ) -> Result<ThatThingConfig> {
         let paths = self.paths.clone();
         let secrets = self.secrets.clone();
         let server_str = server_url.trim_end_matches('/').to_string();
@@ -246,9 +247,9 @@ impl SyncEngine {
         let key_salt = reg.key_salt_b64.clone();
         let auth_token = reg.auth_token.clone();
 
-        tokio::task::spawn_blocking(move || -> Result<EngramConfig> {
-            let _file_lock = engram_core::lock_config(&paths)?;
-            let (_, mut latest) = engram_core::load_or_init_config(&paths.root)?;
+        tokio::task::spawn_blocking(move || -> Result<ThatThingConfig> {
+            let _file_lock = thatthing_core::lock_config(&paths)?;
+            let (_, mut latest) = thatthing_core::load_or_init_config(&paths.root)?;
             let device_id = latest.device_id.clone();
             let prev_token = secrets
                 .load_sync_token(&vault_id, &device_id)
@@ -257,7 +258,7 @@ impl SyncEngine {
             let in_store = match secrets.store_sync_token(&vault_id, &device_id, &auth_token) {
                 Ok(stored) => stored,
                 Err(e) => {
-                    tracing::warn!("keeping the sync token in engram.toml: {e:#}");
+                    tracing::warn!("keeping the sync token in thatthing.toml: {e:#}");
                     false
                 }
             };
@@ -287,7 +288,7 @@ impl SyncEngine {
 
     pub async fn register_device(
         &self,
-        cfg: &mut EngramConfig,
+        cfg: &mut ThatThingConfig,
         server_url: &str,
         vault_id_override: Option<String>,
     ) -> Result<RegisterDeviceResponse> {
@@ -301,7 +302,7 @@ impl SyncEngine {
     }
 
     pub fn sync_lock_path(&self) -> PathBuf {
-        self.paths.root.join(".engram").join("sync.lock")
+        self.paths.root.join(".thatthing").join("sync.lock")
     }
 
     pub async fn acquire_sync_lock(&self) -> Result<FileLock> {
@@ -313,15 +314,15 @@ impl SyncEngine {
 
     async fn snapshot_credentials(
         &self,
-        expected_cfg: &EngramConfig,
+        expected_cfg: &ThatThingConfig,
     ) -> Result<(String, String, String)> {
         let snapshot_paths = self.paths.clone();
         let snapshot_secrets = self.secrets.clone();
         let expected_cfg = expected_cfg.clone();
         tokio::task::spawn_blocking(move || -> Result<(String, String, String)> {
-            let _file_lock = engram_core::lock_config(&snapshot_paths)?;
+            let _file_lock = thatthing_core::lock_config(&snapshot_paths)?;
             let latest = if snapshot_paths.config_file.exists() {
-                engram_core::load_config(&snapshot_paths)?
+                thatthing_core::load_config(&snapshot_paths)?
             } else {
                 expected_cfg.clone()
             };
@@ -338,7 +339,7 @@ impl SyncEngine {
                 .sync
                 .server_url
                 .as_deref()
-                .context("sync.server_url is not configured (run `engram login` first)")?
+                .context("sync.server_url is not configured (run `thing login` first)")?
                 .trim_end_matches('/')
                 .to_string();
             let vault_id = latest
@@ -348,7 +349,7 @@ impl SyncEngine {
                 .context("sync.vault_id is missing")?;
             let token = snapshot_secrets
                 .resolve_sync_token(&latest)
-                .context("the sync token is missing (run `engram login` first)")?;
+                .context("the sync token is missing (run `thing login` first)")?;
             Ok((server_url, vault_id, token))
         })
         .await
@@ -357,11 +358,11 @@ impl SyncEngine {
 
     /// Run a full pull-then-push E2EE sync cycle.
     ///
-    /// Holds `.engram/sync.lock` for the whole cycle, checkpoints `sync_state.json` after each
+    /// Holds `.thatthing/sync.lock` for the whole cycle, checkpoints `sync_state.json` after each
     /// applied/committed entry (F6), and preserves remote edits against local deletes (F7).
     pub async fn sync_once(
         &self,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         vault_key: &VaultKey,
     ) -> Result<SyncCycleReport> {
         let _sync_lock = self.acquire_sync_lock().await?;
@@ -848,7 +849,7 @@ impl SyncEngine {
             .into_iter()
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                name != ".engram" && name != ".git" && name != ".DS_Store"
+                name != ".thatthing" && name != ".git" && name != ".DS_Store"
             })
             .filter_map(|e| e.ok())
         {
@@ -921,7 +922,7 @@ fn is_safe_sync_rel_path(rel: &str) -> bool {
     let first_lower = first.to_string_lossy().to_ascii_lowercase();
     if matches!(
         first_lower.as_str(),
-        ".engram" | ".git" | ".ds_store" | ".gitignore" | "engram.toml"
+        ".thatthing" | ".git" | ".ds_store" | ".gitignore" | "thatthing.toml"
     ) {
         return false;
     }
@@ -956,7 +957,7 @@ fn temp_sibling_path(path: &Path) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    path.with_file_name(format!(".{name}.engram-tmp-{}-{n}", std::process::id()))
+    path.with_file_name(format!(".{name}.thatthing-tmp-{}-{n}", std::process::id()))
 }
 
 struct TempFileGuard(PathBuf);
@@ -1089,12 +1090,12 @@ fn write_conflict_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_core::{init_vault, write_capture};
-    use engram_protocol::CaptureRequest;
-    use engram_server::{build_router, build_state_from_env};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
+    use thatthing_core::{init_vault, write_capture};
+    use thatthing_protocol::CaptureRequest;
+    use thatthing_server::{build_router, build_state_from_env};
     use tokio::sync::Notify;
 
     fn test_engine(paths: VaultPaths) -> SyncEngine {
@@ -1103,7 +1104,7 @@ mod tests {
 
     struct Device {
         _tmp: TempDir,
-        cfg: EngramConfig,
+        cfg: ThatThingConfig,
         paths: VaultPaths,
         sync: SyncEngine,
         key: VaultKey,
@@ -1690,7 +1691,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keychain_backed_registration_keeps_the_token_out_of_engram_toml() {
+    async fn keychain_backed_registration_keeps_the_token_out_of_thatthing_toml() {
         let c = TestCluster::start().await;
 
         let secrets_tmp = TempDir::new().unwrap();
@@ -1758,9 +1759,9 @@ mod tests {
         for bad in [
             "../escape.md",
             "/etc/passwd",
-            "ENGRAM.TOML",
-            "engram.toml",
-            ".engram/sync.lock",
+            "THATTHING.TOML",
+            "thatthing.toml",
+            ".thatthing/sync.lock",
             ".git/config",
             "captures/a\\b.md",
         ] {

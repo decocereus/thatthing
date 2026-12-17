@@ -4,8 +4,8 @@ use axum::{
     extract::{Path as AxPath, State},
     http::StatusCode,
 };
-use engram_protocol::{DaemonEventKind, SpaceCount};
 use serde::Deserialize;
+use thatthing_protocol::{DaemonEventKind, SpaceCount};
 
 #[derive(Deserialize)]
 pub(crate) struct AddSpaceReq {

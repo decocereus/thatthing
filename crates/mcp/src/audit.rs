@@ -1,8 +1,8 @@
 use anyhow::Result;
-use engram_core::VaultPaths;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use thatthing_core::VaultPaths;
 
 pub const AUDIT_FILE_NAME: &str = "agent-audit.jsonl";
 const ROTATED_FILE_NAME: &str = "agent-audit.1.jsonl";
@@ -45,8 +45,8 @@ const MAX_QUERY_CHARS: usize = 200;
 fn safe_text(raw: Option<&str>) -> Option<String> {
     let text: String = raw?.trim().chars().take(MAX_QUERY_CHARS).collect();
     let text = text.trim().to_string();
-    let secret = engram_core::looks_like_secret_value(&text)
-        || !engram_core::find_sensitive(&text).is_empty();
+    let secret = thatthing_core::looks_like_secret_value(&text)
+        || !thatthing_core::find_sensitive(&text).is_empty();
     (!text.is_empty() && !secret).then_some(text)
 }
 

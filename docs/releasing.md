@@ -1,6 +1,6 @@
 # Releasing That Thing for Mac
 
-That Thing updates itself with [Sparkle 2](https://sparkle-project.org). The app reads its feed from `https://thatthing.app/appcast.xml`. The website redirects that address to `appcast.xml` on the latest GitHub release of `decocereus/engram`, so publishing a release is what ships an update.
+That Thing updates itself with [Sparkle 2](https://sparkle-project.org). The app reads its feed from `https://thatthing.app/appcast.xml`. The website redirects that address to `appcast.xml` on the latest GitHub release of `decocereus/thatthing`, so publishing a release is what ships an update.
 
 Each release has three files:
 
@@ -12,7 +12,7 @@ The version lives in `apps/macos/version.env`. `THING_VERSION` becomes `CFBundle
 
 The `thing` engine keeps its own version in `Cargo.toml`. Settings › About shows both.
 
-GitHub serves release files only from a public repository to people who are not signed in. Until `decocereus/engram` is public, Sparkle cannot download the feed or the update.
+GitHub serves release files only from a public repository to people who are not signed in. Until `decocereus/thatthing` is public, Sparkle cannot download the feed or the update.
 
 ## First-time setup
 
@@ -79,11 +79,11 @@ It stops if the tree has uncommitted changes (`--allow-dirty` overrides this), i
 
 ### Testing a release candidate
 
-Set `ENGRAM_UPDATE_FEED_URL` to point an installed build at a local feed. Sparkle still checks the feed and the update against the app's `SUPublicEDKey`, so the feed must come from `generate_appcast` with the same key:
+Set `THATTHING_UPDATE_FEED_URL` to point an installed build at a local feed. Sparkle still checks the feed and the update against the app's `SUPublicEDKey`, so the feed must come from `generate_appcast` with the same key:
 
 ```sh
 cd <folder with an appcast.xml and the zips it names> && python3 -m http.server 8765
-ENGRAM_UPDATE_FEED_URL=http://127.0.0.1:8765/appcast.xml "/path/to/older/That Thing.app/Contents/MacOS/That Thing"
+THATTHING_UPDATE_FEED_URL=http://127.0.0.1:8765/appcast.xml "/path/to/older/That Thing.app/Contents/MacOS/That Thing"
 ```
 
 Generate that local appcast with `generate_appcast --account thatthing --download-url-prefix http://127.0.0.1:8765/ <folder>`, then choose That Thing › Check for Updates….
@@ -99,7 +99,7 @@ Generate that local appcast with `generate_appcast --account thatthing --downloa
 2. Create the GitHub release with the three files. It must be a full release, not a draft or a pre-release, so `releases/latest` points at it:
 
    ```sh
-   gh release create v<version> --repo decocereus/engram --title "That Thing <version>" \
+   gh release create v<version> --repo decocereus/thatthing --title "That Thing <version>" \
      --notes-file dist/<version>/release-notes.md \
      dist/<version>/ThatThing-<version>.zip dist/<version>/ThatThing-<version>.dmg \
      dist/<version>/ThatThing.dmg dist/<version>/appcast.xml
@@ -114,7 +114,13 @@ Generate that local appcast with `generate_appcast --account thatthing --downloa
    curl -sL https://thatthing.app/appcast.xml | grep -E 'sparkle:(shortVersionString|version)>'
    ```
 
-5. Point the website's download button at `https://github.com/decocereus/engram/releases/latest/download/ThatThing-<version>.dmg`, or at the release page.
+5. Point the website's download button at `https://github.com/decocereus/thatthing/releases/latest/download/ThatThing-<version>.dmg`, or at the release page.
+
+## Installs from before the rename
+
+The app had another name and the bundle id of the published 0.1.0 before 0.2.0. Sparkle does not cross a bundle id change, so 0.1.0 cannot update to 0.2.0 by itself: those installs are replaced by hand, as the 0.2.0 release notes say.
+
+The new build migrates the rest on first start. `crates/core/src/legacy.rs` moves the default vault and renames the files inside any vault before the daemon, the CLI, the MCP server or the tunnel helper opens it. It then repoints agent MCP configs and the Claude Code hook, and moves the sync token when sync is on. `apps/macos/Sources/ThatThingMac/LegacyInstall.swift` copies the old preferences once. Those two files and their tests are the only places that keep the old names. Delete them once no install from before 0.2.0 is left.
 
 ## Rollback
 
@@ -123,8 +129,8 @@ Sparkle never installs an older build over a newer one, so a release cannot be u
 To stop a bad release from reaching more people while you prepare the fix, take it off `latest`. The redirect then serves the previous release's appcast, which offers nothing newer than what most people have:
 
 ```sh
-gh release edit v<bad-version> --repo decocereus/engram --prerelease
-gh release edit v<previous-version> --repo decocereus/engram --latest
+gh release edit v<bad-version> --repo decocereus/thatthing --prerelease
+gh release edit v<previous-version> --repo decocereus/thatthing --latest
 ```
 
 If the bad build cannot start or cannot update, its users have to download the fixed DMG by hand. Say so in the release notes of the fix.

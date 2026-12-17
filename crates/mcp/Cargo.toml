@@ -1,13 +1,13 @@
 [package]
-name = "engram-mcp"
+name = "thatthing-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-engram-protocol.workspace = true
-engram-core.workspace = true
-engram-index.workspace = true
+thatthing-protocol.workspace = true
+thatthing-core.workspace = true
+thatthing-index.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true

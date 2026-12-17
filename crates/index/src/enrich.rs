@@ -1,8 +1,8 @@
-use engram_core::{collapse_whitespace, count_words, extract_domain, first_sentences};
-use engram_protocol::CaptureType;
 use serde_json::Value;
 use std::sync::OnceLock;
 use std::time::Duration;
+use thatthing_core::{collapse_whitespace, count_words, extract_domain, first_sentences};
+use thatthing_protocol::CaptureType;
 use tracing::debug;
 use url::Url;
 

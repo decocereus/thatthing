@@ -1,15 +1,17 @@
 use crate::state::{ApiError, ApiResult, DaemonState, lock_vault_config};
 use axum::{Json, extract::State, http::StatusCode};
-use engram_core::{extract_url_from_content, load_or_init_config, save_config};
-use engram_index::{ClassifyInput, LocalClassifier, build_decision_engine, initial_capture_type};
-use engram_protocol::{
+use thatthing_core::{extract_url_from_content, load_or_init_config, save_config};
+use thatthing_index::{
+    ClassifyInput, LocalClassifier, build_decision_engine, initial_capture_type,
+};
+use thatthing_protocol::{
     AgentBridgeConfig, AgentBridgeSettingsPatch, CaptureRequest, ClassifyPreviewRequest,
-    ClassifyPreviewResponse, DecisionsConfig, DecisionsSettingsPatch, EngramConfig,
-    SettingsResponse, SyncSettingsSummary, VideoModelDownloadState, VideoTranscriptionConfig,
+    ClassifyPreviewResponse, DecisionsConfig, DecisionsSettingsPatch, SettingsResponse,
+    SyncSettingsSummary, ThatThingConfig, VideoModelDownloadState, VideoTranscriptionConfig,
     VideoTranscriptionSettingsPatch,
 };
 
-fn space_name(cfg: &EngramConfig, slug: &str) -> String {
+fn space_name(cfg: &ThatThingConfig, slug: &str) -> String {
     cfg.spaces
         .iter()
         .find(|s| s.slug == slug)
@@ -79,7 +81,7 @@ pub(crate) async fn api_classify_preview(
         ocr_text,
         ..Default::default()
     };
-    let normalized_content = engram_index::classification_content(&probe);
+    let normalized_content = thatthing_index::classification_content(&probe);
     let capture_type = initial_capture_type(&probe, url.as_deref());
     let cls =
         LocalClassifier::new(cfg.decisions.confidence_threshold).classify_sync(&ClassifyInput {
@@ -103,11 +105,11 @@ pub(crate) async fn api_classify_preview(
             .read(|idx| idx.distinct_groups_by_space())?
             .remove(&cls.space)
             .unwrap_or_default();
-        engram_index::match_existing_group(&groups, &text)
+        thatthing_index::match_existing_group(&groups, &text)
     };
 
-    let (_, intent_tags) = engram_core::split_intent_hashtags(intent);
-    let (_, all_hashtags) = engram_core::split_intent_hashtags(&text);
+    let (_, intent_tags) = thatthing_core::split_intent_hashtags(intent);
+    let (_, all_hashtags) = thatthing_core::split_intent_hashtags(&text);
     let explicit_space_tag = all_hashtags.iter().any(|t| t == &cls.space);
     let mut tags: Vec<String> = Vec::new();
     for tag in intent_tags.into_iter().chain(cls.tags.iter().cloned()) {
@@ -203,7 +205,7 @@ fn apply_decisions_patch(
     }
     if let Some(endpoint) = patched_text(patch.endpoint) {
         if let Some(raw) = &endpoint {
-            engram_index::validate_endpoint(raw).map_err(|e| bad_request(e.to_string()))?;
+            thatthing_index::validate_endpoint(raw).map_err(|e| bad_request(e.to_string()))?;
         }
         next.endpoint = endpoint;
     }
@@ -212,7 +214,7 @@ fn apply_decisions_patch(
             if m.chars().count() > MAX_MODEL_CHARS || m.chars().any(char::is_control) {
                 return Err(bad_request("model must be a short model name"));
             }
-            if engram_core::secrets::looks_like_secret_value(m) {
+            if thatthing_core::secrets::looks_like_secret_value(m) {
                 return Err(bad_request(
                     "model looks like an API key; put the key in an environment variable",
                 ));
@@ -222,7 +224,7 @@ fn apply_decisions_patch(
     }
     if let Some(env) = patched_text(patch.api_key_env) {
         if let Some(name) = &env
-            && (!valid_env_name(name) || engram_core::secrets::looks_like_secret_value(name))
+            && (!valid_env_name(name) || thatthing_core::secrets::looks_like_secret_value(name))
         {
             return Err(bad_request(
                 "api_key_env must be the name of an environment variable (like GEMINI_API_KEY), not the key itself",
@@ -249,9 +251,9 @@ fn apply_agent_bridge_patch(
     let mut next = current.clone();
     if let Some(harness) = patched_text(patch.default_harness) {
         if let Some(id) = &harness
-            && !engram_agent_bridge::HARNESSES.iter().any(|h| h.id == id)
+            && !thatthing_agent_bridge::HARNESSES.iter().any(|h| h.id == id)
         {
-            let known: Vec<&str> = engram_agent_bridge::HARNESSES
+            let known: Vec<&str> = thatthing_agent_bridge::HARNESSES
                 .iter()
                 .map(|h| h.id)
                 .collect();
@@ -264,7 +266,8 @@ fn apply_agent_bridge_patch(
     }
     if let Some(url) = patched_text(patch.t3_code_mcp_url) {
         if let Some(raw) = &url {
-            engram_agent_bridge::validate_mcp_url(raw).map_err(|e| bad_request(e.to_string()))?;
+            thatthing_agent_bridge::validate_mcp_url(raw)
+                .map_err(|e| bad_request(e.to_string()))?;
         }
         next.t3_code_mcp_url = url;
     }
@@ -309,7 +312,7 @@ fn apply_video_transcription_patch(
             if p.chars().count() > MAX_MODEL_PATH_CHARS || p.chars().any(char::is_control) {
                 return Err(bad_request("model_path must be a valid local path"));
             }
-            if engram_core::secrets::looks_like_secret_value(p) {
+            if thatthing_core::secrets::looks_like_secret_value(p) {
                 return Err(bad_request(
                     "model_path must be a local file or directory path",
                 ));
@@ -320,7 +323,7 @@ fn apply_video_transcription_patch(
     Ok(next)
 }
 
-async fn settings_response(st: &DaemonState, cfg: &EngramConfig) -> SettingsResponse {
+async fn settings_response(st: &DaemonState, cfg: &ThatThingConfig) -> SettingsResponse {
     let token_in_keychain = match cfg.sync.vault_id.clone() {
         Some(vault) => {
             let (secrets, device) = (st.secrets.clone(), cfg.device_id.clone());
@@ -336,7 +339,7 @@ async fn settings_response(st: &DaemonState, cfg: &EngramConfig) -> SettingsResp
     let video_tools = st.video_tools.clone();
     let dl_state = st.video_download_state();
     let video_transcription_status = tokio::task::spawn_blocking(move || {
-        engram_mcp::video::detect_local_asr_status(&asr_cfg, &video_tools, dl_state)
+        thatthing_mcp::video::detect_local_asr_status(&asr_cfg, &video_tools, dl_state)
     })
     .await
     .unwrap_or_default();
@@ -426,7 +429,7 @@ pub(crate) async fn api_download_video_model(
     let probe_cfg = cfg.video_transcription.clone();
     let probe_tools = st.video_tools.clone();
     let probe = tokio::task::spawn_blocking(move || {
-        engram_mcp::video::detect_local_asr_status(
+        thatthing_mcp::video::detect_local_asr_status(
             &probe_cfg,
             &probe_tools,
             VideoModelDownloadState::idle(),
@@ -473,7 +476,7 @@ pub(crate) async fn api_download_video_model(
     let bg = st.clone();
     tokio::spawn(async move {
         let stage_state = bg.clone();
-        let res = engram_mcp::video::download_cohere_model(
+        let res = thatthing_mcp::video::download_cohere_model(
             &bg.video_tools,
             cancel_rx.clone(),
             move |stage| {
@@ -525,9 +528,9 @@ pub(crate) async fn api_cancel_video_model_download(
 mod tests {
     use super::*;
     use crate::tests::{send, send_json, test_app_with_state};
-    use engram_core::VaultPaths;
-    use engram_index::{BrainIndex, match_existing_group};
     use std::time::Duration;
+    use thatthing_core::VaultPaths;
+    use thatthing_index::{BrainIndex, match_existing_group};
 
     #[test]
     fn group_matching_prefers_the_deepest_named_group() {
@@ -568,9 +571,10 @@ mod tests {
             ..Default::default()
         };
         let mut item =
-            engram_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9).unwrap();
+            thatthing_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9)
+                .unwrap();
         item.frontmatter.group = Some("storytelling/hooks".into());
-        engram_core::save_capture_item(&paths, &item).unwrap();
+        thatthing_core::save_capture_item(&paths, &item).unwrap();
         BrainIndex::open(&paths.index_db)
             .unwrap()
             .upsert_capture(&item)
@@ -685,10 +689,10 @@ mod tests {
                 ..Default::default()
             };
             let mut item =
-                engram_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9)
+                thatthing_core::write_capture(&paths, &req, "video-editing".into(), vec![], 0.9)
                     .unwrap();
             item.frontmatter.group = Some(g.into());
-            engram_core::save_capture_item(&paths, &item).unwrap();
+            thatthing_core::save_capture_item(&paths, &item).unwrap();
             BrainIndex::open(&paths.index_db)
                 .unwrap()
                 .upsert_capture(&item)
@@ -699,7 +703,7 @@ mod tests {
             "## Text in Image\n{} video editing hooks",
             "filler ".repeat(2_400)
         );
-        let cleaned_title = engram_core::clean_ocr_text(&heading_ocr)
+        let cleaned_title = thatthing_core::clean_ocr_text(&heading_ocr)
             .and_then(|s| s.lines().next().map(str::to_string));
         let (code, ocr_guess) = send_json(
             &app,
@@ -1072,11 +1076,11 @@ mod tests {
         std::fs::set_permissions(&ff, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let state = DaemonState::new(tmp.path().to_path_buf(), None).with_video_tools(
-            engram_mcp::video::VideoToolConfig {
+            thatthing_mcp::video::VideoToolConfig {
                 bin_dirs: Some(vec![bin_dir.path().to_path_buf()]),
                 skip_dns_check: true,
                 skip_youtube_network: true,
-                asr_search_roots: Some(engram_mcp::video::AsrSearchRoots {
+                asr_search_roots: Some(thatthing_mcp::video::AsrSearchRoots {
                     hf_hub_dirs: vec![hf_hub.path().to_path_buf()],
                     hex_models_dirs: vec![],
                     whisper_model_dirs: vec![],

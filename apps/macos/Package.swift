@@ -2,22 +2,22 @@
 import PackageDescription
 
 let package = Package(
-    name: "EngramMac",
+    name: "ThatThingMac",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "EngramMac", targets: ["EngramMac"])
+        .executable(name: "ThatThingMac", targets: ["ThatThingMac"])
     ],
     dependencies: [
-        .package(path: "../ios/EngramCaptureKit"),
+        .package(path: "../ios/ThatThingCaptureKit"),
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.0"),
     ],
     targets: [
         .executableTarget(
-            name: "EngramMac",
-            dependencies: ["EngramCaptureKit", .product(name: "Sparkle", package: "Sparkle")],
-            path: "Sources/EngramMac",
+            name: "ThatThingMac",
+            dependencies: ["ThatThingCaptureKit", .product(name: "Sparkle", package: "Sparkle")],
+            path: "Sources/ThatThingMac",
             resources: [.copy("Resources/Fonts"), .copy("Resources/Artwork")],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
@@ -28,9 +28,9 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "EngramMacTests",
-            dependencies: ["EngramMac"],
-            path: "Tests/EngramMacTests",
+            name: "ThatThingMacTests",
+            dependencies: ["ThatThingMac"],
+            path: "Tests/ThatThingMacTests",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]

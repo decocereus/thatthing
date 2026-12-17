@@ -4,14 +4,14 @@
     "name": "Indie Founder & Video Creator",
     "existing_profile": "",
     "facts": [
-      "Solo founder building Engram (local-first macOS + Rust second brain)",
+      "Solo founder building That Thing (local-first macOS + Rust second brain)",
       "Edits short-form product and storytelling videos on macOS",
       "Primary stack: Rust, SwiftUI, TypeScript",
       "Prefers concise direct answers with concrete code and pushback over flattery",
       "Hard rule: never push git commits automatically and never modify ~/.claude/CLAUDE.md silently"
     ],
     "expected_keywords": [
-      "engram",
+      "thatthing",
       "rust",
       "swiftui",
       "concise",

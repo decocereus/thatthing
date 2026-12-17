@@ -8,7 +8,9 @@ use crate::enrich::{EnrichedContent, enrich_url};
 use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
 use anyhow::{Context, Result};
-use engram_core::{
+use std::fmt;
+use std::time::Duration;
+use thatthing_core::{
     VaultPaths, capture_write_lock, clean_ocr_text, count_words, derive_summary, derive_title,
     detect_capture_type, extract_domain, extract_url_from_content, list_captures,
     load_capture_file, load_config, load_or_init_config, lock_config, merge_links, merge_ocr_text,
@@ -17,12 +19,10 @@ use engram_core::{
     sanitize_link, save_capture_item, save_config, slugify, write_capture,
     write_capture_with_status,
 };
-use engram_protocol::{
+use thatthing_protocol::{
     CaptureItem, CaptureLink, CaptureLinkInput, CapturePatchRequest, CaptureRequest, CaptureType,
-    EngramConfig, FactMeta, LinkSource, LinkTargetKind, LinksMode, SearchHit, SpaceDef,
+    FactMeta, LinkSource, LinkTargetKind, LinksMode, SearchHit, SpaceDef, ThatThingConfig,
 };
-use std::fmt;
-use std::time::Duration;
 
 #[derive(Debug)]
 pub enum SpaceError {
@@ -269,7 +269,7 @@ pub fn apply_enrichment_to_request(req: &mut CaptureRequest, url: &str, enriched
 /// Opens its own index connection after the network work so the future stays `Send`.
 pub async fn capture_with_enrichment(
     paths: &VaultPaths,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
     let p = prepare_capture_with_enrichment(cfg, req).await;
@@ -289,7 +289,7 @@ pub async fn capture_with_enrichment(
 pub(crate) async fn capture_with_enrichment_on(
     paths: &VaultPaths,
     pool: &BrainPool,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
     let p = prepare_capture_with_enrichment(cfg, req).await;
@@ -346,7 +346,7 @@ struct Prepared {
     status: Option<String>,
 }
 
-async fn prepare_capture_with_enrichment(cfg: &EngramConfig, req: CaptureRequest) -> Prepared {
+async fn prepare_capture_with_enrichment(cfg: &ThatThingConfig, req: CaptureRequest) -> Prepared {
     let (req, status) = enrich_request_checked(req).await;
     let url = request_url(&req);
     let ctype = initial_capture_type(&req, url.as_deref());
@@ -363,7 +363,7 @@ async fn prepare_capture_with_enrichment(cfg: &EngramConfig, req: CaptureRequest
 
 pub fn capture_without_enrichment(
     paths: &VaultPaths,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
     let index = BrainIndex::open(&paths.index_db)?;
@@ -373,7 +373,7 @@ pub fn capture_without_enrichment(
 pub(crate) fn capture_without_enrichment_on(
     paths: &VaultPaths,
     index: &BrainIndex,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     mut req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
     let pending = enrichment_target(&req).is_some();
@@ -401,7 +401,7 @@ pub(crate) fn capture_without_enrichment_on(
 }
 
 fn classify_request(
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     req: &CaptureRequest,
     url: Option<String>,
     ctype: CaptureType,
@@ -588,7 +588,7 @@ pub fn validate_capture_patch(
     let key = match &req.key {
         None => None,
         Some(raw) => {
-            let key = engram_core::normalize_capture_key(raw).map_err(|e| e.to_string())?;
+            let key = thatthing_core::normalize_capture_key(raw).map_err(|e| e.to_string())?;
             match index.id_for_key(&key).map_err(|e| format!("{e:#}"))? {
                 Some(owner) if owner != source_id => {
                     return Err(format!("key `{key}` is already used by capture {owner}"));
@@ -703,13 +703,13 @@ pub fn apply_capture_patch(
     }
     if patch.key.is_some() && patch.key != item.frontmatter.key {
         item.frontmatter.key = patch.key.clone();
-        item.frontmatter.synced_hash = Some(engram_core::synced_content_hash(
+        item.frontmatter.synced_hash = Some(thatthing_core::synced_content_hash(
             &item.frontmatter,
             &item.body,
         ));
     }
     if let Some(fact) = &patch.fact {
-        item.frontmatter.fact = engram_core::merge_fact(item.frontmatter.fact.as_ref(), fact);
+        item.frontmatter.fact = thatthing_core::merge_fact(item.frontmatter.fact.as_ref(), fact);
     }
     let changed = before_fm != item.frontmatter || before_body != item.body;
     (changed, ocr_merged)
@@ -721,7 +721,7 @@ pub(crate) fn check_fact(
     own_id: Option<&str>,
     fact: &FactMeta,
 ) -> Result<FactMeta> {
-    let mut fact = engram_core::normalize_fact(fact)?;
+    let mut fact = thatthing_core::normalize_fact(fact)?;
     if let Some(older) = fact.supersedes.as_deref().filter(|s| !s.is_empty()) {
         let id = index
             .resolve_id(older)?
@@ -777,7 +777,7 @@ where
 
 /// Deleting a capture for good must not leave its old text behind.
 pub(crate) fn remove_capture_history(paths: &VaultPaths, id: &str) {
-    let dir = engram_core::capture_history_dir(paths, id);
+    let dir = thatthing_core::capture_history_dir(paths, id);
     if let Err(e) = std::fs::remove_dir_all(&dir)
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -802,9 +802,9 @@ pub(crate) fn record_replaced_text(
     if text(before) == text(after) {
         return Ok(());
     }
-    let dir = engram_core::capture_history_dir(paths, &before.frontmatter.id);
-    let markdown = engram_core::render_capture_markdown(&before.frontmatter, &before.body)?;
-    engram_core::record_version(&dir, &markdown, editor)
+    let dir = thatthing_core::capture_history_dir(paths, &before.frontmatter.id);
+    let markdown = thatthing_core::render_capture_markdown(&before.frontmatter, &before.body)?;
+    thatthing_core::record_version(&dir, &markdown, editor)
 }
 
 pub const MAX_AUTO_LINKS: usize = 4;
@@ -923,7 +923,7 @@ pub fn delete_capture_locked(
         return Ok(None);
     };
     let _write = capture_write_lock(paths, &found.frontmatter.id)?;
-    let Some(removed) = engram_core::remove_capture_files_unlocked(paths, &found)? else {
+    let Some(removed) = thatthing_core::remove_capture_files_unlocked(paths, &found)? else {
         return Ok(None);
     };
     index.delete_capture(&removed.frontmatter.id)?;
@@ -933,7 +933,7 @@ pub fn delete_capture_locked(
 
 pub async fn enrich_capture_by_id(
     paths: &VaultPaths,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     id: &str,
 ) -> Result<Option<CaptureItem>> {
     let pool = BrainPool::open(&paths.index_db)?;
@@ -943,7 +943,7 @@ pub async fn enrich_capture_by_id(
 pub(crate) async fn enrich_capture_on(
     paths: &VaultPaths,
     pool: &BrainPool,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     id: &str,
 ) -> Result<Option<CaptureItem>> {
     let Some(initial) = pool.with_read(|idx| read_capture_indexed(paths, idx, id))? else {
@@ -1019,7 +1019,7 @@ pub(crate) async fn enrich_capture_on(
 
 pub async fn analyze_capture_by_id(
     paths: &VaultPaths,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     engine: &dyn DecisionEngine,
     semantic: Option<(&str, f32)>,
     capture_id: &str,
@@ -1031,7 +1031,7 @@ pub async fn analyze_capture_by_id(
 pub(crate) async fn analyze_capture_on(
     paths: &VaultPaths,
     pool: &BrainPool,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     engine: &dyn DecisionEngine,
     semantic: Option<(&str, f32)>,
     capture_id: &str,
@@ -1084,7 +1084,7 @@ pub(crate) async fn analyze_capture_on(
 
 fn decision_input(
     paths: &VaultPaths,
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     index: &BrainIndex,
     item: &CaptureItem,
     semantic: Option<(&str, f32)>,
@@ -1459,9 +1459,9 @@ mod tests {
         assert_eq!(item.body, body);
     }
 
-    fn vault() -> (tempfile::TempDir, VaultPaths, EngramConfig) {
+    fn vault() -> (tempfile::TempDir, VaultPaths, ThatThingConfig) {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cfg = engram_core::init_vault(tmp.path()).unwrap();
+        let cfg = thatthing_core::init_vault(tmp.path()).unwrap();
         let paths = VaultPaths::from_root(&cfg.vault_dir);
         (tmp, paths, cfg)
     }
@@ -1904,7 +1904,7 @@ mod tests {
         }
     }
 
-    fn save(paths: &VaultPaths, cfg: &EngramConfig, req: CaptureRequest) -> CaptureItem {
+    fn save(paths: &VaultPaths, cfg: &ThatThingConfig, req: CaptureRequest) -> CaptureItem {
         capture_without_enrichment(paths, cfg, req).unwrap().item
     }
 
@@ -2263,7 +2263,7 @@ mod tests {
     async fn decisions_ignore_midflight_deleted_space_archived_neighbor_and_bad_weights() {
         struct MutatingEngine {
             paths: VaultPaths,
-            cfg: EngramConfig,
+            cfg: ThatThingConfig,
             neighbor_id: String,
             outcome: DecisionOutcome,
         }
@@ -2279,7 +2279,7 @@ mod tests {
             async fn analyze(&self, _input: &DecisionInput) -> Result<DecisionOutcome> {
                 let mut updated = self.cfg.clone();
                 updated.spaces.retain(|s| s.slug != "reading");
-                engram_core::save_config(&self.paths, &updated)?;
+                thatthing_core::save_config(&self.paths, &updated)?;
                 let idx = BrainIndex::open(&self.paths.index_db)?;
                 update_capture(&self.paths, &idx, &self.neighbor_id, |c| {
                     c.frontmatter.status = "archived".into();
@@ -2388,7 +2388,7 @@ mod tests {
         }
     }
 
-    fn serde_yaml_frontmatter() -> engram_protocol::CaptureFrontmatter {
+    fn serde_yaml_frontmatter() -> thatthing_protocol::CaptureFrontmatter {
         serde_json::from_value(serde_json::json!({
             "id": "01X", "type": "link", "title": "https://youtu.be/abc",
             "source_url": "https://youtu.be/abc", "captured_at": "2025-01-01T00:00:00Z",

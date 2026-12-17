@@ -6,12 +6,12 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use engram_index::{BrainGraphOptions, BrainRoot, MAX_BRAIN_POINTS, resolve_link_target};
-use engram_protocol::{
+use serde::Deserialize;
+use thatthing_index::{BrainGraphOptions, BrainRoot, MAX_BRAIN_POINTS, resolve_link_target};
+use thatthing_protocol::{
     AccessReportResponse, BrainGraph, CaptureItem, CaptureLink, DaemonEventKind, LinkSource,
     LinkTargetKind, RelatedHit,
 };
-use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub(crate) struct GraphParams {

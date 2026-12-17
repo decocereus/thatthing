@@ -1,0 +1,540 @@
+import AppKit
+import Combine
+import SwiftUI
+
+enum AttachmentOrigin: Equatable {
+    case autoContext
+    case user
+}
+
+struct CaptureLinkCard: Equatable {
+    var url: String
+    var initialTitle: String? = nil
+    var preview: PreviewResponse?
+    var page: ExtractedPageContext?
+    var loading = true
+    var origin: AttachmentOrigin = .user
+}
+
+struct CaptureImageCard: Equatable {
+    var png: Data
+    var thumbnail: NSImage?
+    var source: String
+    var ocrText: String?
+    var ocrDone = false
+    var origin: AttachmentOrigin = .user
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.png == rhs.png && lhs.source == rhs.source && lhs.ocrText == rhs.ocrText
+            && lhs.ocrDone == rhs.ocrDone && lhs.origin == rhs.origin
+    }
+}
+
+@MainActor
+final class CaptureModel: ObservableObject {
+    enum View: Equatable {
+        case compose
+        case ask(spaceSlug: String, captureID: String)
+    }
+
+    let client: DaemonClient
+
+    @Published var text = "" { didSet { if text != oldValue { textChanged(old: oldValue) } } }
+    @Published var link: CaptureLinkCard?
+    @Published var image: CaptureImageCard?
+    @Published var highlight: String? { didSet { if highlight != oldValue { refile() } } }
+    @Published var view: View = .compose
+    @Published var isSaving = false
+    @Published var error: String?
+    @Published var fileLabel: FileLabel = .unknown
+    @Published var handoffChoice: HandoffTarget?
+    @Published var handoffResult: String?
+
+    let mark = MarkAnimator()
+
+    private var previewTask: Task<Void, Never>?
+    private var extractTask: Task<Void, Never>?
+    private var ocrTask: Task<String?, Never>?
+    private var labelTask: Task<Void, Never>?
+    private var classifyTask: Task<Void, Never>?
+    private var classified: ClassifyPreviewResponse?
+    private var classifiedInput: ClassifyInput?
+    private(set) var highlightOrigin: AttachmentOrigin = .user
+    private var dismissedAutoContext = false
+
+    private struct ClassifyInput: Equatable {
+        var content: String
+        var intent: String
+        var title: String?
+        var sourceURL: String?
+        var captureType: String?
+        var ocrText: String?
+
+        var isEmpty: Bool {
+            content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && intent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && title == nil && sourceURL == nil
+                && ocrText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+        }
+    }
+
+    private static let classifyDebounce: Duration = .milliseconds(120)
+    private static let classifyMaxChars = 16_000
+
+    init(client: DaemonClient) {
+        self.client = client
+    }
+
+    enum FileLabel: Equatable {
+        case unknown
+        case draftKept
+        case guess(slug: String, group: String?)
+        case saved(slug: String)
+
+        var id: String {
+            switch self {
+            case .unknown: "u"
+            case .draftKept: "d"
+            case .guess(let s, let g): "g" + s + "/" + (g ?? "")
+            case .saved(let s): "s" + s
+            }
+        }
+    }
+
+    var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || link != nil || image != nil || highlight != nil
+    }
+
+    var hasUserDraft: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || link?.origin == .user
+            || image?.origin == .user
+            || (highlight != nil && highlightOrigin == .user)
+    }
+
+    var isEmpty: Bool { !hasContent }
+
+    @discardableResult
+    func prepareForOpen(with context: GrabbedContext?) -> Bool {
+        if !hasUserDraft {
+            clearDraft()
+        }
+        let hadDraft = hasUserDraft
+        if let context {
+            apply(context, origin: .autoContext)
+        }
+        return hadDraft
+    }
+
+    func apply(_ context: GrabbedContext, origin: AttachmentOrigin = .autoContext) {
+        if origin == .autoContext, dismissedAutoContext {
+            return
+        }
+        if origin == .user {
+            dismissedAutoContext = false
+        }
+        if let png = context.clipboardImagePNG {
+            if origin == .user || (image == nil && link == nil) {
+                attachImage(png, source: context.sourceApp, origin: origin)
+            }
+            return
+        }
+        if let url = context.url, origin == .user || (link == nil && image == nil) {
+            let target = context.targetPID.map { ($0, context.targetBundleID) }
+            attachLink(url, title: context.title, origin: origin, extractionTarget: target)
+        } else if origin == .user {
+            let trimmed = context.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                text = text.isEmpty ? trimmed : text + "\n" + trimmed
+            }
+        }
+        if let selection = PageExtractor.nonEmpty(context.selectedText), origin == .user || highlight == nil {
+            highlightOrigin = origin
+            highlight = selection
+        }
+    }
+
+    private func textChanged(old: String) {
+        if text.count > old.count { mark.keystroke() }
+        if let range = text.range(of: #"(https?://\S+)\s$"#, options: .regularExpression) {
+            let url = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
+            text.removeSubrange(range)
+            attachLink(url, title: nil)
+        } else if link == nil || link?.origin == .autoContext, image == nil, text.count - old.count > 8, Self.isLoneURL(text) {
+            let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            text = ""
+            attachLink(url, title: nil)
+        }
+        refile()
+    }
+
+    private static func isLoneURL(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count > 10, !t.contains(where: \.isWhitespace), t.hasPrefix("http://") || t.hasPrefix("https://") else { return false }
+        return URL(string: t)?.host?.contains(".") == true
+    }
+
+    func refile() {
+        guard view == .compose, !isSaving else { return }
+        scheduleClassify()
+        updateFileLabel()
+    }
+
+    private func updateFileLabel() {
+        guard view == .compose, !isSaving else { return }
+        if case .draftKept = fileLabel { return }
+        let next: FileLabel = guessSpace().map { .guess(slug: $0, group: guessGroup()) } ?? .unknown
+        if next != fileLabel { fileLabel = next }
+    }
+
+    private func scheduleClassify() {
+        let input = classifyInput()
+        guard input != classifiedInput || classified == nil else { return }
+        classifyTask?.cancel()
+        guard !input.isEmpty else {
+            classified = nil
+            classifiedInput = nil
+            return
+        }
+        classifyTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.classifyDebounce)
+            guard !Task.isCancelled, let self else { return }
+            let answer = try? await self.client.classifyPreview(
+                content: input.content, intent: input.intent, title: input.title,
+                sourceURL: input.sourceURL, captureType: input.captureType, ocrText: input.ocrText
+            )
+            guard !Task.isCancelled, self.classifyInput() == input else { return }
+            self.classified = answer
+            self.classifiedInput = answer == nil ? nil : input
+            self.updateFileLabel()
+        }
+    }
+
+    private func classifyInput() -> ClassifyInput {
+        let thought = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = highlight.map { "\n\n" + $0 } ?? ""
+        let input: ClassifyInput
+        if let image {
+            input = ClassifyInput(
+                content: thought.isEmpty ? "Screenshot" : thought, intent: thought,
+                title: Self.ocrTitle(from: image.ocrText),
+                captureType: "screenshot", ocrText: image.ocrText)
+        } else if let link {
+            let page = link.page?.hasRichBody == true ? (link.page?.bodyMarkdown).map { "\n\n" + $0 } ?? "" : ""
+            let inferredType =
+                link.preview?.captureType
+                ?? link.page?.captureTypeHint
+                ?? (PageExtractor.isYouTubeWatchURL(link.url) ? CaptureKind.video.apiValue : nil)
+            input = ClassifyInput(
+                content: thought + quote + page, intent: thought,
+                title: link.preview?.title ?? link.page?.title ?? link.initialTitle,
+                sourceURL: link.url,
+                captureType: inferredType)
+        } else {
+            input = ClassifyInput(content: thought + quote, intent: "", captureType: "note")
+        }
+        var capped = input
+        capped.content = String(input.content.prefix(Self.classifyMaxChars))
+        return capped
+    }
+
+    private static func ocrTitle(from raw: String?) -> String? {
+        raw?.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty && $0 != "## Text in Image" }
+    }
+
+    private func guessGroup() -> String? {
+        guard let classified, classified.space != "inbox", classified.space == guessSpace() else { return nil }
+        return classified.group
+    }
+
+    func guessSpace() -> String? {
+        if let classified {
+            if classified.space != "inbox" { return classified.space }
+            if let suggested = link?.preview?.suggestedSpace, suggested != "inbox" { return suggested }
+            return nil
+        }
+        if let suggested = link?.preview?.suggestedSpace, suggested != "inbox" { return suggested }
+        let words = Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 })
+        guard !words.isEmpty, let spaces = client.status?.spaceCounts else { return nil }
+        var best: (slug: String, score: Int)?
+        for space in spaces where space.slug != "inbox" {
+            let vocab = (space.name + " " + space.description + " " + space.slug.replacingOccurrences(of: "-", with: " ")).lowercased()
+            let keys = Set(vocab.split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 })
+            let score = words.reduce(0) { acc, w in acc + (keys.contains { $0.hasPrefix(w) || w.hasPrefix($0) } ? 1 : 0) }
+            if score > 0, score > (best?.score ?? 0) { best = (space.slug, score) }
+        }
+        return best?.slug
+    }
+
+    func reopenedWithDraft() {
+        guard hasContent, view == .compose else { return }
+        fileLabel = .draftKept
+        labelTask?.cancel()
+        labelTask = Task {
+            try? await Task.sleep(for: .milliseconds(1300))
+            guard !Task.isCancelled else { return }
+            if fileLabel == .draftKept {
+                fileLabel = .unknown
+                refile()
+            }
+        }
+    }
+
+    func attachLink(
+        _ url: String,
+        title: String?,
+        origin: AttachmentOrigin = .user,
+        extractionTarget: (pid: pid_t, bundleID: String?)? = nil
+    ) {
+        if origin == .user { dismissedAutoContext = false }
+        previewTask?.cancel()
+        extractTask?.cancel()
+        let cleanedTitle = PageExtractor.nonEmpty(title)
+        link = CaptureLinkCard(url: url, initialTitle: cleanedTitle, preview: nil, page: nil, loading: true, origin: origin)
+        previewTask = Task {
+            let fetched = try? await client.fetchPreview(url: url)
+            guard !Task.isCancelled, link?.url == url else { return }
+            withAnimation(.easeOut(duration: 0.24)) {
+                link?.preview = fetched
+                link?.loading = false
+            }
+            refile()
+        }
+        if let target = extractionTarget {
+            extractTask = Task {
+                let page = await PageExtractor.extract(pid: target.pid, bundleID: target.bundleID, url: url)
+                guard !Task.isCancelled, link?.url == url, page.source != .none else { return }
+                link?.page = page
+                if highlight == nil, !dismissedAutoContext, let selection = page.selectedText {
+                    highlightOrigin = origin
+                    highlight = selection
+                }
+                refile()
+            }
+        }
+        refile()
+    }
+
+    func attachImage(_ png: Data, source: String, origin: AttachmentOrigin = .user) {
+        if origin == .user { dismissedAutoContext = false }
+        ocrTask?.cancel()
+        image = CaptureImageCard(png: png, thumbnail: NSImage(data: png), source: source, origin: origin)
+        let task = Task<String?, Never> { await ScreenshotOCR.recognizeText(png: png) }
+        ocrTask = task
+        Task {
+            let text = await task.value
+            guard image?.png == png else { return }
+            withAnimation(.easeOut(duration: 0.24)) {
+                image?.ocrText = text
+                image?.ocrDone = true
+            }
+            refile()
+        }
+        refile()
+    }
+
+    func detachOCRTask() -> Task<String?, Never>? {
+        guard image != nil, image?.ocrDone == false, let task = ocrTask else { return nil }
+        ocrTask = nil
+        return task
+    }
+
+    func removeLink() {
+        guard let removed = link else { return }
+        if removed.origin == .autoContext { dismissedAutoContext = true }
+        link = nil
+        previewTask?.cancel()
+        previewTask = nil
+        extractTask?.cancel()
+        extractTask = nil
+        if !hasContent {
+            classified = nil
+            classifiedInput = nil
+        }
+        refile()
+    }
+
+    func removeImage() {
+        guard let removed = image else { return }
+        if removed.origin == .autoContext { dismissedAutoContext = true }
+        image = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        if !hasContent {
+            classified = nil
+            classifiedInput = nil
+        }
+        refile()
+    }
+
+    func removeHighlight() {
+        guard highlight != nil else { return }
+        if highlightOrigin == .autoContext { dismissedAutoContext = true }
+        highlight = nil
+        if !hasContent {
+            classified = nil
+            classifiedInput = nil
+        }
+        refile()
+    }
+
+    func removeLastAttachment() {
+        if image != nil { removeImage() } else if link != nil { removeLink() } else if highlight != nil { removeHighlight() }
+    }
+
+    func enterAskView(spaceSlug: String, captureID: String) {
+        previewTask?.cancel()
+        previewTask = nil
+        extractTask?.cancel()
+        extractTask = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        classifyTask?.cancel()
+        classifyTask = nil
+        classified = nil
+        classifiedInput = nil
+        dismissedAutoContext = false
+        fileLabel = .saved(slug: spaceSlug)
+        isSaving = false
+        text = ""
+        link = nil
+        image = nil
+        highlight = nil
+        highlightOrigin = .user
+        view = .ask(spaceSlug: spaceSlug, captureID: captureID)
+    }
+
+    func clearDraft() {
+        previewTask?.cancel()
+        previewTask = nil
+        extractTask?.cancel()
+        extractTask = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        labelTask?.cancel()
+        labelTask = nil
+        classifyTask?.cancel()
+        classifyTask = nil
+        classified = nil
+        classifiedInput = nil
+        text = ""
+        link = nil
+        image = nil
+        highlight = nil
+        highlightOrigin = .user
+        dismissedAutoContext = false
+        error = nil
+        view = .compose
+        handoffChoice = nil
+        handoffResult = nil
+        fileLabel = .unknown
+        isSaving = false
+    }
+
+    func payload() -> CaptureRequestPayload {
+        let thought = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let image {
+            return CaptureRequestPayload(
+                content: thought.isEmpty ? "Screenshot" : thought, intent: thought,
+                title: Self.ocrTitle(from: image.ocrText),
+                captureType: "screenshot",
+                attachmentBase64: image.png.base64EncodedString(), attachmentExt: "png",
+                ocrText: image.ocrText
+            )
+        }
+        if let link {
+            let preview = link.preview
+            var content = thought.isEmpty ? link.url : thought
+            var skip = false
+            if let quote = highlight {
+                content = (thought.isEmpty ? "" : thought + "\n\n") + Self.blockquote(quote)
+                skip = true
+            } else if let body = link.page?.bodyMarkdown, link.page?.hasRichBody == true, preview?.captureType != "video" {
+                content = (thought.isEmpty ? "" : thought + "\n\n") + body
+                skip = true
+            }
+            let inferredType =
+                preview?.captureType
+                ?? link.page?.captureTypeHint
+                ?? (PageExtractor.isYouTubeWatchURL(link.url) ? CaptureKind.video.apiValue : nil)
+            return CaptureRequestPayload(
+                content: content, intent: thought,
+                title: preview?.title ?? link.page?.title ?? link.initialTitle,
+                author: preview?.author ?? link.page?.author,
+                sourceUrl: link.url, thumbnailUrl: preview?.thumbnailURL ?? link.page?.thumbnailURL,
+                captureType: inferredType,
+                skipEnrich: skip, asyncEnrich: skip ? nil : true
+            )
+        }
+        if let quote = highlight {
+            return CaptureRequestPayload(
+                content: (thought.isEmpty ? "" : thought + "\n\n") + Self.blockquote(quote), intent: thought, captureType: "note",
+                skipEnrich: true)
+        }
+        return CaptureRequestPayload(content: thought, intent: "", captureType: "note", skipEnrich: true)
+    }
+
+    static func blockquote(_ text: String) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")
+    }
+}
+
+@MainActor
+final class MarkAnimator: ObservableObject {
+    private(set) var pulseStarts = Array(repeating: Date.distantPast, count: ThatThingMark.waveCount)
+    @Published private(set) var gulpStart = Date.distantPast
+    @Published var coreTint: Color?
+    @Published private(set) var lastEvent = Date.distantPast
+    @Published private(set) var isAnimating = false
+    private var idleTask: Task<Void, Never>?
+    private var keys = 0
+
+    func keystroke() {
+        keys += 1
+        guard !Motion.reduceMotion else { return }
+        pulse(keys % ThatThingMark.waveCount, delay: 0)
+    }
+
+    func gulp(tint: Color) {
+        coreTint = tint
+        if !Motion.reduceMotion {
+            gulpStart = Date()
+            for i in pulseStarts.indices { pulse(i, delay: Double(i) * 0.032) }
+        }
+        bumpActive()
+        Task {
+            try? await Task.sleep(for: .milliseconds(800))
+            coreTint = nil
+        }
+    }
+
+    private func pulse(_ i: Int, delay: Double) {
+        pulseStarts[i] = Date().addingTimeInterval(delay)
+        bumpActive()
+    }
+
+    private func bumpActive() {
+        lastEvent = Date()
+        if !isAnimating { isAnimating = true }
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self else { return }
+            self.isAnimating = false
+        }
+    }
+
+    func pulse(_ i: Int, at t: Date) -> CGFloat {
+        let dt = t.timeIntervalSince(pulseStarts[i])
+        guard dt >= 0, dt < 0.26 else { return 1 }
+        return 1 + 0.55 * CGFloat(sin(.pi * dt / 0.26))
+    }
+
+    func markScale(at t: Date) -> CGFloat {
+        let dt = t.timeIntervalSince(gulpStart)
+        guard dt >= 0, dt < 0.3 else { return 1 }
+        return 1 + 0.14 * CGFloat(sin(.pi * dt / 0.3))
+    }
+}

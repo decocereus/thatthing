@@ -305,7 +305,7 @@ R[0] = () => `<div class="welcome"><div class="l">${mark(70,true)}
   <img class="art" src="${LAKE}" alt=""></div>`;
 
 R[1] = () => frame(1,'Where your brain lives','Plain Markdown files on this Mac. Yours to open, move, or back up.',
-  `<div class="rows"><div class="row"><div class="txt"><div class="t">~/Engram</div><div class="d">Empty folder, 2.1 GB free</div></div><button class="btn outline small">Choose…</button></div></div>`,
+  `<div class="rows"><div class="row"><div class="txt"><div class="t">~/ThatThing</div><div class="d">Empty folder, 2.1 GB free</div></div><button class="btn outline small">Choose…</button></div></div>`,
   `<button class="btn primary" data-a="next">Continue</button>`);
 
 R[2] = () => {
@@ -384,7 +384,7 @@ R[3] = () => {
     let k=0; const total = PROFILE.reduce((a,s)=>a+s[1].length,0);
     const kept = total - S.removed.size;
     body = seg + `<div class="card draft" style="max-width:600px">${PROFILE.map(([h,lines])=>`<h4>${h}</h4>${lines.map(([t,src])=>{const id=k++;const off=S.removed.has(id);return `<div class="pline${off?' off':''}"><span class="x">${t}</span><span class="chip">${src}</span><button class="rm" data-a="rm" data-i="${id}" title="${off?'Keep':'Remove'}">${off?'↺':'×'}</button></div>`}).join('')}`).join('')}</div>
-      <p class="hint" style="margin-top:10px">${kept} of ${total} lines kept. Saved to ~/Engram/profile.md, where every connected agent can read it.</p>`;
+      <p class="hint" style="margin-top:10px">${kept} of ${total} lines kept. Saved to ~/ThatThing/profile.md, where every connected agent can read it.</p>`;
     action = `<button class="quiet">Edit as text</button><button class="btn primary" data-a="next">Save profile</button>`;
   }
   return frame(3,'Tell your agents who you are', S.who==='fresh' ? 'Five short questions. Your answers become a profile every connected agent can read.' : 'Your assistants already know a lot about you. Pull it together once, check it, and every agent gets the same picture.', body, action);
@@ -469,11 +469,11 @@ R[7] = () => `<div class="done">${mark(64,true)}
 /* ---------- rail ---------- */
 const RAIL = [
   {t:'Welcome', s:'exists', p:'Unchanged. Mark, wordmark, lake artwork and one button.', dl:[['Today','<code>WelcomeStep</code> in OnboardingView.swift']]},
-  {t:'Where your brain lives', s:'exists', p:'Unchanged.', dl:[['Writes','<code>~/Engram/</code>, plain Markdown']]},
+  {t:'Where your brain lives', s:'exists', p:'Unchanged.', dl:[['Writes','<code>~/ThatThing/</code>, plain Markdown']]},
   {t:'Connect your agents', s:'changed', p:'Today this step only registers the MCP server. Agents can then reach That Thing but have no instruction to use it, so they wait for the user to say its name.',
-    dl:[['Adds','A 6-line rules block per app, and a Claude Code session-start hook that loads the profile and top recall results'],['Writes','<code>~/.claude/CLAUDE.md</code>, <code>~/.codex/AGENTS.md</code>, OpenCode\'s <code>AGENTS.md</code>. Apps without a rules file (Claude Desktop, Cursor) get the lines copied to paste.'],['Fixes','<code>~/Engram/rules/AGENTS.md</code> is a 13-word stub today']]},
+    dl:[['Adds','A 6-line rules block per app, and a Claude Code session-start hook that loads the profile and top recall results'],['Writes','<code>~/.claude/CLAUDE.md</code>, <code>~/.codex/AGENTS.md</code>, OpenCode\'s <code>AGENTS.md</code>. Apps without a rules file (Claude Desktop, Cursor) get the lines copied to paste.'],['Fixes','<code>~/ThatThing/rules/AGENTS.md</code> is a 13-word stub today']]},
   {t:'Tell your agents who you are', s:'new', p:'Fills the profile that every agent reads. Today it stays empty unless the user runs the interview on their own.',
-    dl:[['Reads','Claude Code memory, global CLAUDE.md and AGENTS.md, a ChatGPT memory export. All on this Mac.'],['Writes','<code>~/Engram/profile.md</code> after approval'],['Other path','"Start fresh" runs the existing 5-question interview (prompt v1)']], tryit:[['Show the interview path','whoFresh']]},
+    dl:[['Reads','Claude Code memory, global CLAUDE.md and AGENTS.md, a ChatGPT memory export. All on this Mac.'],['Writes','<code>~/ThatThing/profile.md</code> after approval'],['Other path','"Start fresh" runs the existing 5-question interview (prompt v1)']], tryit:[['Show the interview path','whoFresh']]},
   {t:'What are you working on?', s:'new', p:'Replaces the six generic default spaces with the user\'s real projects. This gives the classifier real topics to sort by, which would have kept the TLA+ talk out of Video Editing.',
     dl:[['Creates','One space per project and one note per project, saved by key: <code>project/&lt;slug&gt;/plan</code>'],['Agents','Update the plan note by key instead of saving copies']]},
   {t:'Bring in what you\'ve already saved', s:'new', p:'Optional. An empty library gives nothing back, so the first recall would come up empty.',

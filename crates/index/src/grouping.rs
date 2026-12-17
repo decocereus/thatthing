@@ -1,5 +1,5 @@
-use engram_core::{collapse_whitespace, normalize_group_path};
 use std::collections::{BTreeMap, BTreeSet};
+use thatthing_core::{collapse_whitespace, normalize_group_path};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UngroupedVector {

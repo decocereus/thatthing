@@ -3,12 +3,12 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use engram_core::{
+use std::path::{Path, PathBuf};
+use thatthing_core::{
     claude_hook_command, claude_hook_status, install_claude_hook, install_rules,
     parse_rules_harnesses, remove_claude_hook, remove_rules, rules_status,
 };
-use engram_protocol::{HookStatus, RulesStatus};
-use std::path::{Path, PathBuf};
+use thatthing_protocol::{HookStatus, RulesStatus};
 
 #[derive(Subcommand)]
 pub enum RulesCommand {

@@ -15,9 +15,9 @@ use axum::{
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use engram_index::CaptureFilter;
-use engram_protocol::PaginatedResponse;
 use serde::{Deserialize, Serialize};
+use thatthing_index::CaptureFilter;
+use thatthing_protocol::PaginatedResponse;
 
 /// Named in version history for changes made through the daemon's REST API.
 pub(crate) const APP_EDITOR: &str = "That Thing app";

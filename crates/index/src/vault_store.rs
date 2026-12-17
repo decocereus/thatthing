@@ -9,15 +9,15 @@ use crate::pipeline::{
 use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
-use engram_core::{VaultPaths, capture_write_lock, load_capture_file, load_or_init_config};
-use engram_protocol::{
-    CaptureItem, CaptureLink, CapturePatchRequest, CaptureRequest, EngramConfig, LinkSource,
-    LinkTargetKind, SpaceDef,
-};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use thatthing_core::{VaultPaths, capture_write_lock, load_capture_file, load_or_init_config};
+use thatthing_protocol::{
+    CaptureItem, CaptureLink, CapturePatchRequest, CaptureRequest, LinkSource, LinkTargetKind,
+    SpaceDef, ThatThingConfig,
+};
 
 #[derive(Debug, Clone)]
 pub struct PatchOutcome {
@@ -78,7 +78,7 @@ impl VaultStore {
         &self.pool
     }
 
-    pub fn load_config(&self) -> Result<EngramConfig> {
+    pub fn load_config(&self) -> Result<ThatThingConfig> {
         Ok(load_or_init_config(&self.paths.root)?.1)
     }
 
@@ -106,7 +106,7 @@ impl VaultStore {
 
     pub async fn capture_with_enrichment(
         &self,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         req: CaptureRequest,
     ) -> Result<CaptureOutcome> {
         capture_with_enrichment_on(&self.paths, &self.pool, cfg, req).await
@@ -114,7 +114,7 @@ impl VaultStore {
 
     pub fn capture_without_enrichment(
         &self,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         req: CaptureRequest,
     ) -> Result<CaptureOutcome> {
         self.write(|idx| capture_without_enrichment_on(&self.paths, idx, cfg, req))
@@ -122,7 +122,7 @@ impl VaultStore {
 
     pub async fn enrich_capture(
         &self,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         id: &str,
     ) -> Result<Option<CaptureItem>> {
         enrich_capture_on(&self.paths, &self.pool, cfg, id).await
@@ -130,7 +130,7 @@ impl VaultStore {
 
     pub async fn analyze_capture(
         &self,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         engine: &dyn DecisionEngine,
         semantic: Option<(&str, f32)>,
         capture_id: &str,
@@ -325,9 +325,9 @@ mod tests {
     use super::*;
     use crate::sqlite::CaptureFilter;
     use chrono::{Duration, Utc};
-    use engram_core::{init_vault, save_capture_item, write_capture};
-    use engram_protocol::CaptureRequest;
     use tempfile::TempDir;
+    use thatthing_core::{init_vault, save_capture_item, write_capture};
+    use thatthing_protocol::CaptureRequest;
 
     #[test]
     fn pool_handles_concurrent_readers_and_cursor_pagination() {

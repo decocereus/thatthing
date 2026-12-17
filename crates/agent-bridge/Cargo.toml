@@ -1,11 +1,11 @@
 [package]
-name = "engram-agent-bridge"
+name = "thatthing-agent-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-engram-protocol.workspace = true
+thatthing-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 dirs.workspace = true

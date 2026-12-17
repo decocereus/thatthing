@@ -1,13 +1,13 @@
 [package]
-name = "engram-sync"
+name = "thatthing-sync"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-engram-protocol.workspace = true
-engram-crypto.workspace = true
-engram-core.workspace = true
+thatthing-protocol.workspace = true
+thatthing-crypto.workspace = true
+thatthing-core.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 reqwest.workspace = true
@@ -20,5 +20,5 @@ walkdir.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-engram-server = { path = "../server" }
+thatthing-server = { path = "../server" }
 tempfile.workspace = true

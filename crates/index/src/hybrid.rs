@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
-use engram_protocol::SearchHit;
 use std::collections::{HashMap, HashSet};
+use thatthing_protocol::SearchHit;
 
 const STOPWORDS: &[&str] = &[
     "a", "an", "the", "and", "or", "for", "that", "this", "with", "when", "show", "me", "my",

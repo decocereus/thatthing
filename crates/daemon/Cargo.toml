@@ -1,17 +1,17 @@
 [package]
-name = "engram-daemon"
+name = "thatthing-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-engram-protocol.workspace = true
-engram-crypto.workspace = true
-engram-core.workspace = true
-engram-index.workspace = true
-engram-sync.workspace = true
-engram-mcp.workspace = true
-engram-agent-bridge.workspace = true
+thatthing-protocol.workspace = true
+thatthing-crypto.workspace = true
+thatthing-core.workspace = true
+thatthing-index.workspace = true
+thatthing-sync.workspace = true
+thatthing-mcp.workspace = true
+thatthing-agent-bridge.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -29,6 +29,6 @@ uuid.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 base64.workspace = true
-engram-server = { path = "../server" }
+thatthing-server = { path = "../server" }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

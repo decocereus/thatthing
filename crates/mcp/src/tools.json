@@ -313,7 +313,7 @@
   },
   {
     "name": "brain_video_frames",
-    "description": "Extract temporary JPEG keyframes from a saved video (URL or local attachment) on demand (nothing stored in the capture or synced). Caches the downloaded video locally under .engram/cache/video-media/ so follow-up timestamp calls are sub-second. Requires yt-dlp (for URLs) and ffmpeg; if status='dependency_missing' is returned, ask the user for permission before installing anything and stop gracefully if they decline.",
+    "description": "Extract temporary JPEG keyframes from a saved video (URL or local attachment) on demand (nothing stored in the capture or synced). Caches the downloaded video locally under .thatthing/cache/video-media/ so follow-up timestamp calls are sub-second. Requires yt-dlp (for URLs) and ffmpeg; if status='dependency_missing' is returned, ask the user for permission before installing anything and stop gracefully if they decline.",
     "inputSchema": {
       "type": "object",
       "properties": {

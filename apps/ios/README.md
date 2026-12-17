@@ -6,12 +6,12 @@ A capture companion: save links, text and images with a note on why they matter,
 
 | Path | What |
 | --- | --- |
-| `project.yml` | XcodeGen spec. `EngramCapture.xcodeproj` is generated from it and checked in. |
-| `EngramCapture/` | The app: composer, waiting list, Mac sync settings, background refresh. |
-| `EngramShare/` | Share extension for URLs, text and images. |
-| `EngramCaptureKit/` | Swift package shared by both targets: file format, queue, dedup, folder export, image normalisation, share-sheet parsing. Builds and tests on macOS too. |
+| `project.yml` | XcodeGen spec. `ThatThingCapture.xcodeproj` is generated from it and checked in. |
+| `ThatThingCapture/` | The app: composer, waiting list, Mac sync settings, background refresh. |
+| `ThatThingShare/` | Share extension for URLs, text and images. |
+| `ThatThingCaptureKit/` | Swift package shared by both targets: file format, queue, dedup, folder export, image normalisation, share-sheet parsing. Builds and tests on macOS too. |
 
-The app and the extension share the queue through the App Group `group.ai.engram.capture`.
+The app and the extension share the queue through the App Group `group.app.thatthing.capture`.
 
 ## Build and test
 
@@ -19,12 +19,12 @@ The app and the extension share the queue through the App Group `group.ai.engram
 cd apps/ios
 
 # Unit tests (runs on the Mac host; no simulator needed)
-xcrun swift test --package-path EngramCaptureKit
+xcrun swift test --package-path ThatThingCaptureKit
 
 # Unsigned simulator build of the app and the extension
-xcodebuild -project EngramCapture.xcodeproj -scheme EngramCapture \
+xcodebuild -project ThatThingCapture.xcodeproj -scheme ThatThingCapture \
   -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath /tmp/engram-ios-dd CODE_SIGNING_ALLOWED=NO build
+  -derivedDataPath /tmp/thatthing-ios-dd CODE_SIGNING_ALLOWED=NO build
 
 # After editing project.yml
 xcodegen generate
@@ -32,10 +32,10 @@ xcodegen generate
 
 ## Running on a device
 
-1. Open `EngramCapture.xcodeproj`, pick your team under Signing & Capabilities for both the `EngramCapture` and `EngramShare` targets.
-2. If `ai.engram.capture` is taken in your account, change both bundle ids (the extension's must stay prefixed by the app's) and the App Group id in `project.yml`, both `.entitlements` files and `AppGroup.identifier` in `EngramCaptureKit/Sources/EngramCaptureKit/CaptureQueue.swift`, then regenerate.
+1. Open `ThatThingCapture.xcodeproj`, pick your team under Signing & Capabilities for both the `ThatThingCapture` and `ThatThingShare` targets.
+2. If `app.thatthing.capture` is taken in your account, change both bundle ids (the extension's must stay prefixed by the app's) and the App Group id in `project.yml`, both `.entitlements` files and `AppGroup.identifier` in `ThatThingCaptureKit/Sources/ThatThingCaptureKit/CaptureQueue.swift`, then regenerate.
 3. Run. The share sheet shows That Thing under the app row (you may have to tap More and enable it once).
-4. To send captures to the Mac: tap the laptop icon, turn on **Send captures to a folder**, and pick a folder your Mac can see, such as `iCloud Drive/Engram Inbox`. On the Mac, select the same folder in Settings → Sync and devices → iPhone imports.
+4. To send captures to the Mac: tap the laptop icon, turn on **Send captures to a folder**, and pick a folder your Mac can see, such as `iCloud Drive/That Thing Inbox`. On the Mac, select the same folder in Settings → Sync and devices → iPhone imports.
 
 ## Privacy
 
@@ -43,7 +43,7 @@ Mac sync is off by default, and captures never leave the phone until you turn it
 
 ## Handoff format, version 1
 
-One file per capture, named `<id>.engramcapture`, UTF-8 JSON with camelCase keys:
+One file per capture, named `<id>.thatthingcapture`, UTF-8 JSON with camelCase keys:
 
 ```json
 {
@@ -71,9 +71,9 @@ A valid capture has at least one of non-empty `content`, `sourceURL` or `imagePN
 
 ### Rules for the Mac importer
 
-- Only read names ending in `.engramcapture` that do not start with `.`. The phone stages each write as `.<id>.engramcapture.partial` and renames it into place, so a visible file is always complete. Skip iCloud placeholders (`.<name>.icloud`) until they download.
+- Only read names ending in `.thatthingcapture` that do not start with `.`. The phone stages each write as `.<id>.thatthingcapture.partial` and renames it into place, so a visible file is always complete. Skip iCloud placeholders (`.<name>.icloud`) until they download.
 - Treat `id` as the idempotency key: importing the same id twice must not create two captures. The phone may rewrite a file with the same id after a retry; the content is identical.
-- The Mac keeps local receipts under .engram/mobile-receipts and leaves originals in the folder. You can delete those files after verifying the imports. The app checks once a minute while open.
+- The Mac keeps local receipts under .thatthing/mobile-receipts and leaves originals in the folder. You can delete those files after verifying the imports. The app checks once a minute while open.
 - Leave files that fail to parse in place (or move them aside) and log them; don't delete them.
 
 ## Queue and dedup

@@ -2,13 +2,13 @@
 mod retrieval_support;
 
 use anyhow::{Context, Result, bail};
-use engram_index::SemanticQuery;
 use retrieval_support as eval;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use thatthing_index::SemanticQuery;
 
 const USAGE: &str = "usage: retrieval_bench [--sizes 1k,10k] [--dims 512,1536] [--iters N] [--seed N] [--no-semantic] [--json PATH]";
 const SEMANTIC_FLOOR: f32 = 0.35;

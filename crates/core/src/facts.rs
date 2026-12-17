@@ -1,6 +1,6 @@
 use anyhow::{Result, bail, ensure};
 use chrono::{Local, NaiveDate};
-use engram_protocol::FactMeta;
+use thatthing_protocol::FactMeta;
 
 pub const FACT_CONFIDENCE: &[&str] = &["high", "medium", "low"];
 const MAX_SOURCE_CHARS: usize = 120;

@@ -1,14 +1,14 @@
 use crate::classifier::{ClassifyInput, LocalClassifier};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use engram_core::normalize_group_path;
-use engram_protocol::{
-    CaptureLink, CaptureType, EngramConfig, LinkSource, LinkTargetKind, SpaceDef,
-};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use thatthing_core::normalize_group_path;
+use thatthing_protocol::{
+    CaptureLink, CaptureType, LinkSource, LinkTargetKind, SpaceDef, ThatThingConfig,
+};
 use tracing::warn;
 
 pub const GEMINI_DECISIONS_ENDPOINT: &str =
@@ -149,7 +149,7 @@ pub struct DecisionThresholds {
 }
 
 impl DecisionThresholds {
-    pub fn from_config(cfg: &engram_protocol::DecisionsConfig) -> Self {
+    pub fn from_config(cfg: &thatthing_protocol::DecisionsConfig) -> Self {
         let clean = |v: f32, default: f32| {
             if v.is_finite() {
                 v.clamp(0.0, 1.0)
@@ -161,8 +161,8 @@ impl DecisionThresholds {
             confidence: clean(cfg.confidence_threshold, 0.70),
             link: clean(
                 cfg.link_threshold
-                    .unwrap_or(engram_protocol::LEGACY_LINK_THRESHOLD),
-                engram_protocol::LEGACY_LINK_THRESHOLD,
+                    .unwrap_or(thatthing_protocol::LEGACY_LINK_THRESHOLD),
+                thatthing_protocol::LEGACY_LINK_THRESHOLD,
             ),
         }
     }
@@ -170,7 +170,7 @@ impl DecisionThresholds {
 
 impl Default for DecisionThresholds {
     fn default() -> Self {
-        Self::from_config(&engram_protocol::DecisionsConfig::default())
+        Self::from_config(&thatthing_protocol::DecisionsConfig::default())
     }
 }
 
@@ -971,7 +971,7 @@ fn env_key(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-fn resolve(cfg: &EngramConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved {
+fn resolve(cfg: &ThatThingConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved {
     let d = &cfg.decisions;
     let d_endpoint = clean_opt(&d.endpoint);
     let d_model = clean_opt(&d.model);
@@ -1055,12 +1055,12 @@ fn resolve(cfg: &EngramConfig, env: &dyn Fn(&str) -> Option<String>) -> Resolved
     }
 }
 
-pub fn build_decision_engine(cfg: &EngramConfig) -> Arc<dyn DecisionEngine> {
+pub fn build_decision_engine(cfg: &ThatThingConfig) -> Arc<dyn DecisionEngine> {
     build_decision_engine_with_env(cfg, &|name| std::env::var(name).ok())
 }
 
 pub fn build_decision_engine_with_env(
-    cfg: &EngramConfig,
+    cfg: &ThatThingConfig,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Arc<dyn DecisionEngine> {
     let thresholds = DecisionThresholds::from_config(&cfg.decisions);
@@ -1103,8 +1103,8 @@ mod tests {
     use super::*;
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode, Uri};
-    use engram_core::default_spaces;
     use std::sync::Mutex;
+    use thatthing_core::default_spaces;
 
     #[derive(Debug, Clone)]
     struct Seen {
@@ -1534,7 +1534,7 @@ mod tests {
         ] {
             assert!(validate_endpoint(bad).is_err(), "{bad}");
         }
-        let mut cfg = engram_core::init_vault(tempfile::TempDir::new().unwrap().path()).unwrap();
+        let mut cfg = thatthing_core::init_vault(tempfile::TempDir::new().unwrap().path()).unwrap();
         cfg.decisions.provider = "custom".into();
         cfg.decisions.endpoint = Some("file:///tmp/decisions".into());
         assert_eq!(
@@ -1546,7 +1546,7 @@ mod tests {
     #[test]
     fn auto_resolves_gemini_then_jev_then_local() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut cfg = engram_core::init_vault(tmp.path()).unwrap();
+        let mut cfg = thatthing_core::init_vault(tmp.path()).unwrap();
         assert_eq!(cfg.decisions.provider, "auto");
         let none = |_: &str| None;
         let gemini_only = |k: &str| (k == GEMINI_KEY_ENV).then(|| "g".to_string());
@@ -1586,7 +1586,7 @@ mod tests {
             "local"
         );
         cfg.decisions.provider = "custom".into();
-        cfg.decisions.endpoint = Some("https://proxy.engram.example/v1/decisions".into());
+        cfg.decisions.endpoint = Some("https://proxy.thatthing.example/v1/decisions".into());
         assert_eq!(
             build_decision_engine_with_env(&cfg, &none).provider_name(),
             "custom"
@@ -1598,7 +1598,7 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        cfg.decisions.endpoint = Some("https://proxy.engram.example/route".into());
+        cfg.decisions.endpoint = Some("https://proxy.thatthing.example/route".into());
         assert!(matches!(
             resolve(&cfg, &none),
             Resolved::Remote {
@@ -1777,7 +1777,7 @@ mod tests {
     #[test]
     fn config_trims_blank_overrides_honors_auto_key_env_and_is_case_insensitive() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut cfg = engram_core::init_vault(tmp.path()).unwrap();
+        let mut cfg = thatthing_core::init_vault(tmp.path()).unwrap();
         cfg.decisions.provider = "auto".into();
         cfg.decisions.endpoint = Some("   ".into());
         cfg.decisions.model = Some("".into());

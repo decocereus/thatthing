@@ -7,8 +7,8 @@
 use crate::pipeline::update_capture;
 use crate::sqlite::BrainIndex;
 use anyhow::Result;
-use engram_core::{VaultPaths, collapse_whitespace, derive_title};
-use engram_protocol::{CaptureItem, CaptureType};
+use thatthing_core::{VaultPaths, collapse_whitespace, derive_title};
+use thatthing_protocol::{CaptureItem, CaptureType};
 
 /// Titles longer than this many words get a shorter one.
 pub const SHORT_TITLE_MAX_WORDS: usize = 6;
@@ -138,7 +138,7 @@ pub fn set_generated_title(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_protocol::CaptureFrontmatter;
+    use thatthing_protocol::CaptureFrontmatter;
 
     fn note(intent: &str, body: &str) -> CaptureItem {
         let frontmatter: CaptureFrontmatter = serde_json::from_value(serde_json::json!({

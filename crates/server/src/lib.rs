@@ -10,13 +10,13 @@ use axum::{
     routing::{get, post, put},
 };
 use blobs::{BlobBackend, R2Config, validate_blob_key, validate_vault_id};
-use engram_protocol::{
-    BlobUrlResponse, PushCommitRequest, RegisterDeviceRequest, UploadUrlRequest,
-};
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use store::{AuthContext, MetadataStore, PostgresMetadataStore, SqliteMetadataStore};
+use thatthing_protocol::{
+    BlobUrlResponse, PushCommitRequest, RegisterDeviceRequest, UploadUrlRequest,
+};
 
 const MAX_BLOB_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -107,7 +107,7 @@ fn is_valid_rel_path(rel: &str) -> bool {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "service": "engram-server" }))
+    Json(serde_json::json!({ "status": "ok", "service": "thatthing-server" }))
 }
 
 async fn extract_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthContext, StatusCode> {
@@ -285,8 +285,8 @@ async fn get_local_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_protocol::{PushCommitResponse, RegisterDeviceResponse};
     use tempfile::TempDir;
+    use thatthing_protocol::{PushCommitResponse, RegisterDeviceResponse};
 
     async fn spawn_server() -> (TempDir, String, reqwest::Client) {
         let dir = TempDir::new().unwrap();
@@ -455,7 +455,7 @@ mod tests {
     fn r2_sigv4_presign_is_deterministic() {
         let cfg = R2Config {
             endpoint: "https://acct.r2.cloudflarestorage.com".into(),
-            bucket: "engram-blobs".into(),
+            bucket: "thatthing-blobs".into(),
             access_key_id: "AKIAEXAMPLE".into(),
             secret_access_key: "secret-key".into(),
             region: "auto".into(),
@@ -470,9 +470,9 @@ mod tests {
             .presign_url_at("PUT", "vaults/v1/abc.enc", 900, ts)
             .unwrap();
         assert_eq!(u1, u2);
-        assert!(
-            u1.starts_with("https://acct.r2.cloudflarestorage.com/engram-blobs/vaults/v1/abc.enc?")
-        );
+        assert!(u1.starts_with(
+            "https://acct.r2.cloudflarestorage.com/thatthing-blobs/vaults/v1/abc.enc?"
+        ));
         assert!(u1.contains("X-Amz-Date=20260102T030405Z"));
         assert!(u1.contains("X-Amz-Signature="));
     }

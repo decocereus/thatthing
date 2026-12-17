@@ -1,12 +1,12 @@
 [package]
-name = "engram-index"
+name = "thatthing-index"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-engram-protocol.workspace = true
-engram-core.workspace = true
+thatthing-protocol.workspace = true
+thatthing-core.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true

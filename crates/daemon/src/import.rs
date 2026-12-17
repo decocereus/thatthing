@@ -4,12 +4,6 @@
 
 use crate::routes::APP_EDITOR;
 use crate::state::{ApiError, DaemonState};
-use engram_core::{extract_domain, normalize_url_for_dedup, slugify};
-use engram_index::{CenteredLibrary, SaveItem, SaveStatus, Saver, SemanticEngine};
-use engram_protocol::{
-    CapturePatchRequest, CaptureRequest, CaptureType, DaemonEventKind, ImportGroup,
-    ImportGroupChoice, ImportJob, ImportJobState, ImportResult, ImportSource, LinkSource,
-};
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -17,6 +11,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use thatthing_core::{extract_domain, normalize_url_for_dedup, slugify};
+use thatthing_index::{CenteredLibrary, SaveItem, SaveStatus, Saver, SemanticEngine};
+use thatthing_protocol::{
+    CapturePatchRequest, CaptureRequest, CaptureType, DaemonEventKind, ImportGroup,
+    ImportGroupChoice, ImportJob, ImportJobState, ImportResult, ImportSource, LinkSource,
+};
 
 /// Most saves one import adds.
 pub(crate) const MAX_IMPORT_BATCH: usize = 500;
@@ -515,7 +515,7 @@ fn markdown_entry(root: &Path, path: &Path) -> Option<ImportEntry> {
         .collect();
     let key = (!key_parts.iter().any(String::is_empty))
         .then(|| format!("import/markdown/{}", key_parts.join("/")))
-        .and_then(|k| engram_core::normalize_capture_key(&k).ok());
+        .and_then(|k| thatthing_core::normalize_capture_key(&k).ok());
     let added = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -1556,7 +1556,7 @@ pub(crate) fn apply_groups(
             {
                 Ok(outcome) if outcome.changed => changed_ids.push(outcome.item.frontmatter.id),
                 Ok(_) => {}
-                Err(engram_index::PatchError::NotFound(_)) => {}
+                Err(thatthing_index::PatchError::NotFound(_)) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1575,8 +1575,8 @@ mod tests {
     use crate::build_app;
     use crate::tests::{send_json, test_state};
     use axum::http::StatusCode;
-    use engram_core::{VaultPaths, init_vault};
     use tempfile::TempDir;
+    use thatthing_core::{VaultPaths, init_vault};
 
     pub(crate) fn chromium_fixture() -> String {
         serde_json::json!({
@@ -1757,7 +1757,7 @@ mod tests {
     struct SwiftOnly;
 
     #[async_trait::async_trait]
-    impl engram_index::Embedder for SwiftOnly {
+    impl thatthing_index::Embedder for SwiftOnly {
         fn model_id(&self) -> &str {
             "test-swift"
         }
@@ -1955,7 +1955,7 @@ mod tests {
         let profile = home.join("Library/Application Support/Google/Chrome/Default");
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(profile.join("Bookmarks"), bookmarks.to_string()).unwrap();
-        let already = engram_protocol::CaptureRequest {
+        let already = thatthing_protocol::CaptureRequest {
             content: "https://site0.example/page".into(),
             source_url: Some("https://site0.example/page".into()),
             intent: "saved before".into(),
@@ -2023,7 +2023,7 @@ mod tests {
         assert_eq!(item.frontmatter.intent, "");
         assert_eq!(
             item.frontmatter.enrichment_status.as_deref(),
-            Some(engram_index::ENRICHMENT_PENDING)
+            Some(thatthing_index::ENRICHMENT_PENDING)
         );
         assert!(item.frontmatter.tags.contains(&"imported".to_string()));
         assert!(item.frontmatter.tags.contains(&"chrome".to_string()));

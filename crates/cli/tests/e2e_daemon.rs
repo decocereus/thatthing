@@ -44,7 +44,7 @@ async fn start_daemon_with_env(
 ) -> (DaemonGuard, String) {
     let bind = format!("127.0.0.1:{}", free_port());
     let base = format!("http://{bind}");
-    let child = Command::new(env!("CARGO_BIN_EXE_engram"))
+    let child = Command::new(env!("CARGO_BIN_EXE_thing"))
         .args([
             "--vault",
             vault.to_str().unwrap(),
@@ -54,12 +54,12 @@ async fn start_daemon_with_env(
         ])
         .env_remove("GEMINI_API_KEY")
         .env_remove("TYPESAFE_API_KEY")
-        .env("ENGRAM_KEYCHAIN_BACKEND", "none")
+        .env("THATTHING_KEYCHAIN_BACKEND", "none")
         .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn engram daemon");
+        .expect("spawn thing daemon");
     let guard = DaemonGuard { child };
 
     for _ in 0..50 {
@@ -166,7 +166,7 @@ async fn live_daemon_e2e_http_and_mcp() {
     assert_eq!(opencode["id"], "opencode");
     assert!(
         opencode["detected"].is_boolean()
-            && opencode["engram_connected"].is_boolean()
+            && opencode["connected"].is_boolean()
             && opencode["root_dir"].is_string()
             && opencode["mcps"].is_array()
     );
@@ -782,7 +782,7 @@ async fn search_ids(http: &reqwest::Client, base: &str, q: &str) -> Vec<String> 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn live_daemon_semantic_hybrid_search_over_http_and_mcp() {
-    if tokio::task::spawn_blocking(engram_index::AppleContextualEmbedder::load)
+    if tokio::task::spawn_blocking(thatthing_index::AppleContextualEmbedder::load)
         .await
         .unwrap()
         .is_none()
@@ -976,9 +976,10 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
         TempDir::new().unwrap(),
     );
     let http = http_client(30);
-    let mut cfg = engram_core::init_vault(vault.path()).unwrap();
+    let mut cfg = thatthing_core::init_vault(vault.path()).unwrap();
     cfg.agent_bridge.probe_timeout_secs = 15;
-    engram_core::save_config(&engram_core::VaultPaths::from_root(vault.path()), &cfg).unwrap();
+    thatthing_core::save_config(&thatthing_core::VaultPaths::from_root(vault.path()), &cfg)
+        .unwrap();
 
     let state = bin.path().display().to_string();
     write_exec(
@@ -996,9 +997,9 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
         vault.path(),
         &http,
         &[
-            ("ENGRAM_HARNESS_SEARCH_PATH", search_path.as_str()),
-            ("ENGRAM_T3_MCP_URL", t3_url.as_str()),
-            ("ENGRAM_KEYCHAIN_BACKEND", keychain_backend.as_str()),
+            ("THATTHING_HARNESS_SEARCH_PATH", search_path.as_str()),
+            ("THATTHING_T3_MCP_URL", t3_url.as_str()),
+            ("THATTHING_KEYCHAIN_BACKEND", keychain_backend.as_str()),
         ],
     )
     .await;
@@ -1100,11 +1101,11 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sync_base = format!("http://{}", listener.local_addr().unwrap());
     let server_state =
-        engram_server::build_state_from_env(server_dir.path().to_path_buf(), sync_base.clone())
+        thatthing_server::build_state_from_env(server_dir.path().to_path_buf(), sync_base.clone())
             .await
             .unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, engram_server::build_router(server_state))
+        axum::serve(listener, thatthing_server::build_router(server_state))
             .await
             .unwrap()
     });
@@ -1129,7 +1130,7 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
         (&json!(true), &json!(0))
     );
     assert!(
-        !std::fs::read_to_string(vault.path().join("engram.toml"))
+        !std::fs::read_to_string(vault.path().join("thatthing.toml"))
             .unwrap()
             .contains("auth_token")
     );
@@ -1159,15 +1160,15 @@ async fn live_daemon_agent_bridge_handoff_and_sync_register() {
 }
 
 async fn run_stdio_mcp(vault: &Path, messages: &[Value]) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_engram"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thing"))
         .args(["--vault", vault.to_str().unwrap(), "mcp"])
-        .env_remove("ENGRAM_DAEMON_URL")
-        .env("ENGRAM_KEYCHAIN_BACKEND", "none")
+        .env_remove("THATTHING_DAEMON_URL")
+        .env("THATTHING_KEYCHAIN_BACKEND", "none")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn engram mcp");
+        .expect("spawn thing mcp");
     {
         let mut stdin = child.stdin.take().unwrap();
         for msg in messages {
@@ -1179,7 +1180,7 @@ async fn run_stdio_mcp(vault: &Path, messages: &[Value]) {
         .unwrap();
     assert!(
         output.status.success(),
-        "engram mcp failed: {}",
+        "thing mcp failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -1231,7 +1232,7 @@ async fn live_daemon_sigterm_shuts_down_with_open_sse_and_removes_daemon_url() {
     let vault = TempDir::new().expect("temp vault");
     let http = http_client(10);
     let (mut guard, base) = start_daemon(vault.path(), &http).await;
-    let url_file = vault.path().join(".engram/daemon.url");
+    let url_file = vault.path().join(".thatthing/daemon.url");
     assert!(url_file.exists());
 
     let mut events = EventStream::open(&base).await;

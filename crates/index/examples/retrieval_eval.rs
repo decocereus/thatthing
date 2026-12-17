@@ -50,8 +50,8 @@ fn parse_args() -> Result<Args> {
 
 #[cfg(target_os = "macos")]
 fn apple_semantic(brain: &eval::TempBrain, queries: &[eval::Query]) -> Result<eval::SemanticSetup> {
-    use engram_index::{AppleContextualEmbedder, Embedder};
     use std::collections::HashMap;
+    use thatthing_index::{AppleContextualEmbedder, Embedder};
 
     let embedder = AppleContextualEmbedder::load().ok_or_else(|| {
         anyhow::anyhow!(

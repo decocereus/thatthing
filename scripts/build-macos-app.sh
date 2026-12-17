@@ -14,10 +14,10 @@ With --release it must be signed with a Developer ID Application certificate, us
 hardened runtime and secure timestamps, ready for notarization.
 
 Environment:
-  ENGRAM_APP_OUTPUT         Where to write the app; must end in "/That Thing.app" and must not exist yet.
-  ENGRAM_CODESIGN_IDENTITY  Signing identity to use instead of the first one found.
-  CLOUDFLARED_BIN           cloudflared binary to bundle (default: the one on PATH).
-  CLOUDFLARED_LICENSE       cloudflared license file (default: next to the Homebrew install).
+  THATTHING_APP_OUTPUT         Where to write the app; must end in "/That Thing.app" and must not exist yet.
+  THATTHING_CODESIGN_IDENTITY  Signing identity to use instead of the first one found.
+  CLOUDFLARED_BIN              cloudflared binary to bundle (default: the one on PATH).
+  CLOUDFLARED_LICENSE          cloudflared license file (default: next to the Homebrew install).
 EOF
 }
 
@@ -52,7 +52,7 @@ if [[ ! "$THING_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$THING_BUILD" =~ ^[0-
     exit 1
 fi
 
-SIGN_IDENTITY="${ENGRAM_CODESIGN_IDENTITY:-}"
+SIGN_IDENTITY="${THATTHING_CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]] && command -v security >/dev/null 2>&1; then
     IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
     SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' | head -n 1)"
@@ -66,7 +66,7 @@ if [[ "$RELEASE" == 1 && "$SIGN_IDENTITY" != "Developer ID Application:"* ]]; th
 fi
 
 echo "==> Building the thing CLI..."
-(cd "$ROOT_DIR" && cargo build --release -p engram-cli -p engram-tunnel)
+(cd "$ROOT_DIR" && cargo build --release -p thatthing-cli -p thatthing-tunnel)
 CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-$(command -v cloudflared || true)}"
 if [[ ! -x "$CLOUDFLARED_BIN" ]]; then
     echo "Building That Thing requires cloudflared. Install it with brew install cloudflared." >&2
@@ -87,29 +87,29 @@ test -d "$BIN_DIR/Sparkle.framework" || {
     exit 1
 }
 
-APP_DIR="${ENGRAM_APP_OUTPUT:-$MAC_DIR/That Thing.app}"
+APP_DIR="${THATTHING_APP_OUTPUT:-$MAC_DIR/That Thing.app}"
 if [[ "$APP_DIR" != /*/"That Thing.app" || "$APP_DIR" == /Applications/* ]]; then
     echo "Choose a local build directory ending in /That Thing.app" >&2
     exit 1
 fi
-if [[ -e "$APP_DIR" && -n "${ENGRAM_APP_OUTPUT:-}" ]]; then
+if [[ -e "$APP_DIR" && -n "${THATTHING_APP_OUTPUT:-}" ]]; then
     echo "Output already exists: $APP_DIR" >&2
     exit 1
 fi
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
 
-cp "$BIN_DIR/EngramMac" "$APP_DIR/Contents/MacOS/That Thing"
+cp "$BIN_DIR/ThatThingMac" "$APP_DIR/Contents/MacOS/That Thing"
 ditto "$BIN_DIR/Sparkle.framework" "$APP_DIR/Contents/Frameworks/Sparkle.framework"
-cp "$ROOT_DIR/target/release/engram" "$APP_DIR/Contents/Resources/thing"
-cp "$ROOT_DIR/target/release/engram-tunnel" "$APP_DIR/Contents/Resources/thing-tunnel"
+cp "$ROOT_DIR/target/release/thing" "$APP_DIR/Contents/Resources/thing"
+cp "$ROOT_DIR/target/release/thing-tunnel" "$APP_DIR/Contents/Resources/thing-tunnel"
 cp "$CLOUDFLARED_BIN" "$APP_DIR/Contents/Resources/cloudflared"
 cp "$CF_LICENSE" "$APP_DIR/Contents/Resources/cloudflared-LICENSE"
 chmod u+w "$APP_DIR/Contents/Resources/cloudflared"
 chmod +x "$APP_DIR/Contents/MacOS/That Thing" "$APP_DIR/Contents/Resources/thing"
-cp -R "$MAC_DIR/Sources/EngramMac/Resources/Fonts" "$APP_DIR/Contents/Resources/Fonts"
-cp -R "$MAC_DIR/Sources/EngramMac/Resources/Artwork" "$APP_DIR/Contents/Resources/Artwork"
-cp "$MAC_DIR/Engram.icns" "$APP_DIR/Contents/Resources/ThatThing.icns"
+cp -R "$MAC_DIR/Sources/ThatThingMac/Resources/Fonts" "$APP_DIR/Contents/Resources/Fonts"
+cp -R "$MAC_DIR/Sources/ThatThingMac/Resources/Artwork" "$APP_DIR/Contents/Resources/Artwork"
+cp "$MAC_DIR/ThatThing.icns" "$APP_DIR/Contents/Resources/ThatThing.icns"
 
 cat >"$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -123,7 +123,7 @@ cat >"$APP_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key>
     <string>That Thing</string>
     <key>CFBundleIdentifier</key>
-    <string>ai.engram.macos</string>
+    <string>app.thatthing.mac</string>
     <key>CFBundleVersion</key>
     <string>${THING_BUILD}</string>
     <key>CFBundleShortVersionString</key>

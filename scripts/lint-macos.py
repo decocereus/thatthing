@@ -7,8 +7,8 @@ import re
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-MACOS_SRC = REPO_ROOT / "apps" / "macos" / "Sources" / "EngramMac"
-MACOS_TESTS = REPO_ROOT / "apps" / "macos" / "Tests" / "EngramMacTests"
+MACOS_SRC = REPO_ROOT / "apps" / "macos" / "Sources" / "ThatThingMac"
+MACOS_TESTS = REPO_ROOT / "apps" / "macos" / "Tests" / "ThatThingMacTests"
 
 
 class Violation:
@@ -285,8 +285,8 @@ def check_test_isolation(violations: list[Violation]) -> None:
         code = strip_comments(raw)
         for pattern, msg in (
             (
-                r"~/Engram\b",
-                "Tests must never reference the user's real ~/Engram vault.",
+                r"~/ThatThing\b",
+                "Tests must never reference the user's real ~/ThatThing vault.",
             ),
             (r"\b(?:pkill|killall)\b", "Tests must never call pkill or killall."),
         ):

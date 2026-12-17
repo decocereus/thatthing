@@ -9,12 +9,11 @@ apps/ios/**/.swiftpm
 apps/ios/**/xcuserdata/
 apps/macos/.build
 apps/macos/.swiftpm
-apps/macos/Engram.app
 apps/macos/That Thing.app
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
-.engram-dev-data/
+.thatthing-dev-data/
 
 # local roadmap progress page
 docs/progress/

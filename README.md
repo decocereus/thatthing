@@ -2,7 +2,7 @@
 
 [thatthing.app](https://thatthing.app) · [Remote MCP](#remote-mcp-on-macos)
 
-The Mac app is **That Thing.app**. The CLI is `thing`, and new MCP configurations use `thatthing`. Existing vaults stay in `~/Engram` so upgrades keep the same files, sync keys, and preferences. Existing `engram` MCP entries are recognized until reconnection.
+The Mac app is **That Thing.app**. The CLI is `thing`, and MCP configurations use `thatthing`. The vault lives in `~/ThatThing`. An install from before the rename moves to the new names the first time 0.2.0 starts; [the 0.2.0 release notes](docs/release-notes/0.2.0.md) list what moves.
 
 Save a reference once, along with the reason you want it. Find it again on your Mac or through any connected MCP client. The vault consists of local Markdown files and attachments. That Thing builds its search index from those files.
 
@@ -24,7 +24,7 @@ Save a reference once, along with the reason you want it. Find it again on your 
 ## Monorepo Layout
 
 ```text
-engram/
+thatthing/
 ├── crates/
 │   ├── protocol/    # Shared Rust types for vault, captures, MCP, sync, and daemon HTTP API
 │   ├── crypto/      # Argon2id KDF + XChaCha20-Poly1305 file E2EE + BLAKE3 hashing
@@ -53,11 +53,11 @@ engram/
 # Run all unit + live daemon E2E tests
 ./scripts/check.sh --rust
 
-# Initialize your vault (defaults to ~/Engram)
-cargo run -p engram-cli -- init
+# Initialize your vault (defaults to ~/ThatThing)
+cargo run -p thatthing-cli -- init
 
 # Connect That Thing MCP to every detected AI app on your Mac
-cargo run -p engram-cli -- connect all
+cargo run -p thatthing-cli -- connect all
 ```
 
 ### 2. Build & Launch the Native macOS App
@@ -83,7 +83,7 @@ The packaged app includes the That Thing tunnel helper and Cloudflare connector.
 
 The login job runs the helper inside the app bundle. The Mac must be awake and its local daemon running. The connection status reports Cloudflare connectivity. Toggle off to stop the listener and connector and remove the login job. Toggle back on after moving the app. **Rotate token** invalidates the previous shared token for subsequent requests.
 
-The helper accepts only authenticated GET, POST and DELETE requests to `/mcp`. It forwards them to the default loopback daemon. It never sends the shared remote token, but it does pass on a named client's token, because the daemon uses it to pick that client's permissions. If the local daemon has its own token from `thing mcp-token`, the helper reads it from the vault config and sends it. A token set only through `ENGRAM_MCP_TOKEN` is not visible to the helper, so those requests fail with a 502. The remote token and connector credentials are private files under `~/Library/Application Support/ThatThing/tunnel`, outside the synced vault.
+The helper accepts only authenticated GET, POST and DELETE requests to `/mcp`. It forwards them to the default loopback daemon. It never sends the shared remote token, but it does pass on a named client's token, because the daemon uses it to pick that client's permissions. If the local daemon has its own token from `thing mcp-token`, the helper reads it from the vault config and sends it. A token set only through `THATTHING_MCP_TOKEN` is not visible to the helper, so those requests fail with a 502. The remote token and connector credentials are private files under `~/Library/Application Support/ThatThing/tunnel`, outside the synced vault.
 
 ### 3. CLI Usage
 
@@ -131,23 +131,23 @@ link_threshold = 0.72
 
 `auto` uses Gemini Decisions when `GEMINI_API_KEY` is set, else Jev when `TYPESAFE_API_KEY` is set, else local rules. Failed remote calls fall back to local rules. Re-run a pass with `POST /api/captures/{id}/analyze`.
 
-## Optional: End-to-End Encrypted Sync (`engram-server`)
+## Optional: End-to-End Encrypted Sync (`thatthing-server`)
 
 ```bash
 # Start a sync server (uses local SQLite + blobs by default)
-cargo run -p engram-server
+cargo run -p thatthing-server
 
 # Register this device & run a sync cycle (passphrase never leaves your device)
 thing login --server http://127.0.0.1:47890
 thing sync --passphrase "your-secret-passphrase"
 ```
 
-For production sync on **Neon Postgres + Cloudflare R2**, set these environment variables when running `engram-server`:
+For production sync on **Neon Postgres + Cloudflare R2**, set these environment variables when running `thatthing-server`:
 
 ```bash
 DATABASE_URL="postgres://..."
 R2_ENDPOINT="https://<account-id>.r2.cloudflarestorage.com"
-R2_BUCKET="engram-vault-blobs"
+R2_BUCKET="thatthing-vault-blobs"
 R2_ACCESS_KEY_ID="..."
 R2_SECRET_ACCESS_KEY="..."
 R2_REGION="auto"

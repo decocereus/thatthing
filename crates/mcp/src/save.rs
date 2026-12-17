@@ -1,15 +1,15 @@
 use crate::policy::{EffectivePolicy, deny};
 use crate::{McpServer, arg_str, arg_str_list, card, ok_json, scoped_capture_space};
 use anyhow::{Context, Result, bail, ensure};
-use engram_core::{find_sensitive, normalize_capture_key};
-use engram_index::{
-    BatchOutcome, LinkEnd, MAX_BATCH_ITEMS, SaveItem, SaveLink, SaveStatus, SavedItem, Saver,
-    VaultStore,
-};
-use engram_protocol::{CaptureRequest, CaptureType, EngramConfig, FactMeta, LinkTargetKind};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
+use thatthing_core::{find_sensitive, normalize_capture_key};
+use thatthing_index::{
+    BatchOutcome, LinkEnd, MAX_BATCH_ITEMS, SaveItem, SaveLink, SaveStatus, SavedItem, Saver,
+    VaultStore,
+};
+use thatthing_protocol::{CaptureRequest, CaptureType, FactMeta, LinkTargetKind, ThatThingConfig};
 
 const BATCH_EMBED_BUDGET: Duration = Duration::from_secs(10);
 
@@ -51,7 +51,7 @@ impl McpServer {
     pub(crate) async fn save_one(
         &self,
         store: &Arc<VaultStore>,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         args: &Value,
         policy: &EffectivePolicy,
         touched: &mut Vec<String>,
@@ -79,7 +79,7 @@ impl McpServer {
     pub(crate) async fn save_many(
         &self,
         store: &Arc<VaultStore>,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         args: &Value,
         policy: &EffectivePolicy,
         touched: &mut Vec<String>,
@@ -167,7 +167,7 @@ impl McpServer {
     async fn save_all(
         &self,
         store: &Arc<VaultStore>,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
         items: Vec<SaveItem>,
         links: Vec<SaveLink>,
         policy: &EffectivePolicy,
@@ -210,7 +210,7 @@ impl McpServer {
         store: &VaultStore,
         args: &Value,
         policy: &EffectivePolicy,
-        cfg: &EngramConfig,
+        cfg: &ThatThingConfig,
     ) -> Result<SaveItem> {
         let content = arg_str(args, "content").unwrap_or_default();
         let intent = arg_str(args, "intent").unwrap_or_default();
