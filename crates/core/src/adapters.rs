@@ -79,6 +79,15 @@ fn builtin_adapters(home: &Path) -> Vec<AdapterDef> {
     ]
 }
 
+/// Whether the app is installed under `home`: its config folder or MCP file exists.
+/// The same test `scan_machine_with_home` and `register_engram_mcp_all` use.
+pub fn harness_detected(home: &Path, harness: &HarnessId) -> bool {
+    builtin_adapters(home)
+        .iter()
+        .find(|a| &a.id == harness)
+        .is_some_and(|a| a.root_dir.exists() || a.mcp_path.exists())
+}
+
 pub fn scan_machine() -> Result<ScanReport> {
     let home = dirs::home_dir().context("could not determine home directory")?;
     scan_machine_with_home(&home)

@@ -1,18 +1,25 @@
 pub mod adapters;
+pub mod agent_rules;
 pub mod captures;
+pub mod claude_hook;
 pub mod config;
 pub mod facts;
 pub mod fs_util;
 pub mod history;
 pub mod keychain;
 pub mod profile;
+pub mod profile_draft;
 pub mod remote_clients;
 pub mod secrets;
 pub mod sensitive;
 
 pub use adapters::{
-    McpRegistration, McpUnregistration, register_engram_mcp, register_engram_mcp_all, scan_machine,
-    scan_machine_with_home, unregister_engram_mcp,
+    McpRegistration, McpUnregistration, harness_detected, register_engram_mcp,
+    register_engram_mcp_all, scan_machine, scan_machine_with_home, unregister_engram_mcp,
+};
+pub use agent_rules::{
+    RULES_END, RULES_START, RULES_TEXT, install_rules, parse_rules_harnesses, remove_rules,
+    rules_file, rules_status, strip_rules_block,
 };
 pub use captures::{
     CaptureScan, CaptureScanIssue, CaptureScanIssueKind, MAX_ATTACHMENT_BYTES, capture_write_lock,
@@ -24,6 +31,10 @@ pub use captures::{
     refresh_derived_metadata, remove_capture_files_unlocked, remove_link, render_capture_markdown,
     sanitize_attachment_ext, sanitize_link, save_capture_item, scan_captures, slugify,
     split_intent_hashtags, synced_content_hash, write_capture, write_capture_with_status,
+};
+pub use claude_hook::{
+    claude_hook_command, claude_hook_status, claude_settings_path, install_claude_hook,
+    remove_claude_hook,
 };
 pub use config::{
     ConfigFileLock, VaultPaths, default_spaces, default_vault_dir, init_vault, load_config,
@@ -40,6 +51,11 @@ pub use profile::{
     PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, PROFILE_INTERVIEW_VERSION, ProfileEdit,
     ProfileFileLock, ProfileSnapshot, ProfileWriteOutcome, edit_profile, load_profile,
     lock_profile, profile_versions,
+};
+pub use profile_draft::{
+    PROFILE_SECTIONS, SourceText, assemble_profile_draft, build_profile_draft_prompt,
+    discover_profile_sources, parse_agent_profile_draft, project_suggestions_from_profile,
+    read_profile_sources, render_profile_draft,
 };
 pub use remote_clients::{
     REMOTE_CLIENT_HEADER, RemoteClient, SHARED_REMOTE_CLIENT, create_remote_client,

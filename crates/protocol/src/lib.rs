@@ -2,6 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod onboarding;
+pub use onboarding::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HarnessDescriptor {
     pub display_name: &'static str,
