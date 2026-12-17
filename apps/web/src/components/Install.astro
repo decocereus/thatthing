@@ -12,12 +12,16 @@ import Icon from "./Icon.astro";
   <Mark size={54} />
   <h2 id="install-title">Get That Thing</h2>
   <p>
-    That Thing is in private development. If you have the source, you can build the Mac app locally.
+    For Macs with Apple silicon on macOS 14 or later. It keeps itself up to date after you install
+    it.
   </p>
-  <ol>
-    <li>On macOS 14 or later, install Rust, Xcode and cloudflared.</li>
-    <li>In Terminal, run this from the project folder.</li>
-  </ol>
+  <a class="primary download" href="/download">
+    Download for Mac
+  </a>
+  <p class="source">
+    Or build it from <a href="https://github.com/decocereus/engram">the source on GitHub</a>, with
+    Rust, Xcode and cloudflared installed:
+  </p>
   <div class="command">
     <code>./scripts/build-macos-app.sh</code>
     <button type="button" aria-label="Copy build command">
@@ -25,9 +29,6 @@ import Icon from "./Icon.astro";
     </button>
   </div>
   <span role="status"></span>
-  <p>
-    Open <strong>That Thing.app</strong> in <code>apps/macos</code> to begin.
-  </p>
 </dialog>
 <script>
   const dialog = document.querySelector<HTMLDialogElement>("#install")!;

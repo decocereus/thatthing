@@ -386,6 +386,15 @@ dialog code {
 .close:hover {
   background: #e4ded5;
 }
+dialog .download {
+  display: flex;
+  margin: 22px 0 8px;
+}
+dialog .source a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 dialog [role="status"] {
   display: block;
   font-size: 13px;

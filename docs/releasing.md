@@ -101,10 +101,13 @@ Generate that local appcast with `generate_appcast --account thatthing --downloa
    ```sh
    gh release create v<version> --repo decocereus/engram --title "That Thing <version>" \
      --notes-file dist/<version>/release-notes.md \
-     dist/<version>/ThatThing-<version>.zip dist/<version>/ThatThing-<version>.dmg dist/<version>/appcast.xml
+     dist/<version>/ThatThing-<version>.zip dist/<version>/ThatThing-<version>.dmg \
+     dist/<version>/ThatThing.dmg dist/<version>/appcast.xml
    ```
 
-3. The first time, deploy the website so `apps/web/vercel.json` adds the `/appcast.xml` redirect. Later releases need no website change.
+   The release script writes the unversioned `ThatThing.dmg` copy. It is what `thatthing.app/download` points at, through `releases/latest/download/`.
+
+3. The first time, deploy the website so `apps/web/vercel.json` adds the `/appcast.xml` and `/download` redirects. Later releases need no website change.
 4. Check that the feed resolves and names the new version:
 
    ```sh

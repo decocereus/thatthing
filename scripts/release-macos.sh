@@ -175,6 +175,10 @@ notarized=$([[ "$SKIP_NOTARIZE" == 1 ]] && echo no || echo yes)
 built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
+# thatthing.app/download points at releases/latest/download/ThatThing.dmg, so every release
+# also carries an unversioned copy of the disk image.
+cp -p "$DMG" "$OUT/ThatThing.dmg"
+
 step "Done: $OUT"
 ls -lh "$OUT"
 if [[ "$SKIP_NOTARIZE" == 1 ]]; then
@@ -185,6 +189,6 @@ else
 Publish with:
   git tag $TAG && git push origin $TAG
   gh release create $TAG --repo $GITHUB_REPO --title "That Thing $VERSION" --notes-file "$OUT/release-notes.md" \\
-    "$ZIP" "$DMG" "$OUT/appcast.xml"
+    "$ZIP" "$DMG" "$OUT/ThatThing.dmg" "$OUT/appcast.xml"
 EOF
 fi
