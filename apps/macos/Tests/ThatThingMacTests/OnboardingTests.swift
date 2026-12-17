@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 
 @testable import ThatThingMac
@@ -255,5 +257,78 @@ final class OnboardingTests: XCTestCase {
         XCTAssertFalse(WeeklyReview.canUseNotifications)
         XCTAssertEqual(WeeklyReview.trigger.weekday, 1)
         XCTAssertEqual(WeeklyReview.trigger.hour, 10)
+    }
+
+    func testWelcomeBeginButtonReceivesClicksAndAdvancesOnboarding() throws {
+        _ = NSApplication.shared
+        let app = AppModel(client: client)
+        let model = OnboardingModel(client: client, live: false)
+        let size = OnboardingView.windowSize
+        let window = MainWindow(
+            contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.alphaValue = 0
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = true
+        let hosting = NSHostingView(rootView: OnboardingView(app: app, client: client, model: model, finish: {}))
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView(frame: NSRect(origin: .zero, size: size))
+        container.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: container.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        window.contentView = container
+        window.setContentSize(size)
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+
+        let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        var minX = Int.max
+        var maxX = Int.min
+        var minY = Int.max
+        var maxY = Int.min
+        let scaleX = CGFloat(rep.pixelsWide) / hosting.bounds.width
+        let scaleY = CGFloat(rep.pixelsHigh) / hosting.bounds.height
+        for py in 0..<rep.pixelsHigh {
+            for px in 0..<Int(480 * scaleX) {
+                guard let color = rep.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB) else { continue }
+                if color.blueComponent > 0.7, color.redComponent < 0.65, color.greenComponent > 0.45 {
+                    minX = min(minX, px)
+                    maxX = max(maxX, px)
+                    minY = min(minY, py)
+                    maxY = max(maxY, py)
+                }
+            }
+        }
+        XCTAssertLessThan(minX, maxX, "Expected rendered Begin button pill in left pane")
+        let clickPoint = NSPoint(
+            x: CGFloat(minX + maxX) / 2.0 / scaleX,
+            y: hosting.bounds.height - CGFloat(minY + maxY) / 2.0 / scaleY
+        )
+
+        let down = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown, location: clickPoint, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        let up = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp, location: clickPoint, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0))
+        window.sendEvent(down)
+        window.sendEvent(up)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+
+        XCTAssertEqual(app.onboardingStep, 1, "Clicking Begin should advance from WelcomeStep (0) to VaultStep (1)")
     }
 }

@@ -308,6 +308,7 @@ private struct WelcomeStep: View {
                         Image(nsImage: artwork).resizable().scaledToFill()
                     }
                     .clipped()
+                    .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
         }
