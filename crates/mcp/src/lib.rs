@@ -220,8 +220,12 @@ impl McpServer {
         .await
         {
             Ok(Ok(true)) => {
+                let user_min = store
+                    .load_config()
+                    .ok()
+                    .and_then(|c| c.decisions.link_threshold);
                 if let Err(e) =
-                    store.apply_auto_links(id, engine.model_id(), engine.auto_link_floor())
+                    store.apply_auto_links(id, engine.model_id(), engine.link_threshold(user_min))
                 {
                     debug!("auto-link for capture {id} failed: {e:#}");
                 }
@@ -733,10 +737,7 @@ impl McpServer {
                     idx.related_captures(
                         &id,
                         engine.as_ref().map(|e| e.model_id()),
-                        engine
-                            .as_ref()
-                            .map(|e| e.embedder().semantic_floor())
-                            .unwrap_or(1.0),
+                        engine.as_ref().map(|e| e.related_floor()).unwrap_or(1.0),
                         limit,
                     )
                 })?;
@@ -1481,6 +1482,9 @@ fn card(h: &SearchHit) -> Value {
     put("link_count", json!(h.link_count));
     put("source_anchor", json!(h.source_anchor));
     put("key", json!(h.key));
+    // "pending" while the page is read, "failed" when it gave nothing; a link with no status was
+    // never read (the daemon re-reads those in the background).
+    put("enrichment_status", json!(h.enrichment_status));
     if let Some(fact) = &h.fact {
         // `supersedes` can name a capture in a hidden space. brain_get shows it when the agent may see it.
         let mut fact = fact.clone();

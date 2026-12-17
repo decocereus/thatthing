@@ -270,6 +270,10 @@
     {"id": "filter-09", "class": "filtered", "query": "hooks", "type": "tweet", "relevant": ["mk-twitter-thread-hooks"]},
     {"id": "filter-10", "class": "filtered", "query": "coffee", "type": "note", "relevant": ["co-cold-brew"]},
     {"id": "filter-11", "class": "filtered", "query": "retention", "space": "startups", "relevant": ["st-churn"]},
-    {"id": "filter-12", "class": "filtered", "query": "sourdough", "type": "link", "relevant": ["co-sourdough-discard"]}
+    {"id": "filter-12", "class": "filtered", "query": "sourdough", "type": "link", "relevant": ["co-sourdough-discard"]},
+    {"id": "conf-41", "class": "confusing", "query": "formal verfication TLA+ agents", "relevant": ["ai-agents-spec-talk", "pg-tla"], "negatives": ["st-agency-plan"]},
+    {"id": "typo-38", "class": "typo", "query": "tla+ model chekcing for coding agents", "relevant": ["ai-agents-spec-talk", "pg-tla"]},
+    {"id": "typo-39", "class": "typo", "query": "c++ move semantcs", "relevant": ["pg-cpp-move"]},
+    {"id": "conf-42", "class": "confusing", "query": "C# async deadlock", "relevant": ["pg-csharp-async"], "negatives": ["pg-rust-cancel", "pg-swift-task-cancel"]}
   ]
 }

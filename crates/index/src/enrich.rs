@@ -698,13 +698,93 @@ pub fn format_transcript(segments: &[CaptionSegment], max_chars: usize) -> Strin
     format_transcript_checked(segments, max_chars).0
 }
 
+/// Calls to action that video descriptions carry around the actual description.
+const PROMO_PHRASES: &[&str] = &[
+    "get tickets",
+    "get your ticket",
+    "buy tickets",
+    "grab your ticket",
+    "tickets →",
+    "tickets ->",
+    "register now",
+    "register here",
+    "join us at",
+    "join us in",
+    "sign up at",
+    "subscribe",
+    "follow us",
+    "follow me",
+    "sponsored by",
+    "this video is sponsored",
+    "thanks to our sponsor",
+    "check out our sponsor",
+    "use code",
+    "promo code",
+    "discount code",
+    "affiliate link",
+    "patreon.com",
+    "discord.gg",
+    "link in bio",
+    "merch",
+];
+const SOCIAL_LABELS: &[&str] = &[
+    "twitter",
+    "x",
+    "instagram",
+    "insta",
+    "linkedin",
+    "tiktok",
+    "facebook",
+    "threads",
+    "bluesky",
+    "discord",
+    "patreon",
+    "website",
+    "newsletter",
+    "podcast",
+    "github",
+    "youtube",
+];
+
+/// A short line in a video description that sells tickets, asks for a subscribe, thanks a
+/// sponsor or lists social links. Only description lines are tested, never transcript text.
+pub(crate) fn is_promo_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.chars().count() > 220 {
+        return false;
+    }
+    let lower = line.to_lowercase();
+    let whole_word = |p: &str| {
+        lower.match_indices(p).any(|(i, _)| {
+            let before = lower[..i].chars().next_back();
+            let after = lower[i + p.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+    };
+    if PROMO_PHRASES.iter().any(|p| whole_word(p)) {
+        return true;
+    }
+    // "Twitter: @handle", "► Instagram - https://…", "Website: example.com"
+    let label = lower
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .split([':', '-', '–', '|'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let rest = lower[lower.find(label).map_or(0, |i| i + label.len())..]
+        .trim_start_matches([':', '-', '–', '|', ' ']);
+    SOCIAL_LABELS.contains(&label)
+        && !rest.is_empty()
+        && (rest.starts_with('@') || rest.contains("http") || rest.contains(".com"))
+}
+
 fn clean_youtube_description(desc: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for line in desc.lines().map(str::trim) {
         let is_bare_link =
             (line.starts_with("http://") || line.starts_with("https://")) && !line.contains(' ');
         let is_hashtags = !line.is_empty() && line.split_whitespace().all(|w| w.starts_with('#'));
-        if is_bare_link || is_hashtags {
+        if is_bare_link || is_hashtags || is_promo_line(line) {
             continue;
         }
         if line.is_empty() && lines.last().is_none_or(|l| l.is_empty()) {
@@ -1913,6 +1993,31 @@ fn json_str(v: &Value, pointer: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn promo_lines_are_dropped_from_descriptions_only() {
+        for line in [
+            "Join us at AI Engineer Europe in London this April. Get tickets →",
+            "Subscribe for more talks!",
+            "This video is sponsored by Acme. Use code BRAIN for 10% off",
+            "Twitter: @aiDotEngineer",
+            "► Instagram - https://instagram.com/someone",
+        ] {
+            assert!(is_promo_line(line), "{line}");
+        }
+        for line in [
+            "How a team ships safely with coding agents in production.",
+            "The subscriber pattern decouples producers from consumers.",
+            "X marks the spot where the bug was",
+            "",
+        ] {
+            assert!(!is_promo_line(line), "{line}");
+        }
+        let cleaned = clean_youtube_description(
+            "How a team ships with coding agents.\n\nGet tickets → https://ai.engineer\nFollow us on X: @ai\n#ai #agents",
+        );
+        assert_eq!(cleaned, "How a team ships with coding agents.");
+    }
+
     use super::*;
     use serde_json::json;
 

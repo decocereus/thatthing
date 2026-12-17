@@ -905,6 +905,17 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
     })
     .await;
 
+    // Similarity is measured against the library's mean, which needs at least three captures.
+    let (_, c) = post(
+        "/api/capture".into(),
+        serde_json::json!({
+            "content": "Sourdough bread starter schedule", "intent": "weekend", "space": "personal", "skip_enrich": true
+        }),
+    )
+    .await;
+    let c = c["frontmatter"]["id"].as_str().unwrap().to_string();
+    eventually("second capture embedded", || embedded(2)).await;
+
     let (mut events, _) = state.events.subscribe_with_revision();
     let (_, b) = post(
         "/api/capture".into(),
@@ -915,14 +926,6 @@ async fn live_daemon_auto_links_and_serves_the_brain_graph() {
     )
     .await;
     let b = b["frontmatter"]["id"].as_str().unwrap().to_string();
-    let (_, c) = post(
-        "/api/capture".into(),
-        serde_json::json!({
-            "content": "Sourdough bread starter schedule", "intent": "weekend", "space": "personal", "skip_enrich": true
-        }),
-    )
-    .await;
-    let c = c["frontmatter"]["id"].as_str().unwrap().to_string();
 
     let links = eventually("auto link on B", || {
         let b = b.clone();
@@ -1171,6 +1174,26 @@ async fn background_decisions_route_screenshots_and_connect_areas() {
         article.frontmatter.links[0].target_kind,
         LinkTargetKind::Space
     );
+    // Capture neighbours are judged against the library's mean, which needs three captures.
+    let (st, other) = send_json(
+        &app,
+        "POST",
+        "/api/capture",
+        Some(serde_json::json!({
+            "content": "Sourdough bread starter schedule", "intent": "weekend",
+            "space": "personal", "skip_enrich": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{other}");
+    eventually("article and note embedded", || {
+        let n = BrainIndex::open(&paths.index_db)
+            .unwrap()
+            .embedding_count("test-axes")
+            .unwrap();
+        async move { (n >= 2).then_some(()) }
+    })
+    .await;
 
     let (mut events, _) = state.events.subscribe_with_revision();
     let (st, shot) = send_json(

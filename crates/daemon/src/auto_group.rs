@@ -125,7 +125,7 @@ impl DaemonState {
     }
 }
 
-async fn naming_harness(st: &DaemonState, requested: Option<&str>) -> Option<String> {
+pub(crate) async fn naming_harness(st: &DaemonState, requested: Option<&str>) -> Option<String> {
     if let Some(id) = requested {
         if id.eq_ignore_ascii_case("local") {
             return None;

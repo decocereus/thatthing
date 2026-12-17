@@ -28,11 +28,54 @@ pub(crate) struct QueryPlan {
     pub phrase: String,
 }
 
+/// Length of a `+`, `++` or `#` suffix that is part of the word in `chars[start..end]`, as in
+/// `TLA+`, `C++`, `C#` and `F#`. Only short alphabetic words qualify, and the symbol must end the
+/// token, so `a+b`, `10+` and `#tags` stay split.
+pub(crate) fn symbol_suffix(chars: &[char], start: usize, end: usize) -> usize {
+    let word = &chars[start..end];
+    if word.is_empty() || word.len() > 6 || !word.iter().all(|c| c.is_alphabetic()) {
+        return 0;
+    }
+    let n = match chars.get(end) {
+        Some('#') => 1,
+        Some('+') if chars.get(end + 1) == Some(&'+') => 2,
+        Some('+') => 1,
+        _ => return 0,
+    };
+    if chars
+        .get(end + n)
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '+' | '#'))
+    {
+        return 0;
+    }
+    n
+}
+
+/// Lowercased word tokens. Symbol words such as `tla+`, `c++` and `c#` keep their suffix.
 pub(crate) fn tokenize(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_lowercase())
-        .collect()
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].is_alphanumeric() {
+            i += 1;
+        }
+        let end = i + symbol_suffix(&chars, start, i);
+        out.push(chars[start..end].iter().collect::<String>().to_lowercase());
+        i = end;
+    }
+    out
+}
+
+/// `tla+` -> `tla`. Documents index both forms so a plain `tla` query still finds `TLA+`.
+fn symbol_core(token: &str) -> Option<&str> {
+    let core = token.trim_end_matches(['+', '#']);
+    (core.len() != token.len() && !core.is_empty()).then_some(core)
 }
 
 pub(crate) fn stem(token: &str) -> String {
@@ -89,9 +132,14 @@ pub(crate) fn plan_query(query: &str) -> QueryPlan {
 }
 
 pub(crate) fn fts_match_expr(plan: &QueryPlan) -> String {
+    // FTS5's tokenizer drops `+` and `#`, so a symbol term matches its bare word exactly
+    // (`"c"`, not the prefix `"c"*`); the rerank then requires the full `c++` token.
     plan.terms
         .iter()
-        .map(|t| format!("\"{t}\"*"))
+        .map(|t| match symbol_core(t) {
+            Some(core) => format!("\"{core}\""),
+            None => format!("\"{t}\"*"),
+        })
         .chain(plan.expansions.iter().map(|e| format!("\"{e}\"")))
         .collect::<Vec<_>>()
         .join(" OR ")
@@ -105,6 +153,8 @@ pub(crate) struct Candidate {
 
 struct DocFeatures {
     tf: HashMap<String, f64>,
+    /// Query stems found only past the scanned prefix of a long body.
+    tail_only: HashSet<String>,
     head_tokens: HashSet<String>,
     body_tokens: HashSet<String>,
     head_text: String,
@@ -112,7 +162,9 @@ struct DocFeatures {
 
 const BODY_SCAN_CHARS: usize = 6_000;
 
-fn features(c: &Candidate) -> DocFeatures {
+/// `query_stems` are the stems the query looks for. Past the scanned prefix of a long body only
+/// those are counted, so a rare term deep in a transcript still counts as matched.
+fn features(c: &Candidate, query_stems: &HashSet<String>) -> DocFeatures {
     let h = &c.hit;
     let mut tf: HashMap<String, f64> = HashMap::new();
     let mut head_tokens = HashSet::new();
@@ -124,6 +176,9 @@ fn features(c: &Candidate) -> DocFeatures {
         let toks = tokenize(text);
         for tok in &toks {
             *tf.entry(stem(tok)).or_insert(0.0) += weight;
+            if let Some(core) = symbol_core(tok) {
+                *tf.entry(core.to_string()).or_insert(0.0) += weight;
+            }
         }
         for pair in toks.windows(2) {
             head_tokens.insert(format!("{}{}", pair[0], pair[1]));
@@ -152,15 +207,72 @@ fn features(c: &Candidate) -> DocFeatures {
     let mut body_tokens = HashSet::new();
     for tok in tokenize(&c.body[..body_end]) {
         *tf.entry(stem(&tok)).or_insert(0.0) += 1.0;
+        if let Some(core) = symbol_core(&tok) {
+            *tf.entry(core.to_string()).or_insert(0.0) += 1.0;
+        }
         body_tokens.insert(tok);
+    }
+    let mut tail_only = HashSet::new();
+    let tail = &c.body[body_end..];
+    if !tail.is_empty() && !query_stems.is_empty() {
+        let longest = query_stems
+            .iter()
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(0);
+        for tok in tokenize(tail) {
+            if tok.chars().count() > longest + 4 {
+                continue;
+            }
+            let found = [Some(stem(&tok)), symbol_core(&tok).map(str::to_string)]
+                .into_iter()
+                .flatten()
+                .filter(|s| query_stems.contains(s));
+            for s in found {
+                let slot = tf.entry(s.clone()).or_insert(0.0);
+                if *slot == 0.0 {
+                    tail_only.insert(s);
+                }
+                *slot += 1.0;
+            }
+        }
     }
 
     DocFeatures {
         tf,
+        tail_only,
         head_tokens,
         body_tokens,
         head_text: head_words.join(" "),
     }
+}
+
+/// Symbol terms (`tla+`, `c++`, `c#`) name one specific thing. When some lexical match contains
+/// every symbol term of the query, returns the ids of those matches so the fused ranking can put
+/// them ahead of captures that only sound similar.
+pub(crate) fn symbol_anchored<'a>(
+    plan: &QueryPlan,
+    lexical: impl IntoIterator<Item = &'a Candidate>,
+) -> Option<HashSet<String>> {
+    let symbols: Vec<String> = plan
+        .terms
+        .iter()
+        .filter(|t| symbol_core(t).is_some())
+        .map(|t| stem(t))
+        .collect();
+    if symbols.is_empty() {
+        return None;
+    }
+    let wanted: HashSet<String> = symbols.iter().cloned().collect();
+    let anchored: HashSet<String> = lexical
+        .into_iter()
+        .filter(|c| {
+            let f = features(c, &wanted);
+            symbols.iter().all(|s| f.tf.contains_key(s))
+        })
+        .map(|c| c.hit.id.clone())
+        .collect();
+    (!anchored.is_empty()).then_some(anchored)
 }
 
 fn fill_trigrams(word: &str, out: &mut Vec<[char; 3]>) {
@@ -246,7 +358,16 @@ pub(crate) fn rerank(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let feats: Vec<DocFeatures> = candidates.iter().map(features).collect();
+    let query_stems: HashSet<String> = plan
+        .terms
+        .iter()
+        .chain(&plan.expansions)
+        .map(|t| stem(t))
+        .collect();
+    let feats: Vec<DocFeatures> = candidates
+        .iter()
+        .map(|c| features(c, &query_stems))
+        .collect();
 
     let n = feats.len() as f64;
     let mut df: HashMap<String, usize> = HashMap::new();
@@ -367,9 +488,11 @@ pub(crate) fn rerank(
                         .any(|t| t.eq_ignore_ascii_case(tag))
             })
             && !plan.expansions.iter().any(|e| f.head_tokens.contains(e))
+            // Words deep in a long transcript improve the rank of a capture that already matches,
+            // but do not make an incidental match on their own.
             && term_stems
                 .iter()
-                .filter(|(s, _)| f.tf.contains_key(s))
+                .filter(|(s, _)| f.tf.contains_key(s) && !f.tail_only.contains(s))
                 .count()
                 < 2
             && fuzzy * (fuzzy_terms.len() as f64) < 1.4
@@ -449,7 +572,19 @@ pub(crate) fn admit_semantic(
     admitted
 }
 
-pub(crate) fn rrf_fuse(lexical: &[String], semantic: &[(String, f32)]) -> Vec<(String, f64)> {
+/// Weighted reciprocal-rank fusion.
+///
+/// Plain RRF only sees ranks, so with k = 60 any semantic agreement outweighs the gap between
+/// lexical ranks 1 and 2, and a capture that barely clears the semantic floor could jump over one
+/// that matched every rare query term. Each list's contribution is therefore scaled by how strong
+/// the evidence is: lexical by its score relative to the best lexical hit, semantic by how far the
+/// similarity sits above the floor (full weight at `floor + 2 * margin`).
+pub(crate) fn rrf_fuse(
+    lexical: &[(String, f64)],
+    semantic: &[(String, f32)],
+    floor: f32,
+    margin: f32,
+) -> Vec<(String, f64)> {
     let mut order: Vec<String> = Vec::new();
     let mut scores: HashMap<String, f64> = HashMap::new();
     let mut add = |id: &String, contribution: f64| {
@@ -459,11 +594,29 @@ pub(crate) fn rrf_fuse(lexical: &[String], semantic: &[(String, f32)]) -> Vec<(S
         });
         *slot += contribution;
     };
-    for (rank, id) in lexical.iter().enumerate() {
-        add(id, RRF_LEXICAL_WEIGHT / (RRF_K + (rank + 1) as f64));
+    let top_lexical = lexical
+        .iter()
+        .map(|(_, s)| *s)
+        .filter(|s| s.is_finite())
+        .fold(0.0_f64, f64::max);
+    for (rank, (id, score)) in lexical.iter().enumerate() {
+        let strength = if top_lexical > 0.0 {
+            (score / top_lexical).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        add(
+            id,
+            RRF_LEXICAL_WEIGHT * strength / (RRF_K + (rank + 1) as f64),
+        );
     }
-    for (rank, (id, _)) in semantic.iter().enumerate() {
-        add(id, RRF_SEMANTIC_WEIGHT / (RRF_K + (rank + 1) as f64));
+    let span = f64::from(margin.max(1e-3)) * 2.0;
+    for (rank, (id, sim)) in semantic.iter().enumerate() {
+        let strength = (f64::from(sim - floor) / span).clamp(0.0, 1.0);
+        add(
+            id,
+            RRF_SEMANTIC_WEIGHT * strength / (RRF_K + (rank + 1) as f64),
+        );
     }
     let mut fused: Vec<(String, f64)> = order
         .into_iter()
@@ -543,17 +696,60 @@ mod tests {
         assert_eq!(admit_semantic(&pool, &HashSet::new(), 0.83, 0.045).len(), 1);
     }
 
+    fn lex(pairs: &[(&str, f64)]) -> Vec<(String, f64)> {
+        pairs.iter().map(|(id, s)| (id.to_string(), *s)).collect()
+    }
+
     #[test]
     fn rrf_rewards_agreement_and_keeps_strong_lexical_first() {
-        let lexical: Vec<String> = vec!["lex-only".into(), "both".into()];
-        let semantic = sims(&[("sem-only", 0.9), ("both", 0.88)]);
-        let fused = rrf_fuse(&lexical, &semantic);
+        let lexical = lex(&[("lex-only", 0.8), ("both", 0.78)]);
+        let semantic = sims(&[("sem-only", 0.95), ("both", 0.93)]);
+        let fused = rrf_fuse(&lexical, &semantic, 0.83, 0.045);
         assert_eq!(ids(&fused), vec!["both", "lex-only", "sem-only"]);
 
-        let fused = rrf_fuse(&["lex".to_string()], &sims(&[("sem", 0.99)]));
+        let fused = rrf_fuse(&lex(&[("lex", 0.9)]), &sims(&[("sem", 0.99)]), 0.83, 0.045);
         assert_eq!(ids(&fused), vec!["lex", "sem"]);
-        let fused = rrf_fuse(&[], &sims(&[("x", 0.9), ("y", 0.85)]));
+        let fused = rrf_fuse(&[], &sims(&[("x", 0.9), ("y", 0.85)]), 0.83, 0.045);
         assert_eq!(ids(&fused), vec!["x", "y"]);
+    }
+
+    /// The "formal verfication TLA+ agents" case: the answer leads the lexical list, and a note
+    /// that only shares the word "agents" sits just above the semantic floor. Unweighted RRF let
+    /// that agreement jump the note over the answer.
+    #[test]
+    fn rrf_ignores_semantic_agreement_at_the_floor() {
+        let lexical = lex(&[("talk", 0.67), ("agency-plan", 0.63)]);
+        let semantic = sims(&[("rust-article", 0.843), ("agency-plan", 0.832)]);
+        let fused = rrf_fuse(&lexical, &semantic, 0.83, 0.045);
+        assert_eq!(ids(&fused)[0], "talk");
+        // A clear semantic match still lifts a weaker lexical hit.
+        let semantic = sims(&[("agency-plan", 0.93)]);
+        let fused = rrf_fuse(&lexical, &semantic, 0.83, 0.045);
+        assert_eq!(ids(&fused)[0], "agency-plan");
+    }
+
+    #[test]
+    fn symbol_words_stay_whole() {
+        assert_eq!(
+            tokenize("Formal verfication: TLA+ agents, C++ and C# (F#)."),
+            vec![
+                "formal",
+                "verfication",
+                "tla+",
+                "agents",
+                "c++",
+                "and",
+                "c#",
+                "f#"
+            ]
+        );
+        assert_eq!(
+            tokenize("a+b 10+ #rust x++y"),
+            vec!["a", "b", "10", "rust", "x", "y"]
+        );
+        let plan = plan_query("C++ move semantics");
+        assert_eq!(plan.terms, vec!["c++", "move", "semantics"]);
+        assert!(fts_match_expr(&plan).starts_with("\"c\" OR "));
     }
 
     #[test]

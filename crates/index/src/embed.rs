@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const APPLE_MODEL_ID: &str = "apple-nl-contextual-en-v1";
+/// Library-relative similarity an automatic link needs when a model sets no value of its own.
+pub const DEFAULT_LINK_THRESHOLD: f32 = 0.30;
 
 /// Text sent to an embedder is cut to this many characters (well inside BERT's 512 tokens).
 const EMBED_INPUT_MAX_CHARS: usize = 2_000;
@@ -29,6 +31,11 @@ pub trait Embedder: Send + Sync {
     /// In pools of 3+ embedded captures, a pure-semantic hit must also be within this much of
     /// the best similarity, so a vague query does not return every mediocre capture.
     fn semantic_margin(&self) -> f32;
+    /// Minimum library-relative similarity (see [`crate::similarity::CenteredLibrary`]) for an
+    /// automatic link between two captures. `decisions.link_threshold` overrides it.
+    fn link_threshold(&self) -> f32 {
+        DEFAULT_LINK_THRESHOLD
+    }
     /// L2-normalized embedding of `text`. Fails on empty input.
     async fn embed(&self, text: &str) -> Result<Vec<f32>>;
 }
@@ -263,6 +270,11 @@ mod apple {
         fn semantic_margin(&self) -> f32 {
             0.045
         }
+        /// Measured on the 125-capture retrieval corpus after centering: pairs in the same group
+        /// have a median of 0.43, pairs from different spaces a 90th percentile of 0.22.
+        fn link_threshold(&self) -> f32 {
+            0.30
+        }
         async fn embed(&self, text: &str) -> Result<Vec<f32>> {
             let handle = self.handle.clone();
             let dim = self.dim;
@@ -322,6 +334,11 @@ impl Embedder for OpenAiCompatEmbedder {
     }
     fn semantic_margin(&self) -> f32 {
         0.12
+    }
+    /// Centering removes most of the difference between embedding models, so this starts from
+    /// the value measured for Apple's model.
+    fn link_threshold(&self) -> f32 {
+        0.30
     }
     async fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let text = truncate_chars(text.trim(), EMBED_INPUT_MAX_CHARS);
@@ -441,9 +458,29 @@ impl SemanticEngine {
         }
     }
 
+    /// Raw-cosine floor for grouping, which still compares uncentered vectors.
     pub fn auto_link_floor(&self) -> f32 {
         let floor = self.embedder.semantic_floor();
         floor + (1.0 - floor) * 0.25
+    }
+
+    /// Minimum library-relative similarity for an automatic link: the user's
+    /// `decisions.link_threshold` when set, else the model's own default.
+    pub fn link_threshold(&self, user_override: Option<f32>) -> f32 {
+        user_override
+            .filter(|t| t.is_finite())
+            .map(|t| t.clamp(0.0, 1.0))
+            .unwrap_or_else(|| self.embedder.link_threshold())
+    }
+
+    /// Minimum library-relative similarity for `brain_related` to show an unlinked capture.
+    pub fn related_floor(&self) -> f32 {
+        self.embedder.link_threshold() * 0.5
+    }
+
+    /// Minimum library-relative similarity for two facts to be reported as covering the same thing.
+    pub fn overlap_threshold(&self) -> f32 {
+        (self.embedder.link_threshold() + 0.25).min(0.95)
     }
 
     pub async fn query_vector(&self, query: &str) -> Result<Arc<[f32]>> {

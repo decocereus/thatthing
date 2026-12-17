@@ -13,7 +13,8 @@ use engram_core::{ConfigFileLock, SecretStore, VaultPaths, load_or_init_config, 
 use engram_crypto::VaultKey;
 use engram_index::{
     DecisionEngine, ENRICHMENT_PENDING, LocalDecisionsEngine, PatchError, SemanticEngine,
-    SpaceError, VaultStore, build_decision_engine,
+    SpaceError, VaultStore, build_decision_engine, needs_enrichment_sweep, relink_automatic,
+    relink_is_current, titles,
 };
 use engram_protocol::{
     ApiErrorBody, CaptureItem, DaemonEvent, DaemonEventKind, VideoModelDownloadState,
@@ -29,6 +30,12 @@ pub(crate) const MAX_BACKGROUND_DECISIONS: usize = 4;
 pub(crate) const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_millis(1_500);
 pub(crate) const CAPTURE_BODY_LIMIT: usize = 56 * 1024 * 1024;
 pub(crate) const EVENT_BUFFER: usize = 128;
+/// Saved links that were never read are re-read at most this many per daemon start ...
+pub(crate) const SWEEP_MAX_PER_START: usize = 50;
+/// ... one at a time, this far apart.
+pub(crate) const SWEEP_PAUSE: Duration = Duration::from_secs(3);
+/// How long an agent harness gets to suggest a note title before the local fallback is used.
+pub(crate) const SHORT_TITLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 pub struct EventBus {
@@ -363,7 +370,44 @@ impl DaemonState {
                 ),
                 Err(e) => tracing::warn!("embedding backfill stopped: {e:#}"),
             }
+            state.relink_if_rule_changed(&engine).await;
         });
+    }
+
+    /// Recomputes automatic links once per link-rule version, model and threshold
+    /// ([`relink_automatic`]). Links made by the user or an agent are never touched.
+    async fn relink_if_rule_changed(&self, engine: &SemanticEngine) {
+        let user_min = self
+            .store
+            .load_config()
+            .ok()
+            .and_then(|c| c.decisions.link_threshold);
+        let min_similarity = engine.link_threshold(user_min);
+        let model = engine.model_id().to_string();
+        if relink_is_current(self.store.paths(), &model, min_similarity) {
+            return;
+        }
+        let store = self.store.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            relink_automatic(store.paths(), store.pool(), &model, min_similarity)
+        })
+        .await;
+        match result {
+            Ok(Ok((report, changed))) => {
+                tracing::info!(
+                    "recomputed automatic links: {} added, {} removed, {} rescored across {} capture(s)",
+                    report.added,
+                    report.removed,
+                    report.reweighted,
+                    report.captures
+                );
+                for id in changed {
+                    self.emit(DaemonEventKind::CaptureUpdated, Some(id));
+                }
+            }
+            Ok(Err(e)) => tracing::warn!("recomputing automatic links failed: {e:#}"),
+            Err(e) => tracing::warn!("recomputing automatic links panicked: {e}"),
+        }
     }
 
     pub fn queue_embedding(&self, id: String) {
@@ -383,11 +427,16 @@ impl DaemonState {
     pub(crate) async fn auto_link(&self, engine: &SemanticEngine, id: String) {
         let store = self.store.clone();
         let model = engine.model_id().to_string();
-        let floor = engine.auto_link_floor();
+        let user_min = store
+            .load_config()
+            .ok()
+            .and_then(|c| c.decisions.link_threshold);
+        let min_similarity = engine.link_threshold(user_min);
         let target = id.clone();
-        let result =
-            tokio::task::spawn_blocking(move || store.apply_auto_links(&target, &model, floor))
-                .await;
+        let result = tokio::task::spawn_blocking(move || {
+            store.apply_auto_links(&target, &model, min_similarity)
+        })
+        .await;
         match result {
             Ok(Ok(Some(item))) => {
                 tracing::debug!(
@@ -413,51 +462,158 @@ impl DaemonState {
     }
 
     pub fn spawn_enrichment(&self, id: String) {
-        let slots = self.enrich_slots.clone();
         let state = self.clone();
-        tokio::spawn(async move {
-            let Ok(_slot) = slots.acquire_owned().await else {
-                return;
-            };
-            let result = match state.store.load_config() {
-                Ok(cfg) => match state.store.read_capture(&id) {
-                    Ok(Some(item))
-                        if item.frontmatter.status == "archived"
-                            || item.frontmatter.enrichment_status.as_deref()
-                                != Some(ENRICHMENT_PENDING) =>
-                    {
-                        tracing::debug!(
-                            "skipping queued enrichment of {id} (status={}, enrichment={:?})",
-                            item.frontmatter.status,
-                            item.frontmatter.enrichment_status
-                        );
-                        return;
-                    }
-                    Ok(None) => return,
-                    Ok(Some(_)) => state.store.enrich_capture(&cfg, &id).await,
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
-            match result {
-                Ok(Some(item)) => {
+        tokio::spawn(async move { state.run_enrichment(id, true).await });
+    }
+
+    /// Reads the capture's page. With `only_pending`, a capture that is no longer
+    /// `enrichment_status = pending` (already read, or archived) is skipped.
+    pub(crate) async fn run_enrichment(&self, id: String, only_pending: bool) {
+        let Ok(_slot) = self.enrich_slots.clone().acquire_owned().await else {
+            return;
+        };
+        let state = self;
+        let result = match state.store.load_config() {
+            Ok(cfg) => match state.store.read_capture(&id) {
+                Ok(Some(item))
+                    if item.frontmatter.status == "archived"
+                        || (only_pending
+                            && item.frontmatter.enrichment_status.as_deref()
+                                != Some(ENRICHMENT_PENDING)) =>
+                {
                     tracing::debug!(
-                        "background enrichment of {id}: {:?}",
+                        "skipping queued enrichment of {id} (status={}, enrichment={:?})",
+                        item.frontmatter.status,
                         item.frontmatter.enrichment_status
                     );
+                    return;
+                }
+                Ok(None) => return,
+                Ok(Some(_)) => state.store.enrich_capture(&cfg, &id).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(Some(item)) => {
+                tracing::debug!(
+                    "background enrichment of {id}: {:?}",
+                    item.frontmatter.enrichment_status
+                );
+                state.emit(
+                    DaemonEventKind::CaptureEnriched,
+                    Some(item.frontmatter.id.clone()),
+                );
+                state.spawn_decisions(item.frontmatter.id);
+            }
+            Ok(None) => tracing::debug!("capture {id} was deleted before enrichment finished"),
+            Err(e) => tracing::warn!("background enrichment of {id} failed: {e:#}"),
+        }
+    }
+
+    /// Resumes reads that were pending when the daemon stopped, and queues saved links that were
+    /// never read at all ([`needs_enrichment_sweep`]). The never-read ones go one at a time with
+    /// a pause in between, at most [`SWEEP_MAX_PER_START`] per start, so a large old library does
+    /// not flood the network or slow requests.
+    pub fn resume_enrichment(&self, items: Vec<CaptureItem>) {
+        let mut unprocessed = Vec::new();
+        for item in items {
+            if item.frontmatter.status == "archived" {
+                continue;
+            }
+            if item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING) {
+                self.spawn_enrichment(item.frontmatter.id);
+            } else if needs_enrichment_sweep(&item) {
+                unprocessed.push(item.frontmatter.id);
+            }
+        }
+        if unprocessed.is_empty() {
+            return;
+        }
+        unprocessed.truncate(SWEEP_MAX_PER_START);
+        tracing::info!(
+            "queued {} saved link(s) that were never read",
+            unprocessed.len()
+        );
+        let state = self.clone();
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            for id in unprocessed {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(SWEEP_PAUSE) => {}
+                }
+                // The capture may have changed since startup; check again before reading it.
+                match state.store.read_capture(&id) {
+                    Ok(Some(item)) if needs_enrichment_sweep(&item) => {
+                        state.run_enrichment(id, false).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Gives a note saved without a title a few-word one ([`engram_index::titles`]): from an
+    /// installed agent harness when one is ready, else from the note's first sentence. Runs in the
+    /// background; a title the user sets meanwhile is kept.
+    pub fn spawn_short_title(&self, id: String) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let Ok(Some(item)) = state.store.read_capture(&id) else {
+                return;
+            };
+            if !titles::needs_short_title(&item) {
+                return;
+            }
+            let Some(text) = titles::short_title_source(&item) else {
+                return;
+            };
+            let mut title = None;
+            if let Some(harness) = crate::auto_group::naming_harness(&state, None).await {
+                let prompt = titles::short_title_prompt(&text);
+                match tokio::time::timeout(
+                    SHORT_TITLE_TIMEOUT,
+                    state
+                        .agent_bridge
+                        .generate_short_text(&prompt, Some(&harness)),
+                )
+                .await
+                {
+                    Ok(Ok(raw)) => title = titles::clean_generated_title(&raw),
+                    Ok(Err(e)) => tracing::debug!("{harness} could not title {id}: {e:#}"),
+                    Err(_) => tracing::debug!("{harness} took too long to title {id}"),
+                }
+            }
+            let Some(title) = title.or_else(|| titles::short_title_fallback(&text)) else {
+                return;
+            };
+            let expected = item.frontmatter.title.clone();
+            let store = state.store.clone();
+            let target = id.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                store.write(|idx| {
+                    titles::set_generated_title(store.paths(), idx, &target, &expected, &title)
+                })
+            })
+            .await;
+            match saved {
+                Ok(Ok(Some(item))) => {
                     state.emit(
-                        DaemonEventKind::CaptureEnriched,
+                        DaemonEventKind::CaptureUpdated,
                         Some(item.frontmatter.id.clone()),
                     );
-                    state.spawn_decisions(item.frontmatter.id);
+                    state.queue_embedding(item.frontmatter.id);
                 }
-                Ok(None) => tracing::debug!("capture {id} was deleted before enrichment finished"),
-                Err(e) => tracing::warn!("background enrichment of {id} failed: {e:#}"),
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => tracing::debug!("could not save a short title for {id}: {e:#}"),
+                Err(e) => tracing::debug!("short title for {id} panicked: {e}"),
             }
         });
     }
 
     pub fn spawn_decisions(&self, id: String) {
+        self.spawn_short_title(id.clone());
         let state = self.clone();
         tokio::spawn(async move {
             let Ok(_slot) = state.decision_slots.clone().acquire_owned().await else {
@@ -505,7 +661,7 @@ impl DaemonState {
         }
         let neighbors = semantic
             .as_ref()
-            .map(|e| (e.model_id(), e.auto_link_floor()));
+            .map(|e| (e.model_id(), e.link_threshold(cfg.decisions.link_threshold)));
         let engine = self.decisions();
         self.store
             .analyze_capture(&cfg, engine.as_ref(), neighbors, id)

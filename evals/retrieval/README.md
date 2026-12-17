@@ -4,16 +4,16 @@ Labeled queries against a fixed corpus, scored on the real `BrainIndex` search p
 
 ## Files
 
-- `corpus.json` holds 125 captures across 14 spaces and all six capture types. They include deliberate near-duplicates: J-cut vs jump cut vs match cut, video retention vs SaaS churn, dialogue LUFS vs mastering LUFS, Rust vs Swift cancellation, FTS5 vs WAL, CRDT vs E2EE sync, prompt vs semantic caching, cold brew vs V60, and others.
-- `queries.json` holds 255 queries in 7 classes:
+- `corpus.json` holds 129 captures across 14 spaces and all six capture types. They include deliberate near-duplicates: J-cut vs jump cut vs match cut, video retention vs SaaS churn, dialogue LUFS vs mastering LUFS, Rust vs Swift cancellation, FTS5 vs WAL, CRDT vs E2EE sync, prompt vs semantic caching, cold brew vs V60, C++ vs C#, and a long talk transcript that mentions TLA+ only after its first 6,000 characters next to a short note that shares the word "agents".
+- `queries.json` holds 259 queries in 7 classes:
 
   | class        |   n | what it checks                                                               |
   | ------------ | --: | ---------------------------------------------------------------------------- |
   | `exact`      |  44 | keywords from the title, tags or intent                                      |
   | `paraphrase` |  48 | same meaning, little keyword overlap (lexical search is expected to be weak) |
   | `intent`     |  42 | recall by the reason the capture was saved                                   |
-  | `typo`       |  37 | misspelled or run-together keywords                                          |
-  | `confusing`  |  40 | a labeled near-duplicate (`negatives`) must not outrank the answer           |
+  | `typo`       |  39 | misspelled or run-together keywords                                          |
+  | `confusing`  |  42 | a labeled near-duplicate (`negatives`) must not outrank the answer           |
   | `no_match`   |  32 | nothing answers it, so any hit counts as a false positive                    |
   | `filtered`   |  12 | space or type filter, so every hit must respect it                           |
 

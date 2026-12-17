@@ -1,8 +1,10 @@
 use crate::embed::{EmbeddingFields, embedding_hash, embedding_text};
 use crate::hybrid::{
     Candidate, QueryPlan, admit_semantic, fts_match_expr, plan_query, rerank, rrf_fuse,
+    symbol_anchored,
 };
 use crate::passage::locate_passage;
+use crate::similarity::CenteredLibrary;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -217,6 +219,25 @@ fn link_from_row(
     }
 }
 
+pub(crate) fn auto_capture_link(
+    target: String,
+    similarity: f32,
+    target_space: &str,
+    own_space: &str,
+) -> CaptureLink {
+    CaptureLink {
+        target,
+        target_kind: LinkTargetKind::Capture,
+        reason: Some(if target_space != own_space {
+            format!("similar idea in {target_space}")
+        } else {
+            "similar capture".to_string()
+        }),
+        source: LinkSource::Auto,
+        weight: similarity.clamp(0.0, 1.0),
+    }
+}
+
 fn related_order(a: &RelatedHit, b: &RelatedHit) -> std::cmp::Ordering {
     let key = |r: &RelatedHit| {
         (
@@ -251,6 +272,9 @@ const FALLBACK_SCAN_THRESHOLD: usize = 40;
 const FALLBACK_SCAN_ROWS: usize = 1_500;
 const SNIPPET_CHARS: usize = 180;
 const FUSED_RECENCY_WEIGHT: f64 = 2e-5;
+/// A query that names `tla+`, `c++` or `c#` wants that thing. Fused results without it rank below
+/// the ones that have it.
+const SYMBOL_MISS_FACTOR: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SemanticQuery<'a> {
@@ -1411,44 +1435,46 @@ impl BrainIndex {
         Ok(out)
     }
 
-    pub(crate) fn current_embedding(
-        &self,
-        capture_id: &str,
-        model: &str,
-    ) -> Result<Option<Vec<f32>>> {
-        let row: Option<(i64, Vec<u8>)> = self
-            .conn
-            .query_row(
-                "SELECT e.dim, e.embedding FROM capture_embeddings e JOIN captures c ON c.id = e.capture_id
-                 WHERE e.capture_id = ?1 AND e.model = ?2 AND e.content_hash = c.embed_hash",
-                params![capture_id, model],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        Ok(row.and_then(|(dim, blob)| blob_to_vector(&blob, dim.max(0) as usize)))
+    /// Every current, non-archived embedding of `model`, mean-centered against the library.
+    /// See [`CenteredLibrary`] for why raw cosines are not compared directly.
+    pub fn centered_library(&self, model: &str) -> Result<CenteredLibrary> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.capture_id, e.dim, e.embedding FROM capture_embeddings e
+             JOIN captures c ON c.id = e.capture_id
+             WHERE e.model = ?1 AND e.content_hash = c.embed_hash AND c.status != 'archived'",
+        )?;
+        let rows = stmt.query_map(params![model], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (id, dim, blob) = row?;
+            if let Some(v) = blob_to_vector(&blob, dim.max(0) as usize) {
+                entries.push((id, v));
+            }
+        }
+        Ok(CenteredLibrary::build(model, entries))
     }
 
-    fn neighbors(&self, capture_id: &str, model: &str) -> Result<Vec<(String, f32)>> {
-        let Some(vector) = self.current_embedding(capture_id, model)? else {
-            return Ok(Vec::new());
-        };
-        let sq = SemanticQuery {
-            model,
-            vector: &vector,
-            floor: 0.0,
-            margin: 0.0,
-        };
-        let mut scores: Vec<(String, f32)> = self
-            .semantic_scores(&sq, &CaptureFilter::default())?
-            .into_iter()
-            .filter(|(id, _)| id != capture_id)
-            .collect();
-        scores.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        Ok(scores)
+    /// Explicit links plus semantic neighbours whose library-relative similarity is at least
+    /// `floor` and above the library's 75th percentile.
+    /// Every capture-to-capture link as `(source, target, made automatically)`.
+    pub(crate) fn capture_link_pairs(&self) -> Result<Vec<(String, String, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id, target_id, link_source = 'auto' FROM capture_links
+             WHERE target_kind = 'capture' AND source_id != target_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn spaces_of(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        self.spaces_by_ids(&refs)
     }
 
     pub fn related_captures(
@@ -1467,14 +1493,14 @@ impl BrainIndex {
             }
         }
         if let Some(model) = model {
+            let library = self.centered_library(model)?;
+            let bar = library.threshold(floor, crate::similarity::RELATED_PERCENTILE);
             let mut semantic_only = 0;
-            for (id, sim) in self.neighbors(capture_id, model)? {
-                if sim.is_nan() || sim < floor {
-                    break;
-                }
+            for (id, sim) in library.neighbors(capture_id) {
+                let strong = !sim.is_nan() && sim >= bar;
                 if let Some(entry) = by_id.get_mut(&id) {
                     entry.0 = Some(sim);
-                } else if semantic_only < limit * 2 {
+                } else if strong && semantic_only < limit * 2 {
                     by_id.insert(id, (Some(sim), None));
                     semantic_only += 1;
                 }
@@ -1503,11 +1529,14 @@ impl BrainIndex {
         Ok(out)
     }
 
+    /// Automatic links for `capture_id` that it does not already have, best first. See
+    /// [`CenteredLibrary::link_targets`] for the rule; `min_similarity` is the model's (or the
+    /// user's) minimum library-relative similarity.
     pub fn auto_link_candidates(
         &self,
         capture_id: &str,
         model: &str,
-        floor: f32,
+        min_similarity: f32,
         max_links: usize,
     ) -> Result<Vec<CaptureLink>> {
         if max_links == 0 {
@@ -1530,60 +1559,20 @@ impl BrainIndex {
             .filter(|l| l.target_kind == LinkTargetKind::Capture)
             .map(|l| l.target)
             .collect();
-        let neighbors: Vec<(String, f32)> = self
-            .neighbors(capture_id, model)?
+        let library = self.centered_library(model)?;
+        let targets: Vec<(String, f32)> = library
+            .link_targets(capture_id, min_similarity)
             .into_iter()
-            .take_while(|(_, sim)| *sim >= floor)
             .filter(|(id, _)| !linked.contains(id))
+            .take(max_links)
             .collect();
-        let ids: Vec<&str> = neighbors.iter().map(|(id, _)| id.as_str()).collect();
+        let ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
         let spaces = self.spaces_by_ids(&ids)?;
-
-        let strong = floor + 0.03;
-        let mut cross: Vec<(String, f32, String)> = Vec::new();
-        let mut same: Vec<(String, f32, String)> = Vec::new();
-        for (id, sim) in neighbors {
-            let Some(other_space) = spaces.get(&id) else {
-                continue;
-            };
-            if *other_space != space {
-                if sim >= strong {
-                    cross.push((id, sim, other_space.clone()));
-                }
-            } else {
-                same.push((id, sim, other_space.clone()));
-            }
-        }
-        let cross_slots = max_links.div_ceil(2).min(cross.len());
-        let same_slots = (max_links - cross_slots).min(same.len());
-        let cross_slots = (max_links - same_slots).min(cross.len());
-        let mut picked: Vec<(String, f32, String, bool)> = cross
+        Ok(targets
             .into_iter()
-            .take(cross_slots)
-            .map(|(id, sim, sp)| (id, sim, sp, true))
-            .chain(
-                same.into_iter()
-                    .take(same_slots)
-                    .map(|(id, sim, sp)| (id, sim, sp, false)),
-            )
-            .collect();
-        picked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        Ok(picked
-            .into_iter()
-            .map(|(id, sim, other_space, is_cross)| CaptureLink {
-                target: id,
-                target_kind: LinkTargetKind::Capture,
-                reason: Some(if is_cross {
-                    format!("similar idea in {other_space}")
-                } else {
-                    "similar capture".to_string()
-                }),
-                source: LinkSource::Auto,
-                weight: sim.clamp(0.0, 1.0),
+            .filter_map(|(id, sim)| {
+                let other_space = spaces.get(&id)?;
+                Some(auto_capture_link(id.clone(), sim, other_space, &space))
             })
             .collect())
     }
@@ -1654,17 +1643,19 @@ impl BrainIndex {
         Ok(n as usize)
     }
 
+    /// Captures `capture_id` qualifies to link to (see [`CenteredLibrary::link_targets`]), with
+    /// their library-relative similarity, best first.
     pub fn nearest_neighbors(
         &self,
         capture_id: &str,
         model: &str,
-        floor: f32,
+        min_similarity: f32,
         limit: usize,
     ) -> Result<Vec<(SearchHit, f32)>> {
         let neighbors: Vec<(String, f32)> = self
-            .neighbors(capture_id, model)?
+            .centered_library(model)?
+            .link_targets(capture_id, min_similarity)
             .into_iter()
-            .take_while(|(_, sim)| *sim >= floor)
             .take(limit)
             .collect();
         let ids: Vec<&str> = neighbors.iter().map(|(id, _)| id.as_str()).collect();
@@ -1853,7 +1844,10 @@ impl BrainIndex {
         let lexical = self.lexical_ranked(&plan, filter)?;
 
         let ranked = match semantic.filter(|sq| !sq.vector.is_empty()) {
-            Some(sq) => self.fuse_semantic(lexical, &sq, filter, limit)?,
+            Some(sq) => {
+                let anchored = symbol_anchored(&plan, lexical.iter().map(|(_, c)| c));
+                self.fuse_semantic(lexical, &sq, filter, limit, anchored.as_ref())?
+            }
             None => lexical,
         };
         if !ranked.is_empty() {
@@ -1876,17 +1870,22 @@ impl BrainIndex {
         sq: &SemanticQuery<'_>,
         filter: &CaptureFilter,
         limit: usize,
+        anchored: Option<&HashSet<String>>,
     ) -> Result<Vec<(f64, Candidate)>> {
-        let lexical_ids: Vec<String> = lexical.iter().map(|(_, c)| c.hit.id.clone()).collect();
+        let lexical_ranked: Vec<(String, f64)> = lexical
+            .iter()
+            .map(|(score, c)| (c.hit.id.clone(), *score))
+            .collect();
         let sims = self.semantic_scores(sq, filter)?;
         let admitted = {
-            let lexical_set: HashSet<&str> = lexical_ids.iter().map(String::as_str).collect();
+            let lexical_set: HashSet<&str> =
+                lexical_ranked.iter().map(|(id, _)| id.as_str()).collect();
             admit_semantic(&sims, &lexical_set, sq.floor, sq.margin)
         };
         if admitted.is_empty() {
             return Ok(lexical);
         }
-        let mut fused = rrf_fuse(&lexical_ids, &admitted);
+        let mut fused = rrf_fuse(&lexical_ranked, &admitted, sq.floor, sq.margin);
         fused.truncate((limit * 3).max(200));
 
         let mut pool: HashMap<String, Candidate> = lexical
@@ -1908,6 +1907,9 @@ impl BrainIndex {
             .filter_map(|(id, rrf)| {
                 let c = pool.remove(&id)?;
                 let mut score = if c.hit.pinned { rrf * 1.15 } else { rrf };
+                if anchored.is_some_and(|ids| !ids.contains(&id)) {
+                    score *= SYMBOL_MISS_FACTOR;
+                }
                 let age_days = (now - c.hit.captured_at).num_seconds().max(0) as f64 / 86_400.0;
                 score += FUSED_RECENCY_WEIGHT * (-age_days / 60.0).exp();
                 Some((score, c))
@@ -2872,6 +2874,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn symbol_terms_outrank_semantic_lookalikes() {
+        let (_tmp, paths) = vault();
+        let spec = cap(
+            &paths,
+            "Specs for agents",
+            "watch later",
+            "write the design down first, then check it in TLA+ before the agent codes",
+            "inbox",
+            &[],
+        );
+        let lookalike = cap(
+            &paths,
+            "Agent tool servers",
+            "agents",
+            "coding agents call tools over a model protocol",
+            "inbox",
+            &[],
+        );
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        idx.reindex_from_vault(&paths).unwrap();
+        for (item, v) in [(&spec, [0.2, 0.98, 0.0]), (&lookalike, [1.0, 0.0, 0.0])] {
+            let job = idx
+                .embedding_job(&item.frontmatter.id, "hand")
+                .unwrap()
+                .unwrap();
+            assert!(
+                idx.upsert_embedding(&item.frontmatter.id, "hand", &job.content_hash, &v)
+                    .unwrap()
+            );
+        }
+        let q = [1.0f32, 0.0, 0.0];
+        let search = |query: &str| -> Vec<String> {
+            let sq = SemanticQuery {
+                model: "hand",
+                vector: &q,
+                floor: 0.1,
+                margin: 0.3,
+            };
+            idx.search_hybrid(query, &CaptureFilter::default(), Some(sq))
+                .unwrap()
+                .into_iter()
+                .map(|h| h.id)
+                .collect()
+        };
+        assert_eq!(
+            search("tla+ coding agents")[0],
+            spec.frontmatter.id,
+            "the capture that names TLA+ comes first"
+        );
+        assert_eq!(
+            search("coding agents")[0],
+            lookalike.frontmatter.id,
+            "without a symbol term the semantic match still counts"
+        );
+    }
+
+    #[tokio::test]
     async fn filters_apply_to_semantic_candidates() {
         let (_tmp, paths) = vault();
         let items = concept_corpus(&paths);
@@ -3579,6 +3638,18 @@ mod tests {
         );
     }
 
+    /// Mean-pooled embeddings share one big direction, so these hand vectors do too: every pair
+    /// has a raw cosine above 0.85, and only the topic axes tell captures apart.
+    fn topical(topic: usize, other: (usize, f32), jitter: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; 10];
+        v[0] = 3.0;
+        v[1 + topic] = 1.0;
+        v[1 + other.0] += other.1;
+        v[9] = jitter;
+        crate::embed::l2_normalize(&mut v);
+        v
+    }
+
     #[test]
     fn related_captures_and_auto_link_candidates_from_vectors() {
         let (_tmp, paths) = vault();
@@ -3594,36 +3665,69 @@ mod tests {
         let z = grouped(&paths, "Jump cuts", "video-editing", None, None, vec![]);
         let w = grouped(&paths, "Sourdough", "personal", None, None, vec![]);
         let near = grouped(&paths, "Barely cross", "agency", None, None, vec![]);
+        let fillers: Vec<CaptureItem> = ["Taxes", "Running", "Lisbon", "Ceramics"]
+            .into_iter()
+            .map(|t| grouped(&paths, t, "personal", None, None, vec![]))
+            .collect();
         let idx = BrainIndex::open(&paths.index_db).unwrap();
         idx.reindex_from_vault(&paths).unwrap();
         let id = |c: &CaptureItem| c.frontmatter.id.clone();
-        hand_embed(&idx, &id(&x), &[1.0, 0.0, 0.0]);
-        hand_embed(&idx, &id(&y), &[0.98, 0.198_99, 0.0]);
-        hand_embed(&idx, &id(&z), &[0.9, 0.435_89, 0.0]);
-        hand_embed(&idx, &id(&w), &[0.0, 0.0, 1.0]);
-        hand_embed(&idx, &id(&near), &[0.51, 0.860_17, 0.0]);
+        hand_embed(&idx, &id(&x), &topical(0, (0, 0.0), 0.1));
+        hand_embed(&idx, &id(&y), &topical(0, (1, 0.3), 0.0));
+        hand_embed(&idx, &id(&z), &topical(0, (0, 0.0), -0.1));
+        hand_embed(&idx, &id(&w), &topical(2, (2, 0.0), 0.0));
+        hand_embed(&idx, &id(&near), &topical(1, (0, 0.4), 0.0));
+        for (i, f) in fillers.iter().enumerate() {
+            hand_embed(&idx, &id(f), &topical(3 + i, (3 + i, 0.0), 0.0));
+        }
+        let raw = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        assert!(raw(&topical(0, (0, 0.0), 0.1), &topical(2, (2, 0.0), 0.0)) > 0.85);
 
-        let auto = idx.auto_link_candidates(&id(&x), "hand", 0.5, 4).unwrap();
-        let targets: Vec<&str> = auto.iter().map(|l| l.target.as_str()).collect();
-        assert_eq!(targets, vec![id(&y).as_str(), id(&z).as_str()]);
+        let auto = idx.auto_link_candidates(&id(&x), "hand", 0.3, 4).unwrap();
+        let mut targets: Vec<&str> = auto.iter().map(|l| l.target.as_str()).collect();
+        targets.sort();
+        let mut expected = vec![id(&y), id(&z)];
+        expected.sort();
+        assert_eq!(
+            targets, expected,
+            "only the two captures on the same topic link"
+        );
         assert!(
             auto.iter()
                 .all(|l| l.source == LinkSource::Auto && l.target_kind == LinkTargetKind::Capture)
         );
-        assert!((auto[0].weight - 0.98).abs() < 1e-3);
-        assert_eq!(auto[0].reason.as_deref(), Some("similar idea in building"));
-        assert_eq!(auto[1].reason.as_deref(), Some("similar capture"));
+        let reason = |target: &str| {
+            auto.iter()
+                .find(|l| l.target == target)
+                .and_then(|l| l.reason.clone())
+        };
+        assert_eq!(reason(&id(&y)).as_deref(), Some("similar idea in building"));
+        assert_eq!(reason(&id(&z)).as_deref(), Some("similar capture"));
         assert_eq!(
-            idx.auto_link_candidates(&id(&x), "hand", 0.5, 1).unwrap()[0].target,
-            id(&y)
+            idx.auto_link_candidates(&id(&x), "hand", 0.3, 1)
+                .unwrap()
+                .len(),
+            1
         );
         assert!(
-            idx.auto_link_candidates(&id(&x), "other-model", 0.5, 4)
+            idx.auto_link_candidates(&id(&x), "hand", 0.99, 4)
+                .unwrap()
+                .is_empty(),
+            "the model or user minimum still applies"
+        );
+        assert!(
+            idx.auto_link_candidates(&id(&w), "hand", 0.3, 4)
+                .unwrap()
+                .is_empty(),
+            "an unrelated capture links to nothing"
+        );
+        assert!(
+            idx.auto_link_candidates(&id(&x), "other-model", 0.3, 4)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            idx.auto_link_candidates("NOPE", "hand", 0.5, 4)
+            idx.auto_link_candidates("NOPE", "hand", 0.3, 4)
                 .unwrap()
                 .is_empty()
         );
@@ -3633,21 +3737,19 @@ mod tests {
             .links
             .push(to(&id(&w), LinkTargetKind::Capture, LinkSource::User));
         idx.upsert_capture(&xi).unwrap();
-        let related = idx.related_captures(&id(&x), Some("hand"), 0.5, 8).unwrap();
+        let related = idx
+            .related_captures(&id(&x), Some("hand"), 0.15, 8)
+            .unwrap();
         let order: Vec<&str> = related.iter().map(|r| r.hit.id.as_str()).collect();
-        assert_eq!(
-            order,
-            vec![
-                id(&w).as_str(),
-                id(&y).as_str(),
-                id(&z).as_str(),
-                id(&near).as_str()
-            ]
+        assert_eq!(order[0], id(&w), "explicit links come first");
+        assert!(related[0].explicit_link.is_some());
+        assert!(order.contains(&id(&y).as_str()) && order.contains(&id(&z).as_str()));
+        assert!(
+            fillers.iter().all(|f| !order.contains(&id(f).as_str())),
+            "unrelated captures are not related just because raw cosines are high: {order:?}"
         );
-        assert!(related[0].explicit_link.is_some() && related[0].similarity.is_none());
-        assert!((related[1].similarity.unwrap() - 0.98).abs() < 1e-3);
         assert_eq!(
-            idx.related_captures(&id(&w), None, 0.5, 8).unwrap()[0]
+            idx.related_captures(&id(&w), None, 0.15, 8).unwrap()[0]
                 .hit
                 .id,
             id(&x)
@@ -3658,14 +3760,14 @@ mod tests {
             .push(to(&id(&x), LinkTargetKind::Capture, LinkSource::Agent));
         idx.upsert_capture(&yi).unwrap();
         let auto: Vec<String> = idx
-            .auto_link_candidates(&id(&x), "hand", 0.5, 4)
+            .auto_link_candidates(&id(&x), "hand", 0.3, 4)
             .unwrap()
             .into_iter()
             .map(|l| l.target)
             .collect();
         assert_eq!(auto, vec![id(&z)]);
 
-        let explicit = idx.related_captures(&id(&x), None, 0.5, 8).unwrap();
+        let explicit = idx.related_captures(&id(&x), None, 0.15, 8).unwrap();
         assert_eq!(
             explicit
                 .iter()
@@ -3676,8 +3778,9 @@ mod tests {
         let mut zi = z.clone();
         zi.frontmatter.status = "archived".into();
         idx.upsert_capture(&zi).unwrap();
-        let related = idx.related_captures(&id(&x), Some("hand"), 0.5, 3).unwrap();
-        assert_eq!(related.len(), 3);
+        let related = idx
+            .related_captures(&id(&x), Some("hand"), 0.15, 8)
+            .unwrap();
         assert!(related.iter().all(|r| r.hit.id != id(&z)));
     }
 

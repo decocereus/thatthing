@@ -9,8 +9,11 @@ mod hybrid;
 mod passage;
 pub mod pipeline;
 pub mod pool;
+mod relink;
 mod review;
+pub mod similarity;
 pub mod sqlite;
+pub mod titles;
 pub mod vault_store;
 
 pub use batch::{
@@ -50,10 +53,12 @@ pub use pipeline::{
     apply_capture_patch, apply_enrichment_to_item, apply_enrichment_to_request,
     capture_with_enrichment, capture_without_enrichment, classification_content, create_space,
     delete_capture_locked, delete_space, enrich_capture_by_id, enrichment_target, find_duplicate,
-    initial_capture_type, link_capture, resolve_link_target, unlink_capture, update_capture,
-    update_loaded_capture, validate_capture_patch,
+    initial_capture_type, link_capture, needs_enrichment_sweep, resolve_link_target,
+    unlink_capture, update_capture, update_loaded_capture, validate_capture_patch,
 };
 pub use pool::{BrainPool, BrainReadGuard, BrainWriteGuard};
+pub use relink::{AUTO_LINK_RULE_VERSION, RelinkReport, relink_automatic, relink_is_current};
 pub use review::{FactReview, Overlap, OverlapReason, ReviewOptions};
+pub use similarity::CenteredLibrary;
 pub use sqlite::{BrainIndex, CaptureFilter, PendingEmbedding, ReindexReport, SemanticQuery};
 pub use vault_store::{PatchError, PatchOutcome, SyncIndexDelta, VaultStore};

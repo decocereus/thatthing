@@ -599,7 +599,7 @@ async fn live_daemon_async_capture_saves_instantly_and_enriches_in_background() 
     .await;
     assert!(started.elapsed() >= SLOW_ARTICLE_DELAY);
     assert_eq!(sync_saved["frontmatter"]["title"], SLOW_ARTICLE_TITLE);
-    assert!(sync_saved["frontmatter"].get("enrichment_status").is_none());
+    assert_eq!(sync_saved["frontmatter"]["enrichment_status"], "done");
 }
 
 struct EventStream {

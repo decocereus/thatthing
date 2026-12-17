@@ -67,10 +67,7 @@ pub(crate) async fn api_related(
         idx.related_captures(
             &id,
             engine.as_ref().map(|e| e.model_id()),
-            engine
-                .as_ref()
-                .map(|e| e.embedder().semantic_floor())
-                .unwrap_or(1.0),
+            engine.as_ref().map(|e| e.related_floor()).unwrap_or(1.0),
             p.limit.clamp(1, 50),
         )
     })?;

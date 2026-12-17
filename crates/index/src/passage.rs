@@ -14,6 +14,7 @@ pub(crate) struct PassageMatch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Body,
+    Description,
     Transcript,
     Ocr,
 }
@@ -175,12 +176,18 @@ fn segment(body: &str) -> Vec<Passage<'_>> {
             flush(&mut cur, &mut out, section);
             continue;
         }
+        // Ticket, subscribe and sponsor lines are never the passage a search is looking for.
+        if section == Section::Description && crate::enrich::is_promo_line(line) {
+            flush(&mut cur, &mut out, section);
+            continue;
+        }
         if let Some(text) = heading_text(line) {
             flush(&mut cur, &mut out, section);
             let lower = text.to_lowercase();
             section = match lower.as_str() {
                 "transcript" => Section::Transcript,
                 "text in image" => Section::Ocr,
+                "description" => Section::Description,
                 _ => Section::Body,
             };
             if !matches!(
@@ -483,6 +490,18 @@ fn youtube_deep_link(source_url: &str, seconds: u64) -> Option<String> {
 mod tests {
     use super::*;
     use crate::hybrid::plan_query;
+
+    #[test]
+    fn description_promo_lines_are_never_the_snippet() {
+        let body = "Agents that write correct code — by AI Engineer\n\n## Description\n\n\
+            How a team ships safely with coding agents in production.\n\n\
+            Join us at AI Engineer Europe in London this April. Get tickets →\n\
+            Subscribe for more talks from AI Engineer.\n\n## Transcript\n\n\
+            [00:00] Thanks everyone for coming to AI Engineer. Today: agents and TLA+ specs.";
+        let found = locate(body, "AI Engineer agents", CaptureType::Video, None);
+        assert!(!found.snippet.contains("tickets"), "{}", found.snippet);
+        assert!(!found.snippet.contains("Subscribe"), "{}", found.snippet);
+    }
 
     fn locate(body: &str, query: &str, kind: CaptureType, url: Option<&str>) -> PassageMatch {
         locate_passage(body, &plan_query(query), 180, &kind, url)

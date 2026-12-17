@@ -34,13 +34,7 @@ pub(crate) fn review(
                 ..Default::default()
             },
             stale_days,
-            semantic: engine.map(|e| {
-                let embedder = e.embedder();
-                (
-                    e.model_id(),
-                    embedder.semantic_floor() + embedder.semantic_margin(),
-                )
-            }),
+            semantic: engine.map(|e| (e.model_id(), e.overlap_threshold())),
         })
     })?;
 

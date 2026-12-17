@@ -159,7 +159,11 @@ impl DecisionThresholds {
         };
         Self {
             confidence: clean(cfg.confidence_threshold, 0.70),
-            link: clean(cfg.link_threshold, 0.72),
+            link: clean(
+                cfg.link_threshold
+                    .unwrap_or(engram_protocol::LEGACY_LINK_THRESHOLD),
+                engram_protocol::LEGACY_LINK_THRESHOLD,
+            ),
         }
     }
 }
@@ -762,14 +766,12 @@ impl LocalDecisionsEngine {
         .flatten()
         .filter(|(_, c)| *c >= self.thresholds.confidence)
         .map(|(cat, c)| (cat.to_string(), c));
+        // Neighbour candidates already passed the library-relative link rule
+        // (`CenteredLibrary::link_targets`), so the local engine links them as they are.
         let mut neighbors: Vec<&DecisionCandidateNeighbor> = input
             .neighbor_candidates
             .iter()
-            .filter(|n| {
-                n.id != input.capture_id
-                    && n.similarity.is_finite()
-                    && n.similarity >= self.thresholds.link
-            })
+            .filter(|n| n.id != input.capture_id && n.similarity.is_finite())
             .collect();
         neighbors.sort_by(|a, b| {
             b.similarity
@@ -1431,12 +1433,14 @@ mod tests {
         assert_eq!(out.provider, "local");
         assert_eq!(out.space, Some(("video-editing".into(), 1.0)));
         assert!(out.tags.contains(&"inspiration".to_string()));
+        // Neighbour candidates already passed the library-relative link rule, so the local
+        // engine links each of them, best first, and never the capture itself.
         assert_eq!(
             out.links
                 .iter()
                 .map(|l| l.target.as_str())
                 .collect::<Vec<_>>(),
-            vec!["01NEAR"]
+            vec!["01NEAR", "01FAR"]
         );
         assert_eq!(
             out.links[0].reason.as_deref(),

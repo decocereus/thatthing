@@ -234,7 +234,7 @@ fn apply_decisions_patch(
         next.confidence_threshold = check_threshold("confidence_threshold", t)?;
     }
     if let Some(t) = patch.link_threshold {
-        next.link_threshold = check_threshold("link_threshold", t)?;
+        next.link_threshold = Some(check_threshold("link_threshold", t)?);
     }
     if next.provider == "custom" && next.endpoint.is_none() {
         return Err(bad_request("the custom provider needs an endpoint"));
@@ -1044,7 +1044,7 @@ mod tests {
             assert_eq!(t.await.unwrap(), StatusCode::OK);
         }
         let (_, cfg) = load_or_init_config(&paths.root).unwrap();
-        assert_eq!(cfg.decisions.link_threshold, 0.5);
+        assert_eq!(cfg.decisions.link_threshold, Some(0.5));
         assert!((100..108).contains(&cfg.agent_bridge.ask_timeout_secs));
     }
 

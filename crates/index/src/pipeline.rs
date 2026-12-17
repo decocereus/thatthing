@@ -9,12 +9,13 @@ use crate::pool::BrainPool;
 use crate::sqlite::BrainIndex;
 use anyhow::{Context, Result};
 use engram_core::{
-    VaultPaths, capture_write_lock, clean_ocr_text, count_words, derive_title, detect_capture_type,
-    extract_domain, extract_url_from_content, list_captures, load_capture_file, load_config,
-    load_or_init_config, lock_config, merge_links, merge_ocr_text, normalize_group_path,
-    normalize_media_category, normalize_tags, read_capture_at, read_capture_by_id,
-    refresh_derived_metadata, remove_link, sanitize_attachment_ext, sanitize_link,
-    save_capture_item, save_config, slugify, write_capture, write_capture_with_status,
+    VaultPaths, capture_write_lock, clean_ocr_text, count_words, derive_summary, derive_title,
+    detect_capture_type, extract_domain, extract_url_from_content, list_captures,
+    load_capture_file, load_config, load_or_init_config, lock_config, merge_links, merge_ocr_text,
+    normalize_group_path, normalize_media_category, normalize_tags, read_capture_at,
+    read_capture_by_id, refresh_derived_metadata, remove_link, sanitize_attachment_ext,
+    sanitize_link, save_capture_item, save_config, slugify, write_capture,
+    write_capture_with_status,
 };
 use engram_protocol::{
     CaptureItem, CaptureLink, CaptureLinkInput, CapturePatchRequest, CaptureRequest, CaptureType,
@@ -162,6 +163,30 @@ pub fn enrichment_target(req: &CaptureRequest) -> Option<String> {
     (!matches!(ctype, CaptureType::Screenshot)).then_some(url)
 }
 
+/// A saved link that was never read: it has a source URL but no `enrichment_status` and nothing
+/// a page read would have filled in. Saves that were enriched while the request waited used to
+/// get no status either, so those are recognised by their summary, thumbnail, duration or author.
+/// Every save derives a summary from its own body, so only a summary that differs from that one
+/// counts as read. Screenshots and archived captures are never swept.
+pub fn needs_enrichment_sweep(item: &CaptureItem) -> bool {
+    let fm = &item.frontmatter;
+    fm.status != "archived"
+        && fm.enrichment_status.is_none()
+        && fm
+            .source_url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u.trim()).ok())
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        && !matches!(fm.capture_type, CaptureType::Screenshot | CaptureType::Note)
+        && fm
+            .summary
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty() || derive_summary(&item.body).as_deref() == Some(s))
+        && fm.thumbnail_url.is_none()
+        && fm.duration_secs.is_none()
+        && fm.author.is_none()
+}
+
 pub fn classification_content(req: &CaptureRequest) -> String {
     match req.ocr_text.as_deref().and_then(clean_ocr_text) {
         Some(ocr) => format!("{}\n\n{ocr}", req.content),
@@ -247,18 +272,17 @@ pub async fn capture_with_enrichment(
     cfg: &EngramConfig,
     req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
-    let (req, space, runner_up_space, auto_tags, confidence) =
-        prepare_capture_with_enrichment(cfg, req).await;
+    let p = prepare_capture_with_enrichment(cfg, req).await;
     let index = BrainIndex::open(&paths.index_db)?;
     finish_capture_write(
         paths,
         &index,
-        req,
-        space,
-        runner_up_space,
-        auto_tags,
-        confidence,
-        None,
+        p.req,
+        p.space,
+        p.runner_up_space,
+        p.auto_tags,
+        p.confidence,
+        p.status,
     )
 }
 
@@ -268,45 +292,73 @@ pub(crate) async fn capture_with_enrichment_on(
     cfg: &EngramConfig,
     req: CaptureRequest,
 ) -> Result<CaptureOutcome> {
-    let (req, space, runner_up_space, auto_tags, confidence) =
-        prepare_capture_with_enrichment(cfg, req).await;
+    let p = prepare_capture_with_enrichment(cfg, req).await;
     pool.with_write(|index| {
         finish_capture_write(
             paths,
             index,
-            req,
-            space,
-            runner_up_space,
-            auto_tags,
-            confidence,
-            None,
+            p.req,
+            p.space,
+            p.runner_up_space,
+            p.auto_tags,
+            p.confidence,
+            p.status,
         )
     })
 }
 
 /// Fetches the request's link and fills in what the page provides.
-pub(crate) async fn enrich_request(mut req: CaptureRequest) -> CaptureRequest {
+pub(crate) async fn enrich_request(req: CaptureRequest) -> CaptureRequest {
+    enrich_request_checked(req).await.0
+}
+
+/// Like [`enrich_request`], and also returns the `enrichment_status` the read earned: done when
+/// the page gave anything, failed when it gave nothing, `None` when no read was attempted.
+async fn enrich_request_checked(mut req: CaptureRequest) -> (CaptureRequest, Option<String>) {
+    let mut status = None;
     if let Some(url) = request_url(&req) {
         let ctype = initial_capture_type(&req, Some(&url));
         if !req.skip_enrich && !matches!(ctype, CaptureType::Screenshot) {
             let enriched = enrich_url(&url, &ctype).await;
+            let found = has_enriched_content(&enriched);
+            status = Some(
+                if found {
+                    ENRICHMENT_DONE
+                } else {
+                    ENRICHMENT_FAILED
+                }
+                .to_string(),
+            );
             apply_enrichment_to_request(&mut req, &url, enriched);
         } else if req.source_url.is_none() {
             req.source_url = Some(url);
         }
     }
-    req
+    (req, status)
 }
 
-async fn prepare_capture_with_enrichment(
-    cfg: &EngramConfig,
+struct Prepared {
     req: CaptureRequest,
-) -> (CaptureRequest, String, Option<String>, Vec<String>, f32) {
-    let req = enrich_request(req).await;
+    space: String,
+    runner_up_space: Option<String>,
+    auto_tags: Vec<String>,
+    confidence: f32,
+    status: Option<String>,
+}
+
+async fn prepare_capture_with_enrichment(cfg: &EngramConfig, req: CaptureRequest) -> Prepared {
+    let (req, status) = enrich_request_checked(req).await;
     let url = request_url(&req);
     let ctype = initial_capture_type(&req, url.as_deref());
     let (space, runner_up_space, auto_tags, confidence) = classify_request(cfg, &req, url, ctype);
-    (req, space, runner_up_space, auto_tags, confidence)
+    Prepared {
+        req,
+        space,
+        runner_up_space,
+        auto_tags,
+        confidence,
+        status,
+    }
 }
 
 pub fn capture_without_enrichment(
@@ -1179,9 +1231,13 @@ fn merge_decision(
     let links: Vec<CaptureLink> = outcome
         .links
         .iter()
+        // Space links and remote engines' capture links carry a probability, held to
+        // `thresholds.link`. Local capture links carry a library-relative similarity and already
+        // passed the link rule when they were offered as neighbours.
         .filter(|l| {
             l.weight.is_finite()
-                && l.weight >= thresholds.link
+                && (l.weight >= thresholds.link
+                    || (l.target_kind == LinkTargetKind::Capture && outcome.provider == "local"))
                 && match l.target_kind {
                     LinkTargetKind::Capture => {
                         l.target != fm.id && active_targets.contains(&l.target)
@@ -2286,6 +2342,47 @@ mod tests {
             .map(|l| l.target.as_str())
             .collect();
         assert_eq!(targets, vec!["agency"]);
+    }
+
+    #[test]
+    fn sweep_finds_links_that_were_never_read() {
+        let item = |extra: serde_json::Value| {
+            let mut fm = serde_json::json!({
+                "id": "01V", "type": "video", "title": "Agents that write correct code",
+                "source_url": "https://www.youtube.com/watch?v=abc", "captured_at": "2026-01-01T00:00:00Z",
+                "space": "inbox", "intent": ""
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                fm[k] = v.clone();
+            }
+            CaptureItem {
+                frontmatter: serde_json::from_value(fm).unwrap(),
+                body: "Agents that write correct code".into(),
+                rel_path: String::new(),
+            }
+        };
+        // The real case: no enrichment_status at all and only the title in the body.
+        assert!(needs_enrichment_sweep(&item(serde_json::json!({}))));
+        // Every save derives a summary from the body; that one is not a sign of a read.
+        assert!(needs_enrichment_sweep(&item(serde_json::json!({
+            "summary": derive_summary("Agents that write correct code")
+        }))));
+        for done in [
+            serde_json::json!({"enrichment_status": "done"}),
+            serde_json::json!({"enrichment_status": "failed"}),
+            serde_json::json!({"enrichment_status": "pending"}),
+            serde_json::json!({"status": "archived"}),
+            serde_json::json!({"type": "note"}),
+            serde_json::json!({"type": "screenshot"}),
+            serde_json::json!({"source_url": null}),
+            serde_json::json!({"source_url": "file:///tmp/x"}),
+            // Read while the save waited, before such saves recorded a status.
+            serde_json::json!({"thumbnail_url": "https://i.ytimg.com/vi/abc/hqdefault.jpg"}),
+            serde_json::json!({"author": "AI Engineer"}),
+            serde_json::json!({"summary": "How a team ships with agents."}),
+        ] {
+            assert!(!needs_enrichment_sweep(&item(done.clone())), "{done}");
+        }
     }
 
     fn serde_yaml_frontmatter() -> engram_protocol::CaptureFrontmatter {

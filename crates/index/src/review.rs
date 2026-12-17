@@ -12,7 +12,8 @@ const MAX_FACTS: usize = 500;
 pub struct ReviewOptions<'a> {
     pub filter: CaptureFilter,
     pub stale_days: u32,
-    /// Embedding model, and how similar two facts must be to count as covering the same thing.
+    /// Embedding model, and the minimum library-relative similarity for two facts to count as
+    /// covering the same thing (see [`crate::similarity::CenteredLibrary::overlaps`]).
     pub semantic: Option<(&'a str, f32)>,
 }
 
@@ -115,31 +116,26 @@ impl BrainIndex {
     }
 
     /// Two facts that the user or an agent linked are known to belong together, so they are not reported.
+    /// Similarity is judged against the whole library: the pair must be each other's nearest
+    /// neighbours and in the top 3% of all pairs, not just above a fixed cosine.
     fn overlaps(
         &self,
         facts: &[&SearchHit],
         semantic: Option<(&str, f32)>,
     ) -> Result<Vec<Overlap>> {
-        let mut vectors = Vec::with_capacity(facts.len());
-        for fact in facts {
-            vectors.push(match semantic {
-                Some((model, _)) => self.current_embedding(&fact.id, model)?,
-                None => None,
-            });
-        }
+        let library = match semantic {
+            Some((model, _)) => Some(self.centered_library(model)?),
+            None => None,
+        };
         let mut out = Vec::new();
         for (i, a) in facts.iter().enumerate() {
-            for (j, b) in facts.iter().enumerate().skip(i + 1) {
+            for b in facts.iter().skip(i + 1) {
                 let same_key = a.key.is_some() && a.key == b.key;
-                let similarity = match (&vectors[i], &vectors[j]) {
-                    (Some(x), Some(y)) if x.len() == y.len() => {
-                        Some(x.iter().zip(y).map(|(x, y)| x * y).sum::<f32>())
-                    }
-                    _ => None,
+                let similarity = library.as_ref().and_then(|l| l.similarity(&a.id, &b.id));
+                let similar = match (&library, semantic) {
+                    (Some(l), Some((_, min))) => l.overlaps(&a.id, &b.id, min),
+                    _ => false,
                 };
-                let similar = semantic
-                    .zip(similarity)
-                    .is_some_and(|((_, floor), score)| score >= floor);
                 if same_key || (similar && !self.deliberately_linked(&a.id, &b.id)?) {
                     out.push(Overlap {
                         a: (*a).clone(),
@@ -180,4 +176,90 @@ fn last_known_true(hit: &SearchHit) -> chrono::NaiveDate {
         .as_ref()
         .and_then(|f| fact_day(f.as_of.as_deref()?))
         .unwrap_or_else(|| hit.captured_at.date_naive())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::{VaultPaths, init_vault, write_capture};
+    use engram_protocol::CaptureRequest;
+
+    fn topical(topic: usize, jitter: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; 10];
+        v[0] = 3.0;
+        v[1 + topic] = 1.0;
+        v[9] = jitter;
+        crate::embed::l2_normalize(&mut v);
+        v
+    }
+
+    /// Two unrelated keyed notes (content hooks, an agency plan) scored 0.958 raw with Apple's
+    /// model and were reported as a possible conflict. Only near-duplicates should be.
+    #[test]
+    fn overlaps_are_judged_against_the_library() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = init_vault(tmp.path()).unwrap();
+        let paths = VaultPaths::from_root(&cfg.vault_dir);
+        let keyed = [
+            ("content-hooks", 0, 0.0),
+            ("agency-plan", 1, 0.0),
+            ("agency-plan-v2", 1, 0.02),
+            ("gym", 2, 0.0),
+            ("sourdough", 3, 0.0),
+            ("lisbon", 4, 0.0),
+            ("studio", 5, 0.0),
+        ];
+        let idx = BrainIndex::open(&paths.index_db).unwrap();
+        let mut ids = Vec::new();
+        for (key, _, _) in keyed {
+            let item = write_capture(
+                &paths,
+                &CaptureRequest {
+                    content: format!("{key} note"),
+                    intent: String::new(),
+                    title: Some(key.into()),
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+                "inbox".into(),
+                vec![],
+                0.5,
+            )
+            .unwrap();
+            idx.upsert_capture(&item).unwrap();
+            ids.push(item.frontmatter.id);
+        }
+        for ((_, topic, jitter), id) in keyed.iter().zip(&ids) {
+            let v = topical(*topic, *jitter);
+            let job = idx.embedding_job(id, "hand").unwrap().unwrap();
+            idx.upsert_embedding(id, "hand", &job.content_hash, &v)
+                .unwrap();
+        }
+        let raw: f32 = topical(0, 0.0)
+            .iter()
+            .zip(topical(1, 0.0))
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(raw > 0.9, "raw cosine of unrelated notes is high: {raw}");
+        let review = idx
+            .review_facts(&ReviewOptions {
+                filter: CaptureFilter::default(),
+                stale_days: 3650,
+                semantic: Some(("hand", 0.55)),
+            })
+            .unwrap();
+        let pairs: Vec<(String, String)> = review
+            .overlaps
+            .iter()
+            .map(|o| {
+                let mut p = [o.a.key.clone().unwrap(), o.b.key.clone().unwrap()];
+                p.sort();
+                (p[0].clone(), p[1].clone())
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("agency-plan".to_string(), "agency-plan-v2".to_string())]
+        );
+    }
 }

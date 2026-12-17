@@ -22,7 +22,7 @@ use engram_core::{
     register_engram_mcp_all,
 };
 use engram_crypto::VaultKey;
-use engram_index::{BrainIndex, ENRICHMENT_PENDING, VaultStore};
+use engram_index::{BrainIndex, VaultStore};
 use engram_protocol::{DaemonStatus, EngramConfig, HarnessId, McpRegistration};
 use engram_sync::SyncEngine;
 use std::net::SocketAddr;
@@ -369,14 +369,7 @@ pub async fn run_daemon(vault_root: PathBuf, bind: &str, passphrase: Option<Stri
     let state =
         DaemonState::with_store(vault_root.clone(), store, initial_key).with_agent_bridge(bridge);
     state.init_semantic();
-
-    for item in list_captures(&paths)? {
-        if item.frontmatter.status != "archived"
-            && item.frontmatter.enrichment_status.as_deref() == Some(ENRICHMENT_PENDING)
-        {
-            state.spawn_enrichment(item.frontmatter.id);
-        }
-    }
+    state.resume_enrichment(list_captures(&paths)?);
 
     match watcher::spawn_capture_watcher(paths.clone(), state.clone()) {
         Ok(_) => tracing::info!(

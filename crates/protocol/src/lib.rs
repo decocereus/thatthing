@@ -326,8 +326,28 @@ pub struct DecisionsConfig {
     pub api_key_env: Option<String>,
     /// Minimum calibrated confidence to file out of `inbox` or set a group / media category.
     pub confidence_threshold: f32,
-    /// Minimum calibrated probability to create an `auto` link.
-    pub link_threshold: f32,
+    /// Minimum for an `auto` link: the calibrated probability a remote Decisions engine gives,
+    /// and the library-relative similarity of two captures. Unset means each embedding model's own
+    /// default for similarity and 0.72 for probability.
+    #[serde(
+        default,
+        deserialize_with = "legacy_link_threshold",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub link_threshold: Option<f32>,
+}
+
+/// The fixed default that earlier versions wrote into every config file.
+pub const LEGACY_LINK_THRESHOLD: f32 = 0.72;
+
+/// Earlier versions saved `link_threshold = 0.72` into every config whether or not the user chose
+/// it, so that exact value reads as unset and the embedding model's default applies.
+fn legacy_link_threshold<'de, D>(d: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<f32>::deserialize(d)?
+        .filter(|t| (t - LEGACY_LINK_THRESHOLD).abs() > 1e-6 || !t.is_finite()))
 }
 
 impl Default for DecisionsConfig {
@@ -338,7 +358,7 @@ impl Default for DecisionsConfig {
             model: None,
             api_key_env: None,
             confidence_threshold: 0.70,
-            link_threshold: 0.72,
+            link_threshold: None,
         }
     }
 }
