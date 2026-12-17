@@ -72,7 +72,7 @@ struct SettingsView: View {
         case .profile: ProfilePane(client: client)
         case .sync: SyncPane(app: app, client: client)
         case .vault: VaultPane(client: client)
-        case .updates: UpdatesPane(app: app)
+        case .updates: UpdatesPane(updater: .shared)
         case .about: AboutPane(client: client)
         }
     }
@@ -582,27 +582,38 @@ private struct FilingSettings: View {
 }
 
 private struct UpdatesPane: View {
-    @ObservedObject var app: AppModel
-    @AppStorage("updateChannel") private var channel = "stable"
-    @AppStorage("updateAutomatically") private var automatic = true
+    @ObservedObject var updater: AppUpdater
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SettingRow(title: "Version") { RowValue(AppVersion.display) }
-            SettingRow(title: "Channel", detail: channel == "nightly" ? "Every night's build. Can break." : "Tested releases") {
-                PillSegments(items: ["stable", "nightly"], selection: $channel, title: { $0.capitalized }, itemPadding: 12)
+            SettingRow(title: "Check for updates automatically", detail: "Once a day") {
+                Toggle("", isOn: $updater.automaticallyChecks)
+                    .toggleStyle(QuietToggleStyle())
+                    .accessibilityLabel("Check for updates automatically")
             }
-            SettingRow(title: "Update automatically") {
-                Toggle("", isOn: $automatic).toggleStyle(QuietToggleStyle())
+            SettingRow(title: "Download and install automatically", detail: "Updates install the next time That Thing quits.") {
+                Toggle("", isOn: $updater.automaticallyDownloads)
+                    .toggleStyle(QuietToggleStyle())
+                    .accessibilityLabel("Download and install automatically")
             }
-            HStack {
-                Button("Check now") { app.show("No update feed in this build yet") }.buttonStyle(.outline)
+            .disabled(!updater.automaticallyChecks)
+            HStack(spacing: 12) {
+                Button("Check now") { updater.checkForUpdates(nil) }
+                    .buttonStyle(.outline)
+                    .disabled(!updater.canCheckForUpdates)
+                if let last = updater.lastCheck {
+                    Text("Last checked \(last.formatted(.relative(presentation: .named)))").textStyle(.small, Palette.text3)
+                }
                 Spacer()
             }
             .padding(.top, 14)
             .hairline(.top)
-            NotWiredNote(text: "Channel and checks are saved, but there's no update feed yet")
+            if !updater.isAvailable {
+                NotWiredNote(text: "Updates work in the installed app, not the dev build")
+            }
         }
+        .disabled(!updater.isAvailable)
     }
 }
 

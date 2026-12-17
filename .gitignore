@@ -1,6 +1,5 @@
 /target
-/dist/Engram-2.0.0/
-/dist/Engram-2.0.1/
+/dist/
 **/*.rs.bk
 .DS_Store
 .env

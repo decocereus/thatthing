@@ -9,15 +9,22 @@ let package = Package(
     products: [
         .executable(name: "EngramMac", targets: ["EngramMac"])
     ],
-    dependencies: [.package(path: "../ios/EngramCaptureKit")],
+    dependencies: [
+        .package(path: "../ios/EngramCaptureKit"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.0"),
+    ],
     targets: [
         .executableTarget(
             name: "EngramMac",
-            dependencies: ["EngramCaptureKit"],
+            dependencies: ["EngramCaptureKit", .product(name: "Sparkle", package: "Sparkle")],
             path: "Sources/EngramMac",
             resources: [.copy("Resources/Fonts"), .copy("Resources/Artwork")],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                // The app bundle embeds Sparkle.framework in Contents/Frameworks.
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
             ]
         ),
         .testTarget(

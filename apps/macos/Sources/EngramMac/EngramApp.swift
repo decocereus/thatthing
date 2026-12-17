@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Typeface.registerBundledFonts()
         NSApp.applicationIconImage = EngramMark.appIconImage()
         app.applyTheme()
+        AppUpdater.shared.start()
         buildMainMenu()
         if !DevSpace.isOn { setupMenuBar() }
 
@@ -376,6 +377,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menu.addItem(menuItem("Ask", #selector(openAskAction)))
         menu.addItem(menuItem("Open That Thing", #selector(openMainAction), key: "o"))
         menu.addItem(.separator())
+        let updates = checkForUpdatesItem()
+        updates.isEnabled = AppUpdater.shared.isAvailable
+        menu.addItem(updates)
         menu.addItem(menuItem("Settings…", #selector(openSettingsAction), key: ","))
         menu.addItem(menuItem("Quit That Thing", #selector(quitAction), key: "q"))
         item.menu = menu
@@ -414,11 +418,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return item
     }
 
+    private func checkForUpdatesItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Check for Updates…", action: #selector(AppUpdater.checkForUpdates(_:)), keyEquivalent: "")
+        item.target = AppUpdater.shared
+        return item
+    }
+
     private func buildMainMenu() {
         let main = NSMenu()
 
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About That Thing", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(checkForUpdatesItem())
         appMenu.addItem(.separator())
         appMenu.addItem(menuItem("Settings…", #selector(openSettingsAction), key: ","))
         appMenu.addItem(.separator())
