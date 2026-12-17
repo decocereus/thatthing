@@ -174,6 +174,7 @@ pub struct DaemonState {
     pub(crate) mcp_sessions: Arc<std::sync::Mutex<McpSessions>>,
     pub(crate) video_download: Arc<std::sync::Mutex<VideoModelDownloadTracker>>,
     pub(crate) video_tools: engram_mcp::video::VideoToolConfig,
+    pub(crate) import_jobs: Arc<std::sync::Mutex<crate::import::ImportJobs>>,
 }
 
 impl DaemonState {
@@ -215,6 +216,7 @@ impl DaemonState {
             mcp_sessions: Arc::default(),
             video_download: Arc::default(),
             video_tools: engram_mcp::video::VideoToolConfig::default(),
+            import_jobs: Arc::default(),
             store,
             vault_root,
         }

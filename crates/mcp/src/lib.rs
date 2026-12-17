@@ -440,6 +440,7 @@ impl McpServer {
         let policy = self.policy();
         let class = policy::classify(name);
         let mut touched = Vec::new();
+        let (query, project) = audit::describe_call(name, &args);
         let outcome = match policy.check(class) {
             Ok(()) => self.run_tool(name, args, &policy, &mut touched).await,
             Err(denied) => Err(anyhow::Error::new(denied)),
@@ -459,6 +460,8 @@ impl McpServer {
             allowed: denied.is_none(),
             reason: denied,
             captures: touched,
+            query,
+            project,
         };
         if let Err(e) = audit::append(&VaultPaths::from_root(&self.vault_root), entry) {
             debug!("could not write agent audit entry: {e:#}");

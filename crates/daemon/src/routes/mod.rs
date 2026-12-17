@@ -1,7 +1,9 @@
+pub(crate) mod agent_setup;
 pub(crate) mod ask;
 pub(crate) mod brain;
 pub(crate) mod captures;
 pub(crate) mod harnesses;
+pub(crate) mod onboarding;
 pub(crate) mod profile;
 pub(crate) mod settings;
 pub(crate) mod spaces;

@@ -1,4 +1,6 @@
+mod agent_setup;
 mod agents;
+mod context;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -130,6 +132,18 @@ enum Commands {
         #[command(subcommand)]
         command: agents::AgentsCommand,
     },
+    /// Add or remove That Thing's rules in each AI app's global instructions file
+    Rules {
+        #[command(subcommand)]
+        command: agent_setup::RulesCommand,
+    },
+    /// Add or remove the Claude Code hook that starts each session with your context
+    Hook {
+        #[command(subcommand)]
+        command: agent_setup::HookCommand,
+    },
+    /// Print your profile and saves about the current project for an agent to read
+    Context(context::ContextArgs),
     /// Print or generate a bearer token for securing the Streamable HTTP `/mcp` endpoint (e.g. for Grok Bot via tunnel)
     McpToken {
         #[arg(long)]
@@ -490,6 +504,9 @@ async fn main() -> Result<()> {
             println!("Enriched {updated} capture(s).");
         }
         Commands::Agents { command } => agents::run(&vault_root, command)?,
+        Commands::Rules { command } => agent_setup::run_rules(command)?,
+        Commands::Hook { command } => agent_setup::run_hook(&vault_root, command)?,
+        Commands::Context(args) => context::run(&vault_root, args).await,
         Commands::Mcp { profile } => {
             let pending: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
             let http = reqwest::Client::builder()

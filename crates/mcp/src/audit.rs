@@ -31,6 +31,35 @@ pub struct AuditEntry {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<String>,
+    /// What the agent asked for: `context` for brain_recall, `query` for brain_search, else
+    /// `key` or `id`. Never recorded when it looks like a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// brain_recall's `project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+const MAX_QUERY_CHARS: usize = 200;
+
+fn safe_text(raw: Option<&str>) -> Option<String> {
+    let text: String = raw?.trim().chars().take(MAX_QUERY_CHARS).collect();
+    let text = text.trim().to_string();
+    let secret = engram_core::looks_like_secret_value(&text)
+        || !engram_core::find_sensitive(&text).is_empty();
+    (!text.is_empty() && !secret).then_some(text)
+}
+
+/// The `query` and `project` an audit entry records for a tool call.
+pub fn describe_call(tool: &str, args: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let arg = |k: &str| args.get(k).and_then(serde_json::Value::as_str);
+    let query = match tool {
+        "brain_recall" => arg("context"),
+        "brain_search" => arg("query"),
+        _ => arg("key").or_else(|| arg("id")),
+    };
+    let project = (tool == "brain_recall").then(|| arg("project")).flatten();
+    (safe_text(query), safe_text(project))
 }
 
 impl AuditEntry {
@@ -111,7 +140,41 @@ mod tests {
             allowed,
             reason: None,
             captures: vec!["abc".into()],
+            query: None,
+            project: None,
         }
+    }
+
+    #[test]
+    fn old_lines_parse_and_queries_are_trimmed_and_never_secret() {
+        let old = r#"{"ts":"2026-12-12T00:00:00Z","profile":"codex","trusted":true,"tool":"brain_get","class":"read","allowed":true}"#;
+        let parsed: AuditEntry = serde_json::from_str(old).unwrap();
+        assert_eq!((parsed.query, parsed.project), (None, None));
+
+        let args = serde_json::json!({"context": "  fix the login flow  ", "project": "Tidepool"});
+        assert_eq!(
+            describe_call("brain_recall", &args),
+            (Some("fix the login flow".into()), Some("Tidepool".into()))
+        );
+        let long = "x".repeat(500);
+        let (q, p) = describe_call(
+            "brain_search",
+            &serde_json::json!({"query": long, "project": "x"}),
+        );
+        assert_eq!((q.unwrap().chars().count(), p), (200, None));
+        let (q, _) = describe_call("brain_get", &serde_json::json!({"id": "01ABC"}));
+        assert_eq!(q.as_deref(), Some("01ABC"));
+        let (q, _) = describe_call(
+            "brain_capture",
+            &serde_json::json!({"key": "project/x/plan"}),
+        );
+        assert_eq!(q.as_deref(), Some("project/x/plan"));
+        let secret = serde_json::json!({"query": "my key sk-abcdefghijklmnopqrstuvwxyz123456"});
+        assert_eq!(describe_call("brain_search", &secret), (None, None));
+        assert_eq!(
+            describe_call("brain_recent", &serde_json::json!({})),
+            (None, None)
+        );
     }
 
     #[test]

@@ -1,9 +1,12 @@
 pub mod auto_group;
+pub(crate) mod import;
 pub mod mcp_http;
 pub mod routes;
 pub mod state;
 pub mod watcher;
 
+#[cfg(test)]
+mod agent_setup_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -240,6 +243,55 @@ fn local_api_routes() -> Router<DaemonState> {
         .route("/ask", post(routes::ask::api_ask))
         .route("/handoff", post(routes::ask::api_handoff))
         .route("/activity", get(routes::brain::api_activity))
+        .route("/agents/rules", get(routes::agent_setup::api_rules_status))
+        .route(
+            "/agents/rules/install",
+            post(routes::agent_setup::api_rules_install),
+        )
+        .route(
+            "/agents/rules/remove",
+            post(routes::agent_setup::api_rules_remove),
+        )
+        .route("/agents/hook", get(routes::agent_setup::api_hook_status))
+        .route(
+            "/agents/hook/install",
+            post(routes::agent_setup::api_hook_install),
+        )
+        .route(
+            "/agents/hook/remove",
+            post(routes::agent_setup::api_hook_remove),
+        )
+        .route(
+            "/agents/activity",
+            get(routes::agent_setup::api_agent_activity),
+        )
+        .route(
+            "/profile/sources",
+            get(routes::onboarding::api_profile_sources),
+        )
+        .route(
+            "/profile/draft",
+            post(routes::onboarding::api_profile_draft),
+        )
+        .route(
+            "/projects/suggestions",
+            get(routes::onboarding::api_project_suggestions),
+        )
+        .route(
+            "/projects",
+            get(routes::onboarding::api_list_projects)
+                .post(routes::onboarding::api_create_projects),
+        )
+        .route(
+            "/import/sources",
+            get(routes::onboarding::api_import_sources),
+        )
+        .route("/import", post(routes::onboarding::api_start_import))
+        .route(
+            "/import/groups",
+            post(routes::onboarding::api_apply_import_groups),
+        )
+        .route("/import/{id}", get(routes::onboarding::api_import_job))
 }
 
 pub fn build_app(state: DaemonState) -> Router {
