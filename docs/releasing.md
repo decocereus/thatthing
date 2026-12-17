@@ -116,12 +116,6 @@ Generate that local appcast with `generate_appcast --account thatthing --downloa
 
 5. Point the website's download button at `https://github.com/decocereus/thatthing/releases/latest/download/ThatThing-<version>.dmg`, or at the release page.
 
-## Installs from before the rename
-
-The app had another name and the bundle id of the published 0.1.0 before 0.2.0. Sparkle does not cross a bundle id change, so 0.1.0 cannot update to 0.2.0 by itself: those installs are replaced by hand, as the 0.2.0 release notes say.
-
-The new build migrates the rest on first start. `crates/core/src/legacy.rs` moves the default vault and renames the files inside any vault before the daemon, the CLI, the MCP server or the tunnel helper opens it. It then repoints agent MCP configs and the Claude Code hook, and moves the sync token when sync is on. `apps/macos/Sources/ThatThingMac/LegacyInstall.swift` copies the old preferences once. Those two files and their tests are the only places that keep the old names. Delete them once no install from before 0.2.0 is left.
-
 ## Rollback
 
 Sparkle never installs an older build over a newer one, so a release cannot be undone on Macs that already installed it. Fix forward: ship a new version with a higher `THING_BUILD`.

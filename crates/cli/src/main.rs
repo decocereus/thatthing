@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use thatthing_core::{
-    VaultPaths, init_vault, list_captures, load_or_init_config, lock_config, read_capture_by_id,
-    resolve_vault_root, save_config, scan_machine,
+    VaultPaths, default_vault_dir, init_vault, list_captures, load_or_init_config, lock_config,
+    read_capture_by_id, save_config, scan_machine,
 };
 use thatthing_crypto::VaultKey;
 use thatthing_daemon::{
@@ -182,7 +182,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let vault_root = resolve_vault_root(cli.vault);
+    let vault_root = cli.vault.unwrap_or_else(default_vault_dir);
 
     match cli.command {
         Commands::Init => {

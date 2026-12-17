@@ -15,8 +15,8 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use thatthing_core::{
-    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, load_config, remote_client_for_token,
-    resolve_vault_root,
+    REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, VaultPaths, default_vault_dir, load_config,
+    remote_client_for_token,
 };
 use tokio::{
     net::TcpListener,
@@ -256,7 +256,7 @@ async fn main() -> Result<()> {
     let ingress = Ingress::new(
         host,
         dir.join("mcp.token"),
-        VaultPaths::from_root(resolve_vault_root(None)),
+        VaultPaths::from_root(default_vault_dir()),
         daemon_port,
     )?;
     read_token(&ingress.token).await?;

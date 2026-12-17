@@ -6,8 +6,7 @@ That Thing is a local-first Second Brain: Rust workspace (`crates/` — CLI, dae
 
 A live user `thing daemon` (port `47821`, vault `~/ThatThing`) and `/Applications/That Thing.app` may be running on this Mac.
 - **NEVER** touch `~/ThatThing`, `~/Library/Logs/ThatThing`, the real macOS Keychain (service `app.thatthing.sync`), the app's preferences (`app.thatthing.mac`), port `47821` or `47890`, `/Applications/That Thing.app`, or the user's active Desktop Space during automated checks.
-- Until the user's install has been migrated, the same applies to its pre-rename vault folder, log folder, Keychain service and preferences domain. Their names are the `LEGACY_*` constants in `crates/core/src/legacy.rs` and `apps/macos/Sources/ThatThingMac/LegacyInstall.swift`. Never run a `thing` binary or the app against the real `HOME`: the first run moves the old vault and rewrites agent configs.
-- **NEVER** touch the user's real agent configs (`~/.claude*`, `~/.codex`, `~/.config/opencode`, `~/.gemini`, `~/.cursor`, `~/.codeium`, `~/Library/Application Support/Claude`). Run every test, migration and `thing connect` with `HOME` set to a temporary folder.
+- **NEVER** touch the user's real agent configs (`~/.claude*`, `~/.codex`, `~/.config/opencode`, `~/.gemini`, `~/.cursor`, `~/.codeium`, `~/Library/Application Support/Claude`). Run every test and `thing connect` with `HOME` set to a temporary folder.
 - Run Rust tests with `THATTHING_KEYCHAIN_BACKEND=none` (or `file:<tmp>`) and build the app with `THATTHING_CODESIGN_IDENTITY=-`, so the user never sees a Keychain prompt.
 - **NEVER** run `pkill` or `killall`. Track exact spawned PIDs (use `.agents/skills/verify-thatthing/scripts/launch.sh` + `cleanup.sh`).
 

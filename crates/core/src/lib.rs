@@ -7,7 +7,6 @@ pub mod facts;
 pub mod fs_util;
 pub mod history;
 pub mod keychain;
-pub mod legacy;
 pub mod profile;
 pub mod profile_draft;
 pub mod remote_clients;
@@ -15,8 +14,7 @@ pub mod secrets;
 pub mod sensitive;
 
 pub use adapters::{
-    BINARY_NAME, MCP_SERVER_NAME, McpRegistration, McpUnregistration, harness_detected,
-    harnesses_running_our_server, launches_our_server, register_mcp, register_mcp_all,
+    McpRegistration, McpUnregistration, harness_detected, register_mcp, register_mcp_all,
     scan_machine, scan_machine_with_home, unregister_mcp,
 };
 pub use agent_rules::{
@@ -39,8 +37,7 @@ pub use claude_hook::{
     remove_claude_hook,
 };
 pub use config::{
-    CONFIG_FILE_NAME, ConfigFileLock, DEFAULT_VAULT_DIR_NAME, STATE_DIR_NAME, VAULT_ENV,
-    VaultPaths, default_spaces, default_vault_dir, default_vault_dir_in, init_vault, load_config,
+    ConfigFileLock, VaultPaths, default_spaces, default_vault_dir, init_vault, load_config,
     load_or_init_config, lock_config, save_config,
 };
 pub use facts::{FACT_CONFIDENCE, fact_day, merge_fact, normalize_fact};
@@ -49,7 +46,6 @@ pub use fs_util::{
 };
 pub use history::{Version, capture_history_dir, find_version, list_versions, record_version};
 pub use keychain::SecretStore;
-pub use legacy::resolve_vault_root;
 pub use profile::{
     DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, MAX_PROFILE_BYTES, PROFILE_EXPORT_PROMPT_V1,
     PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, PROFILE_INTERVIEW_VERSION, ProfileEdit,

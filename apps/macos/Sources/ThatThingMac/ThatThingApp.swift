@@ -18,7 +18,6 @@ enum ThatThingMain {
                 exit(1)
             }
         }
-        LegacyInstall.importPreferences()
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(DevSpace.isOn ? .accessory : .regular)

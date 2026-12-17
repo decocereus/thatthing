@@ -1,5 +1,4 @@
 use crate::fs_util::{SymlinkPolicy, atomic_write};
-use crate::legacy::{LEGACY_BINARY_NAME, LEGACY_MCP_SERVER_NAME};
 use crate::secrets::scrub_mcp_server;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -14,53 +13,10 @@ pub use thatthing_protocol::McpRegistration;
 
 /// The name That Thing registers its MCP server under in each app's config.
 pub const MCP_SERVER_NAME: &str = "thatthing";
-/// The CLI binary that serves MCP over stdio.
-pub const BINARY_NAME: &str = "thing";
 
-/// Whether `def` runs That Thing's stdio MCP server: the `thing` binary (or its name from
-/// before the rename) with the `mcp` subcommand. Other entries, including HTTP ones, are the
-/// user's and are never rewritten or removed under a legacy name.
-pub fn launches_our_server(def: &McpServerDef) -> bool {
-    let McpTransport::Stdio { command, args, .. } = &def.transport else {
-        return false;
-    };
-    let bin = Path::new(command)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    matches!(bin, BINARY_NAME | LEGACY_BINARY_NAME) && args.iter().any(|a| a == "mcp")
-}
-
-/// Whether an entry named `def.name` counts as That Thing's server: every entry under
-/// [`MCP_SERVER_NAME`], and an entry under the pre-rename name only when it launches ours.
+/// Whether `def` is That Thing's entry in an app's MCP config.
 fn is_our_entry(def: &McpServerDef) -> bool {
-    def.name == MCP_SERVER_NAME || (def.name == LEGACY_MCP_SERVER_NAME && launches_our_server(def))
-}
-
-/// Whether the config at `path` has a pre-rename entry that launches our server, so
-/// registering or disconnecting may remove it.
-fn has_our_legacy_entry(path: &Path, format: &str) -> bool {
-    path.exists()
-        && parse_mcps(path, format).is_ok_and(|defs| {
-            defs.iter()
-                .any(|d| d.name == LEGACY_MCP_SERVER_NAME && launches_our_server(d))
-        })
-}
-
-/// The apps whose MCP config already runs That Thing over stdio, under the current name or
-/// the pre-rename one.
-pub fn harnesses_running_our_server(home: &Path) -> Vec<HarnessId> {
-    builtin_adapters(home)
-        .into_iter()
-        .filter(|a| {
-            a.mcp_path.exists()
-                && parse_mcps(&a.mcp_path, a.mcp_format).is_ok_and(|defs| {
-                    defs.iter()
-                        .any(|d| is_our_entry(d) && launches_our_server(d))
-                })
-        })
-        .map(|a| a.id)
-        .collect()
+    def.name == MCP_SERVER_NAME
 }
 
 #[derive(Debug, Clone)]
@@ -421,7 +377,6 @@ pub fn register_mcp(
 fn register_adapter_mcp(adapter: &AdapterDef, thing_bin: &str, vault_dir: &str) -> Result<PathBuf> {
     let mcp_path = &adapter.mcp_path;
     let profile = adapter.id.as_str();
-    let drop_legacy = has_our_legacy_entry(mcp_path, adapter.mcp_format);
 
     match adapter.mcp_format {
         "claude_json" | "antigravity_json" => {
@@ -434,9 +389,6 @@ fn register_adapter_mcp(adapter: &AdapterDef, thing_bin: &str, vault_dir: &str) 
             let servers = servers
                 .as_object_mut()
                 .context("mcpServers must be an object")?;
-            if drop_legacy {
-                servers.remove(LEGACY_MCP_SERVER_NAME);
-            }
             servers.insert(
                 MCP_SERVER_NAME.into(),
                 serde_json::json!({
@@ -459,9 +411,6 @@ fn register_adapter_mcp(adapter: &AdapterDef, thing_bin: &str, vault_dir: &str) 
                 .entry("mcp")
                 .or_insert_with(|| serde_json::json!({}));
             let servers = servers.as_object_mut().context("mcp must be an object")?;
-            if drop_legacy {
-                servers.remove(LEGACY_MCP_SERVER_NAME);
-            }
             servers.insert(
                 MCP_SERVER_NAME.into(),
                 serde_json::json!({
@@ -500,9 +449,6 @@ fn register_adapter_mcp(adapter: &AdapterDef, thing_bin: &str, vault_dir: &str) 
             args.push("--profile");
             args.push(profile);
             entry["args"] = toml_edit::value(args);
-            if drop_legacy {
-                servers.remove(LEGACY_MCP_SERVER_NAME);
-            }
             servers.insert(MCP_SERVER_NAME, toml_edit::Item::Table(entry));
             atomic_write(
                 mcp_path,
@@ -544,7 +490,6 @@ pub fn unregister_mcp(home: &Path, harness: &HarnessId) -> Result<McpUnregistrat
 }
 
 fn remove_mcp_entry(path: &Path, format: &str) -> Result<bool> {
-    let drop_legacy = has_our_legacy_entry(path, format);
     match format {
         "claude_json" | "antigravity_json" | "opencode_json" => {
             let key = if format == "opencode_json" {
@@ -556,10 +501,7 @@ fn remove_mcp_entry(path: &Path, format: &str) -> Result<bool> {
             let removed = root
                 .get_mut(key)
                 .and_then(JsonValue::as_object_mut)
-                .is_some_and(|servers| {
-                    servers.remove(MCP_SERVER_NAME).is_some()
-                        | (drop_legacy && servers.remove(LEGACY_MCP_SERVER_NAME).is_some())
-                });
+                .is_some_and(|servers| servers.remove(MCP_SERVER_NAME).is_some());
             if removed {
                 atomic_write(
                     path,
@@ -579,10 +521,7 @@ fn remove_mcp_entry(path: &Path, format: &str) -> Result<bool> {
             let removed = doc
                 .get_mut("mcp_servers")
                 .and_then(toml_edit::Item::as_table_like_mut)
-                .is_some_and(|servers| {
-                    servers.remove(MCP_SERVER_NAME).is_some()
-                        | (drop_legacy && servers.remove(LEGACY_MCP_SERVER_NAME).is_some())
-                });
+                .is_some_and(|servers| servers.remove(MCP_SERVER_NAME).is_some());
             if removed {
                 atomic_write(
                     path,

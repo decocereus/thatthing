@@ -59,8 +59,7 @@ impl VaultPaths {
     }
 }
 
-/// `$THATTHING_VAULT` when set, else `~/ThatThing`. Callers that open the vault should use
-/// [`crate::resolve_vault_root`], which also moves an install from before the rename.
+/// `$THATTHING_VAULT` when set, else `~/ThatThing`.
 pub fn default_vault_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var(VAULT_ENV) {
         let trimmed = env_dir.trim();
@@ -68,11 +67,9 @@ pub fn default_vault_dir() -> PathBuf {
             return expand_tilde(trimmed);
         }
     }
-    default_vault_dir_in(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
-}
-
-pub fn default_vault_dir_in(home: &Path) -> PathBuf {
-    home.join(DEFAULT_VAULT_DIR_NAME)
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(DEFAULT_VAULT_DIR_NAME)
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {

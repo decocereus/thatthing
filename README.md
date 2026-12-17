@@ -2,7 +2,7 @@
 
 [thatthing.app](https://thatthing.app) · [Remote MCP](#remote-mcp-on-macos)
 
-The Mac app is **That Thing.app**. The CLI is `thing`, and MCP configurations use `thatthing`. The vault lives in `~/ThatThing`. An install from before the rename moves to the new names the first time 0.2.0 starts; [the 0.2.0 release notes](docs/release-notes/0.2.0.md) list what moves.
+The Mac app is **That Thing.app**. The CLI is `thing`, and MCP configurations use `thatthing`. The vault lives in `~/ThatThing`.
 
 Save a reference once, along with the reason you want it. Find it again on your Mac or through any connected MCP client. The vault consists of local Markdown files and attachments. That Thing builds its search index from those files.
 
