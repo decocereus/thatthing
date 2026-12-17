@@ -14,11 +14,13 @@ enum UISnapshotRenderer {
 
         try writeSnapshot(
             OnboardingView(app: app, client: client, finish: {}),
-            size: NSSize(width: 640, height: 480),
+            size: OnboardingView.windowSize,
             appearance: .aqua,
             backdrop: NSColor(Palette.ground),
             to: dir.appendingPathComponent("welcome-light.png")
         )
+        try renderOnboarding(to: dir, client: client, app: app)
+        app.onboardingStep = 0
 
         let context = GrabbedContext(
             url: "https://x.com/example/status/123", title: "How to build an AI agency",
@@ -297,13 +299,99 @@ enum UISnapshotRenderer {
                 to: dir.appendingPathComponent("settings-video-confirm-light.png")
             )
         }
+
+        try renderPermissionsAndFollowUps(to: dir, app: app, client: client)
+    }
+
+    private static func renderPermissionsAndFollowUps(to dir: URL, app: AppModel, client: DaemonClient) throws {
+        let permissions = PermissionsPane.Snapshot(
+            accessibility: true, screenRecording: false,
+            automationDenial: AutomationDenial(appName: "Google Chrome", bundleID: "com.google.Chrome", at: Date()))
+        for dark in [false, true] {
+            try writeSnapshot(
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(SettingsPane.permissions.title).textStyle(.title)
+                    Text(SettingsPane.permissions.subtitle ?? "").textStyle(.body, Palette.text2).padding(.bottom, 14)
+                    PermissionsPane(preview: permissions)
+                }
+                .padding(28)
+                .frame(width: 600, alignment: .topLeading),
+                size: NSSize(width: 600, height: 420),
+                appearance: dark ? .darkAqua : .aqua,
+                backdrop: NSColor(Palette.ground),
+                to: dir.appendingPathComponent(dark ? "settings-permissions-dark.png" : "settings-permissions-light.png"))
+        }
+        app.settingsPane = .permissions
+        try writeSnapshot(
+            SettingsView(app: app, client: client),
+            size: NSSize(width: 760, height: 520),
+            appearance: .aqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("settings-permissions-window-light.png"))
+        app.settingsPane = .general
+
+        let toast = MenuBarToast.ToastState()
+        toast.shown = true
+        toast.tint = Palette.sun
+        toast.notice = AutomationDenial(appName: "Safari", bundleID: "com.apple.Safari", at: Date()).notice
+        for dark in [false, true] {
+            try writeSnapshot(
+                MenuBarToast.ToastBody(state: toast),
+                size: NSSize(width: 360, height: 96),
+                appearance: dark ? .darkAqua : .aqua,
+                backdrop: NSColor(hex: dark ? 0x141518 : 0xE0E1E5),
+                to: dir.appendingPathComponent(dark ? "toast-permission-dark.png" : "toast-permission-light.png"))
+        }
+
+        let rows = try JSONDecoder().decode(
+            [SearchHit].self,
+            from: Data(
+                """
+                [
+                    {"id":"why-article","type":"article","captured_at":"2026-05-17T10:00:00Z","title":"The science of memory","space":"inbox","source_url":"https://example.com/memory","enrichment_status":"failed"},
+                    {"id":"why-kept","type":"note","captured_at":"2026-05-16T10:00:00Z","title":"Kyoto itinerary","space":"travel","intent":"Plan the first morning."},
+                    {"id":"why-video","type":"video","captured_at":"2026-05-15T10:00:00Z","title":"How to shoot on film","space":"inbox","source_url":"https://www.youtube.com/watch?v=example"},
+                    {"id":"why-image","type":"image","captured_at":"2026-05-14T10:00:00Z","title":"Book cover studies","space":"design","intent":"Type pairing ideas."}
+                ]
+                """.utf8))
+        let failed = try JSONDecoder().decode(
+            CaptureItemResponse.self,
+            from: Data(
+                #"{"frontmatter":{"id":"why-article","type":"article","space":"inbox","captured_at":"2026-05-17T10:00:00Z","title":"The science of memory","source_url":"https://example.com/memory","enrichment_status":"failed"}}"#
+                    .utf8))
+        let previousTab = app.tab
+        app.tab = .library
+        app.selectedCaptureID = failed.frontmatter.id
+        for (name, editing, dark) in [
+            ("library-add-why-light", nil, false), ("library-add-why-open-light", "why-video", false),
+            ("library-add-why-open-dark", "why-video", true),
+        ] as [(String, String?, Bool)] {
+            try writeSnapshot(
+                WorkspaceLayout(app: app, client: client, sidebarVisible: .constant(false)) {
+                    LibraryPanes(app: app, items: rows, loaded: true, editingWhyID: editing) {
+                        ItemCard(app: app, client: client, captureID: app.selectedCaptureID, item: failed)
+                    }
+                },
+                size: NSSize(width: 900, height: 560),
+                appearance: dark ? .darkAqua : .aqua,
+                backdrop: NSColor(Palette.ground),
+                to: dir.appendingPathComponent(name + ".png"))
+        }
+        try writeSnapshot(
+            ItemCard(app: app, client: client, captureID: failed.frontmatter.id, item: failed),
+            size: NSSize(width: 560, height: 520),
+            appearance: .darkAqua,
+            backdrop: NSColor(Palette.ground),
+            to: dir.appendingPathComponent("item-not-processed-dark.png"))
+        app.tab = previousTab
+        app.selectedCaptureID = nil
     }
 
     private static func decodedSettings(_ json: String) -> SettingsResponse? {
         try? JSONDecoder().decode(SettingsResponse.self, from: Data(json.utf8))
     }
 
-    private static func writeSnapshot<V: View>(
+    static func writeSnapshot<V: View>(
         _ view: V,
         size: NSSize,
         appearance: NSAppearance.Name,

@@ -36,6 +36,8 @@ struct LibraryPanes<Detail: View>: View {
     @ObservedObject var app: AppModel
     let items: [SearchHit]
     let loaded: Bool
+    /// Snapshot hook: opens the "Add why" field on this row.
+    var editingWhyID: String? = nil
     @ViewBuilder var detail: () -> Detail
     @FocusState private var listFocused: Bool
 
@@ -55,7 +57,7 @@ struct LibraryPanes<Detail: View>: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(items) { hit in
-                        LibraryRow(app: app, hit: hit, selected: hit.id == app.selectedCaptureID)
+                        LibraryRow(app: app, hit: hit, selected: hit.id == app.selectedCaptureID, editingWhy: hit.id == editingWhyID)
                             .id(hit.id)
                     }
                     if loaded && items.isEmpty {
@@ -149,29 +151,41 @@ private struct LibraryRow: View {
     @ObservedObject var app: AppModel
     let hit: SearchHit
     let selected: Bool
+    var editingWhy = false
     @State private var hovering = false
 
     var body: some View {
-        Button {
-            app.selectedCaptureID = hit.id
-        } label: {
-            HStack(spacing: 10) {
-                KindIcon(kind: LibraryKind(type: hit.type), size: 15).frame(width: 18)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(hit.displayTitle).textStyle(.bodyMedium).lineLimit(1)
-                    Text(subtitle).textStyle(.label, Palette.text3).fontWeight(.regular).lineLimit(1)
+        let needsWhy = CaptureFollowUp.needsWhy(hit)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                app.selectedCaptureID = hit.id
+            } label: {
+                HStack(spacing: 10) {
+                    KindIcon(kind: LibraryKind(type: hit.type), size: 15).frame(width: 18)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(hit.displayTitle).textStyle(.bodyMedium).lineLimit(1)
+                        Text(subtitle).textStyle(.label, Palette.text3).fontWeight(.regular).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, needsWhy ? 4 : 12)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
-            .background {
-                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                    .fill(selected ? Palette.raised : (hovering ? Palette.hover : .clear))
+            .buttonStyle(PlainPressStyle())
+            if needsWhy {
+                // Outside the row button so clicks and typing reach the field.
+                AddWhyField(client: app.client, captureID: hit.id, editing: editingWhy)
+                    .padding(.leading, 40)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 10)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(PlainPressStyle())
+        .background {
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                .fill(selected ? Palette.raised : (hovering ? Palette.hover : .clear))
+        }
         .onHover { hovering = $0 }
         .contextMenu { CaptureMenu(app: app, hit: hit) }
     }

@@ -105,6 +105,12 @@ struct ItemCard: View {
                     .padding(.top, 12)
             }
 
+            if CaptureFollowUp.notProcessed(c) {
+                NotProcessedLine(client: client, captureID: c.id) { item = $0 }
+                    .id(c.id)
+                    .padding(.top, 10)
+            }
+
             if let hit = app.matchedSource, hit.id == c.id, let anchor = hit.sourceAnchor {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {

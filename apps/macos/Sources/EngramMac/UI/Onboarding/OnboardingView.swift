@@ -1,15 +1,23 @@
 import AppKit
-import Combine
 import SwiftUI
 
 struct OnboardingView: View {
     @ObservedObject var app: AppModel
     @ObservedObject var client: DaemonClient
+    @StateObject private var model: OnboardingModel
     let finish: () -> Void
 
     @State private var forward = true
 
-    static let stepCount = 5
+    static let stepCount = 6
+    static let windowSize = NSSize(width: 780, height: 640)
+
+    init(app: AppModel, client: DaemonClient, model: OnboardingModel? = nil, finish: @escaping () -> Void) {
+        self.app = app
+        self.client = client
+        self.finish = finish
+        _model = StateObject(wrappedValue: model ?? OnboardingModel(client: client))
+    }
 
     var body: some View {
         ZStack {
@@ -18,14 +26,19 @@ struct OnboardingView: View {
                 switch app.onboardingStep {
                 case 0: WelcomeStep(next: next)
                 case 1: VaultStep(client: client, next: next)
-                case 2: FirstThoughtStep(app: app, client: client, next: next)
-                case 3: PermissionsStep(next: next)
-                case 4: AgentsStep(app: app, client: client, next: next)
-                default: ProofStep(app: app, client: client, finish: finish)
+                case 2: AgentsStep(model: model.agents, client: client, next: next)
+                case 3: ProfileStep(model: model.profile, draft: model.profile.draft, next: next)
+                case 4: ProjectsStep(model: model.projects, next: next)
+                case 5: SavesStep(model: model.saves, created: model.projects.created, next: next)
+                case 6: TryStep(model: model.tryIt, client: client, projects: model.tryProjects, rules: model.agents, next: next)
+                default: DoneStep(app: app, finish: finish)
                 }
             }
             .id(app.onboardingStep)
             .transition(stepTransition)
+        }
+        .task(id: app.onboardingStep) {
+            if app.onboardingStep >= 5 { await model.projects.loadExisting() }
         }
         .animation(Motion.reduceMotion ? nil : Motion.reveal, value: app.onboardingStep)
     }
@@ -40,15 +53,17 @@ struct OnboardingView: View {
 
     private func next() {
         forward = true
-        app.onboardingStep = min(app.onboardingStep + 1, Self.stepCount)
+        app.onboardingStep = min(app.onboardingStep + 1, Self.stepCount + 1)
     }
 }
 
-private struct StepFrame<Content: View, Action: View>: View {
+struct StepFrame<Content: View, Action: View>: View {
     let step: Int
     var eyebrow: String? = nil
     let title: String
     let message: String
+    /// Long bodies scroll inside the step while the footer stays put.
+    var scrolls = true
     @ViewBuilder var content: () -> Content
     @ViewBuilder var action: () -> Action
 
@@ -61,19 +76,31 @@ private struct StepFrame<Content: View, Action: View>: View {
             Text(message)
                 .textStyle(.bodyLarge, Palette.text2)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 440, alignment: .leading)
-            content()
-                .padding(.top, 22)
-            Spacer(minLength: 16)
-            HStack(alignment: .center) {
+                .frame(maxWidth: 480, alignment: .leading)
+            Group {
+                if scrolls {
+                    ScrollView {
+                        content()
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .padding(.trailing, 6)
+                    }
+                    .scrollIndicators(.automatic)
+                } else {
+                    content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+            .padding(.top, 22)
+            HStack(alignment: .center, spacing: 12) {
                 ProgressDashes(current: step)
                 Spacer()
                 action()
             }
+            .padding(.top, 16)
         }
         .padding(.horizontal, 40)
         .padding(.top, 52)
-        .padding(.bottom, 32)
+        .padding(.bottom, 28)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
@@ -93,7 +120,7 @@ private struct ProgressDashes: View {
     }
 }
 
-private struct QuietLink: View {
+struct QuietLink: View {
     let title: String
     let action: () -> Void
     init(_ title: String, action: @escaping () -> Void) {
@@ -103,6 +130,152 @@ private struct QuietLink: View {
     var body: some View {
         Button(action: action) { Text(title).textStyle(.body, Palette.text3) }
             .buttonStyle(PlainPressStyle())
+    }
+}
+
+/// An accent text button, for inline links such as "See the lines".
+struct InlineLink: View {
+    let title: String
+    let action: () -> Void
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+    var body: some View {
+        Button(action: action) { Text(title).textStyle(.secondary, Palette.accent) }
+            .buttonStyle(PlainPressStyle())
+    }
+}
+
+struct PulsingDot: View {
+    var color: Color = Palette.accent
+    var still = false
+    @State private var on = false
+
+    var body: some View {
+        Dot(color: color, size: 8)
+            .scaleEffect(on ? 0.8 : 1)
+            .opacity(on ? 0.25 : 1)
+            .frame(width: 8, height: 14)
+            .onAppear {
+                guard !still, !Motion.reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) { on = true }
+            }
+    }
+}
+
+/// A status line with a dot, for reading and waiting states.
+struct LoadingLine: View {
+    let text: String
+    var still = false
+    var body: some View {
+        HStack(spacing: 10) {
+            PulsingDot(color: still ? Palette.text3 : Palette.accent, still: still)
+            Text(text).textStyle(.body, Palette.text2).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 12)
+    }
+}
+
+struct Chip: View {
+    let text: String
+    var color: Color = Palette.text2
+    var dot: Color? = nil
+    var body: some View {
+        HStack(spacing: 5) {
+            if let dot { Dot(color: dot, size: 7) }
+            Text(text).font(Typeface.geist(11, weight: 500)).foregroundStyle(color).lineLimit(1)
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 20)
+        .background(RoundedRectangle(cornerRadius: Radius.chip, style: .continuous).fill(Palette.raised))
+        .fixedSize()
+    }
+}
+
+struct CheckBox: View {
+    let isOn: Bool
+    var body: some View {
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(isOn ? Palette.accent : Palette.panel)
+            .overlay {
+                if isOn {
+                    IconView(.check, size: 11, lineWidth: 2).foregroundStyle(Palette.onAccent)
+                } else {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Palette.line2, lineWidth: 1)
+                }
+            }
+            .frame(width: 15, height: 15)
+    }
+}
+
+/// A SettingRow with a switch and an optional inline link after the detail.
+struct SwitchRow: View {
+    let title: String
+    let detail: String
+    @Binding var isOn: Bool
+    var link: (title: String, action: () -> Void)? = nil
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).textStyle(.bodyLarge)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(detail).textStyle(.secondary, Palette.text2).fixedSize(horizontal: false, vertical: true)
+                    if let link { InlineLink(link.title, action: link.action) }
+                }
+            }
+            Spacer(minLength: 12)
+            Toggle("", isOn: $isOn)
+                .toggleStyle(QuietToggleStyle())
+                .accessibilityLabel(Text(title))
+        }
+        .padding(.vertical, 12)
+        .frame(minHeight: 50)
+        .hairline(.top)
+    }
+}
+
+struct MonoCard: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11.5, design: .monospaced))
+            .lineSpacing(3)
+            .foregroundStyle(Palette.text2)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .ringed(Palette.panel, radius: Radius.card, ring: Palette.line)
+    }
+}
+
+struct Hint: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).textStyle(.secondary, Palette.text3).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct InlineError: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).textStyle(.secondary, Palette.accent).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+extension View {
+    /// The single-line field look used across onboarding.
+    func fieldBox(height: CGFloat = 30) -> some View {
+        textFieldStyle(.plain)
+            .textStyle(.body)
+            .padding(.horizontal, 10)
+            .frame(height: height)
+            .ringed(Palette.panel, radius: 8, ring: Palette.line2)
     }
 }
 
@@ -128,10 +301,12 @@ private struct WelcomeStep: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             if let artwork = Self.artwork {
-                Image(nsImage: artwork)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 298, height: 480, alignment: .trailing)
+                Color.clear
+                    .frame(width: 298)
+                    .frame(maxHeight: .infinity)
+                    .overlay(alignment: .trailing) {
+                        Image(nsImage: artwork).resizable().scaledToFill()
+                    }
                     .clipped()
                     .accessibilityHidden(true)
             }
@@ -152,6 +327,7 @@ private struct VaultStep: View {
                 }
                 .buttonStyle(.outlineSmall)
             }
+            .frame(maxWidth: 560)
         } action: {
             Button("Continue", action: next).buttonStyle(.primary).keyboardShortcut(.defaultAction)
         }
@@ -164,420 +340,5 @@ private struct VaultStep: View {
     private var detail: String {
         guard let count = client.status?.captureCount else { return "Starting That Thing…" }
         return count == 0 ? "New folder · 0 files" : "\(count) saves already here"
-    }
-}
-
-private struct FirstThoughtStep: View {
-    @ObservedObject var app: AppModel
-    @ObservedObject var client: DaemonClient
-    let next: () -> Void
-    @State private var startCount: Int?
-    @State private var saved: SearchHit?
-
-    var body: some View {
-        StepFrame(
-            step: 2, title: "Save your first thought", message: "Press the shortcut anywhere and type anything. This is the whole habit."
-        ) {
-            VStack(alignment: .leading, spacing: 0) {
-                SettingRow(title: "Capture shortcut", detail: "Click to record another") {
-                    ShortcutRecorder(app: app)
-                }
-                HStack(spacing: 10) {
-                    if let saved {
-                        Dot(color: Palette.ok, size: 7)
-                        Text("Saved “\(saved.title)”").textStyle(.bodyMedium).lineLimit(1)
-                    } else {
-                        PulsingDot()
-                        Text("Waiting for your first thought").textStyle(.bodyMedium, Palette.accent)
-                        Spacer()
-                        QuietLink("Open it for me") { app.openCapture() }
-                    }
-                }
-                .padding(.top, 14)
-                .hairline(.top)
-            }
-        } action: {
-            if saved != nil {
-                Button("Continue", action: next).buttonStyle(.primary).keyboardShortcut(.defaultAction)
-            } else {
-                HStack(spacing: 16) {
-                    Text("Nothing leaves this Mac").textStyle(.secondary, Palette.text3)
-                    QuietLink("Skip", action: next)
-                }
-            }
-        }
-        .onAppear { startCount = client.status?.captureCount }
-        .onChange(of: client.status?.captureCount) { _, count in
-            guard let count else { return }
-            guard let start = startCount else {
-                startCount = count
-                return
-            }
-            if count > start { Task { await loadLatest() } }
-        }
-    }
-
-    private func loadLatest() async {
-        let latest = try? await client.fetchCaptures(CaptureQuery(limit: 1)).first
-        withAnimation(Motion.settle) { saved = latest }
-    }
-}
-
-private struct PulsingDot: View {
-    @State private var on = false
-    var body: some View {
-        ZStack {
-            Circle().fill(Palette.accent.opacity(0.25)).frame(width: 14, height: 14).scaleEffect(on ? 1 : 0.4).opacity(on ? 0 : 1)
-            Dot(color: Palette.accent, size: 7)
-        }
-        .frame(width: 14, height: 14)
-        .onAppear {
-            guard !Motion.reduceMotion else { return }
-            withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) { on = true }
-        }
-    }
-}
-
-private struct Permission: Identifiable {
-    let id: String
-    let title: String
-    let pane: String
-    let why: String
-    let check: () -> Bool
-
-    static let all: [Permission] = [
-        Permission(
-            id: "accessibility", title: "Let That Thing see what you're looking at", pane: "Accessibility",
-            why: "So capture can pick up the page and the text you selected. Nothing is read until you press the shortcut.",
-            check: { AXIsProcessTrusted() }
-        ),
-        Permission(
-            id: "screen", title: "Let That Thing read screenshots", pane: "Screen Recording",
-            why: "So text in a screenshot you save can be searched. It's read on this Mac.",
-            check: { CGPreflightScreenCaptureAccess() }
-        ),
-        Permission(
-            id: "automation", title: "Let That Thing read your browser's tab", pane: "Automation",
-            why: "So a page saves with its real address. macOS asks once per browser, the first time you capture from it.",
-            check: { false }
-        ),
-    ]
-
-    var settingsURL: URL? {
-        let anchor =
-            switch id {
-            case "accessibility": "Privacy_Accessibility"
-            case "screen": "Privacy_ScreenCapture"
-            default: "Privacy_Automation"
-            }
-        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
-    }
-
-    /// Automation can't be dragged in; macOS prompts on first use instead.
-    var isDragged: Bool { id != "automation" }
-}
-
-private struct PermissionsStep: View {
-    let next: () -> Void
-    @State private var index = 0
-    @State private var granted = false
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
-    private var permission: Permission { Permission.all[index] }
-
-    var body: some View {
-        StepFrame(
-            step: 3,
-            eyebrow: "permission \(index + 1) of \(Permission.all.count)",
-            title: permission.title,
-            message: permission.why
-        ) {
-            HStack(alignment: .center, spacing: 18) {
-                if permission.isDragged {
-                    VStack(alignment: .leading, spacing: 12) {
-                        AppTile()
-                        Text("Drag That Thing into the \(permission.pane) list.").textStyle(.secondary, Palette.text3)
-                    }
-                    DragArrow()
-                    SettingsMock(pane: permission.pane, granted: granted)
-                } else {
-                    SettingsMock(pane: permission.pane, granted: granted, message: "Asked the first time")
-                }
-            }
-            .id(permission.id)
-        } action: {
-            HStack(spacing: 16) {
-                QuietLink(granted ? "" : "Skip this one", action: advance)
-                if granted {
-                    Button("Continue", action: advance).buttonStyle(.primary).keyboardShortcut(.defaultAction)
-                } else if permission.isDragged {
-                    Button("Open System Settings", action: openSettings).buttonStyle(.primary)
-                } else {
-                    Button("Got it", action: advance).buttonStyle(.primary).keyboardShortcut(.defaultAction)
-                }
-            }
-        }
-        .onAppear { granted = permission.check() }
-        .onReceive(timer) { _ in
-            let now = permission.check()
-            if now != granted { withAnimation(Motion.settle) { granted = now } }
-        }
-    }
-
-    private func openSettings() {
-        if DevSpace.isOn { return }
-        if permission.id == "accessibility" { ContextGrabber.requestAccessibilityPermission() }
-        if permission.id == "screen" { CGRequestScreenCaptureAccess() }
-        if let url = permission.settingsURL { NSWorkspace.shared.open(url) }
-    }
-
-    private func advance() {
-        if index + 1 < Permission.all.count {
-            withAnimation(Motion.reveal) {
-                index += 1
-                granted = permission.check()
-            }
-        } else {
-            next()
-        }
-    }
-}
-
-private struct AppTile: View {
-    var body: some View {
-        HStack(spacing: 10) {
-            EngramMark(size: 26, tile: true)
-            Text("That Thing").textStyle(.bodyLarge)
-            Spacer(minLength: 18)
-            IconView(.grip, size: 14).foregroundStyle(Palette.text3)
-        }
-        .padding(.horizontal, 12)
-        .frame(width: 190, height: 46)
-        .raisedSurface(radius: 12)
-        .rotationEffect(.degrees(-2))
-        .onDrag { NSItemProvider(contentsOf: Bundle.main.bundleURL) ?? NSItemProvider() }
-        .help("Drag into System Settings")
-    }
-}
-
-private struct DragArrow: View {
-    var body: some View {
-        Path { p in
-            p.move(to: CGPoint(x: 0, y: 6))
-            p.addQuadCurve(to: CGPoint(x: 44, y: 26), control: CGPoint(x: 30, y: 2))
-            p.move(to: CGPoint(x: 36, y: 26))
-            p.addLine(to: CGPoint(x: 44, y: 26))
-            p.addLine(to: CGPoint(x: 44, y: 18))
-        }
-        .stroke(Palette.text3, style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [3, 3]))
-        .frame(width: 46, height: 30)
-    }
-}
-
-private struct SettingsMock: View {
-    let pane: String
-    let granted: Bool
-    var message = "Drop here"
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(pane).textStyle(.bodyMedium)
-            ForEach(0..<2, id: \.self) { _ in
-                HStack(spacing: 10) {
-                    RoundedRectangle(cornerRadius: 4).fill(Palette.raised).frame(width: 16, height: 16)
-                    Text("Another app").textStyle(.body, Palette.text2)
-                }
-            }
-            Group {
-                if granted {
-                    HStack(spacing: 8) {
-                        EngramMark(size: 16, tile: true)
-                        Text("That Thing").textStyle(.bodyMedium)
-                        Spacer()
-                        IconView(.check, size: 13).foregroundStyle(Palette.ok)
-                    }
-                    .padding(.horizontal, 10)
-                } else {
-                    Text(message).textStyle(.body, Palette.text2).frame(maxWidth: .infinity)
-                }
-            }
-            .frame(height: 36)
-            .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(
-                        granted ? Palette.ok.opacity(0.6) : Palette.text3, style: StrokeStyle(lineWidth: 1, dash: granted ? [] : [4, 3]))
-            }
-        }
-        .padding(14)
-        .frame(width: 220)
-        .ringed(Palette.panel, radius: 12, ring: Palette.line2)
-    }
-}
-
-private struct AgentsStep: View {
-    @ObservedObject var app: AppModel
-    @ObservedObject var client: DaemonClient
-    let next: () -> Void
-    @State private var chosen: Set<String> = []
-    @State private var harnesses: [HarnessStatus] = []
-    @State private var sawT3Code = false
-    @State private var seeded = false
-    @State private var busy = false
-    @State private var failed: [String] = []
-
-    private var showT3Code: Bool {
-        sawT3Code || T3CodeApp.isInstalledOnMac || harnesses.first(where: { $0.id == "t3-code" })?.installed == true
-    }
-
-    private var found: [HarnessReport] {
-        let order = AgentCatalog.supported.map(\.slug)
-        return (client.scan?.harnesses ?? [])
-            .filter(\.detected)
-            .sorted { (order.firstIndex(of: $0.slug) ?? 99) < (order.firstIndex(of: $1.slug) ?? 99) }
-    }
-
-    var body: some View {
-        StepFrame(
-            step: 4, title: "Connect your agents",
-            message: "Turn on the ones you use. Each connected app can search and save through MCP."
-        ) {
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(found) { agent in
-                        SettingRow(title: agent.displayName, detail: agent.isEngramConnected ? "Already connected" : nil) {
-                            Toggle("", isOn: binding(agent))
-                                .toggleStyle(QuietToggleStyle())
-                                .disabled(agent.isEngramConnected)
-                        }
-                    }
-                    if showT3Code {
-                        T3CodeSetupRow(client: client, harnesses: $harnesses)
-                    }
-                    if found.isEmpty && !showT3Code {
-                        Text(client.scan == nil ? "Looking for agents…" : "No agents found. You can connect one later in Settings.")
-                            .textStyle(.body, Palette.text2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 12)
-                            .hairline(.top)
-                    }
-                    if !failed.isEmpty {
-                        Text("Couldn't connect \(failed.joined(separator: ", ")). Try again in Settings.")
-                            .textStyle(.secondary, Palette.accent)
-                            .padding(.top, 10)
-                    }
-                }
-            }
-            .scrollIndicators(.never)
-            .frame(maxHeight: 250)
-        } action: {
-            HStack(spacing: 16) {
-                QuietLink("Later", action: next)
-                Button(busy ? "Connecting…" : "Continue", action: connect)
-                    .buttonStyle(.primary)
-                    .disabled(busy)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .task {
-            if client.scan == nil { await client.fetchScan() }
-            harnesses = (try? await client.fetchHarnessStatus(recheck: false)) ?? []
-            if harnesses.first(where: { $0.id == "t3-code" })?.installed == true {
-                sawT3Code = true
-            }
-            seed()
-        }
-        .onChange(of: harnesses.first(where: { $0.id == "t3-code" })?.installed) { _, installed in
-            if installed == true { sawT3Code = true }
-        }
-        .onChange(of: client.scan) { _, _ in seed() }
-    }
-
-    private func seed() {
-        guard !seeded, client.scan != nil else { return }
-        seeded = true
-        chosen = Set(found.filter { !$0.isEngramConnected }.map(\.slug))
-    }
-
-    private func binding(_ agent: HarnessReport) -> Binding<Bool> {
-        Binding(
-            get: { agent.isEngramConnected || chosen.contains(agent.slug) },
-            set: { on in if on { chosen.insert(agent.slug) } else { chosen.remove(agent.slug) } }
-        )
-    }
-
-    private func connect() {
-        let targets = found.filter { chosen.contains($0.slug) && !$0.isEngramConnected }
-        guard !targets.isEmpty, !DevSpace.isOn else {
-            next()
-            return
-        }
-        busy = true
-        Task {
-            var failures: [String] = []
-            for agent in targets {
-                do { try await client.registerMcp(harness: agent.slug) } catch { failures.append(agent.displayName) }
-            }
-            busy = false
-            failed = failures
-            if failures.isEmpty { next() }
-        }
-    }
-}
-
-private struct ProofStep: View {
-    @ObservedObject var app: AppModel
-    @ObservedObject var client: DaemonClient
-    let finish: () -> Void
-    @State private var latest: SearchHit?
-    @State private var shown = false
-
-    var body: some View {
-        StepFrame(step: 5, title: "Now ask any agent", message: "Open one and ask what you just saved.") {
-            VStack(alignment: .trailing, spacing: 16) {
-                Text("What did I just save?")
-                    .textStyle(.bodyLarge)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(Capsule().fill(Palette.raised))
-                VStack(alignment: .leading, spacing: 4) {
-                    if let latest {
-                        Text(answerLead(latest)).textStyle(.bodyLarge, Palette.text2)
-                        Text("“\(latest.title)”").textStyle(.bodyLarge)
-                    } else {
-                        Text("Nothing yet. Save a thought and any connected agent can find it.").textStyle(.bodyLarge, Palette.text2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .opacity(shown ? 1 : 0)
-                .offset(y: shown ? 0 : 6)
-
-            }
-        } action: {
-            Button("Open That Thing") {
-                app.tab = .ask
-                finish()
-            }
-            .buttonStyle(.primary)
-            .keyboardShortcut(.defaultAction)
-        }
-        .task {
-            latest = try? await client.fetchCaptures(CaptureQuery(limit: 1)).first
-            try? await Task.sleep(for: .milliseconds(Motion.reduceMotion ? 0 : 500))
-            withAnimation(Motion.settle) { shown = true }
-        }
-    }
-
-    private func answerLead(_ hit: SearchHit) -> String {
-        let kind = LibraryKind(type: hit.type) == .notes ? "One thought" : "One save"
-        guard let date = Format.date(hit.capturedAt) else { return "\(kind):" }
-        let minutes = Int(Date().timeIntervalSince(date) / 60)
-        let ago: String =
-            switch minutes {
-            case ..<1: "just now"
-            case 1: "a minute ago"
-            case 2..<60: "\(minutes) minutes ago"
-            default: When.long(hit.capturedAt).lowercased()
-            }
-        return "\(kind), \(ago):"
     }
 }

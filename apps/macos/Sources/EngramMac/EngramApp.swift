@@ -73,6 +73,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         app.showLibraryWindow = { [weak self] in self?.showMain() }
         app.openCapture = { [weak self] in self?.showCapture() }
         app.openOnboarding = { [weak self] in self?.showOnboarding() }
+        WeeklyReview.onOpen = { [weak self] in
+            self?.app.tab = .library
+            self?.showMain()
+        }
+        WeeklyReview.installDelegate()
         app.changeShortcut = { [weak self] action, shortcut in
             guard let self, self.app.conflict(for: action, shortcut: shortcut) == nil else { return false }
             if !DevSpace.isOn {
@@ -93,6 +98,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         capture.confirm = { [weak self] prefix, name, count, tint in
             self?.confirmSave(prefix: prefix, name: name, count: count, tint: tint)
+        }
+        capture.notify = { [weak self] text in
+            guard let self else { return }
+            self.toast.notice(text, below: self.statusItem?.button?.window?.frame)
         }
 
         if !DevSpace.isOn { registerShortcuts() }
@@ -170,6 +179,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self?.showOnboarding()
             }
         }
+        if let dir = env["ENGRAM_DEV_WINDOW_SNAPSHOT"], !dir.isEmpty {
+            Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.writeOnboardingSnapshot(to: dir) }
+            }
+        }
+    }
+
+    /// Dev only: writes the onboarding window as a 2x PNG so an offscreen run can be checked.
+    private func writeOnboardingSnapshot(to dir: String) {
+        guard let view = onboardingWindow?.contentView, onboardingWindow?.isVisible == true else { return }
+        let size = view.bounds.size
+        guard
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return }
+        rep.size = size
+        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else { return }
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let url = URL(fileURLWithPath: dir).appendingPathComponent("onboarding-step-\(app.onboardingStep).png")
+        try? png.write(to: url)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -305,7 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func makeOnboardingWindow() -> NSWindow {
-        let size = NSSize(width: 640, height: 480)
+        let size = OnboardingView.windowSize
         let window = MainWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable, .fullSizeContentView],

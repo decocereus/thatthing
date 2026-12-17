@@ -42,6 +42,11 @@ enum ContextGrabber {
         case nonWebActiveTab(rawURL: String)
         case noWindow
         case failed(errorNumber: Int?, message: String?)
+
+        var browserAnswered: Bool {
+            if case .failed = self { return false }
+            return true
+        }
     }
 
     private static var dialectCache: [String: ScriptDialect] = [:]
@@ -54,7 +59,9 @@ enum ContextGrabber {
         if let app, let bundleId = app.bundleIdentifier {
             let dialect = detectScriptDialect(for: app, bundleId: bundleId)
             if let script = tabScript(for: dialect, bundleId: bundleId) {
-                switch runTabScript(script, appName: appName) {
+                let result = runTabScript(script, appName: appName)
+                if result.browserAnswered { PermissionPrompts().recordAutomationAllowed(bundleID: bundleId) }
+                switch result {
                 case .webPage(let ctx):
                     let enriched = withTarget(ctx, app: app)
                     logGrab(appName: appName, strategy: "applescript", context: enriched)
@@ -88,6 +95,10 @@ enum ContextGrabber {
                             "error_number": errorNumber.map(String.init) ?? "",
                             "error_message": message ?? "",
                         ])
+                    // Automation denied: remember it so the capture panel can explain it once.
+                    if PermissionPrompts.isAutomationDenied(errorNumber: errorNumber) {
+                        PermissionPrompts().recordAutomationDenial(appName: appName, bundleID: bundleId)
+                    }
                 }
             }
         }

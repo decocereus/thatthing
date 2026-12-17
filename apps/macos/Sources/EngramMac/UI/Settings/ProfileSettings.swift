@@ -11,12 +11,17 @@ struct ProfilePane: View {
     @State private var saving = false
     @State private var showSnippetPreview = false
     @State private var feedback: (text: String, ok: Bool)?
+    @State private var aboutMe: ProfileSource?
+    @StateObject private var builder: ProfileDraftModel
 
     private let preview: Bool
 
-    init(client: DaemonClient, preview: ProfileResponse? = nil) {
+    init(client: DaemonClient, preview: ProfileResponse? = nil, previewDraft: ProfileDraftResponse? = nil) {
         self.client = client
         self.preview = preview != nil
+        let builder = ProfileDraftModel(client: client, live: preview == nil)
+        if let previewDraft { builder.show(previewDraft) }
+        _builder = StateObject(wrappedValue: builder)
         _profile = State(initialValue: preview)
         _baseContent = State(initialValue: preview?.content ?? "")
         _draft = State(initialValue: preview?.content ?? "")
@@ -42,6 +47,7 @@ struct ProfilePane: View {
             ) {
                 feedback = ("Copied export prompt (\(profile?.exportPromptVersion ?? "v1"))", true)
             }
+            buildFromNotes
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -121,7 +127,7 @@ struct ProfilePane: View {
 
             SettingRow(
                 title: "Optional harness snippet",
-                detail: "That Thing never edits ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md. Preview and copy only if you want it."
+                detail: "Preview it and copy it into ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md yourself if you want it."
             ) {
                 HStack(spacing: 8) {
                     Button(showSnippetPreview ? "Hide" : "Preview") {
@@ -150,7 +156,11 @@ struct ProfilePane: View {
                     .padding(.bottom, 14)
             }
         }
-        .task { if !preview { await load(initial: true) } }
+        .task {
+            guard !preview else { return }
+            await load(initial: true)
+            aboutMe = try? await client.fetchProfileSources().sources.first { $0.id == "vault-about-me" }
+        }
         .onChange(of: client.revision) { _, _ in
             Task { await load(initial: false) }
         }
@@ -206,6 +216,60 @@ struct ProfilePane: View {
                 feedback = ("Couldn't save profile. \(error.localizedDescription)", false)
             }
         }
+    }
+}
+
+extension ProfilePane {
+    private var aboutMeCount: Int { aboutMe?.available == true ? aboutMe?.count ?? 0 : 0 }
+
+    private var buildDetail: String {
+        guard aboutMeCount > 0, let aboutMe else {
+            return "Needs notes about you in your library. None found yet."
+        }
+        let source = aboutMe.detail.isEmpty ? OnboardingText.plural(aboutMe.count, "note") : aboutMe.detail
+        return "Drafts a profile from \(source). You check every line before it's saved."
+    }
+
+    @ViewBuilder
+    var buildFromNotes: some View {
+        SettingRow(title: "Build from my notes", detail: buildDetail) {
+            Button("Build") { Task { await builder.read(sources: ["vault-about-me"]) } }
+                .buttonStyle(.outlineSmall)
+                .disabled(aboutMeCount == 0 || builder.phase != .idle && !isFailed)
+        }
+        switch builder.phase {
+        case .idle:
+            EmptyView()
+        case .reading:
+            LoadingLine(text: "Reading your notes and drafting your profile…")
+        case .failed(let message):
+            InlineError(message).padding(.bottom, 12)
+        case .ready:
+            VStack(alignment: .leading, spacing: 10) {
+                ProfileDraftReview(model: builder, savedTo: Format.displayPath(profile?.path ?? "profile.md"))
+                HStack(spacing: 8) {
+                    Button("Save") {
+                        draft = builder.markdown
+                        builder.cancel()
+                        save(force: false)
+                    }
+                    .buttonStyle(.primarySmall)
+                    .disabled(saving || builder.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Cancel") { builder.cancel() }
+                        .buttonStyle(.outlineSmall)
+                    if !builder.editingText {
+                        Button("Edit as text") { builder.beginTextEdit() }
+                            .buttonStyle(.outlineSmall)
+                    }
+                }
+            }
+            .padding(.bottom, 14)
+        }
+    }
+
+    private var isFailed: Bool {
+        if case .failed = builder.phase { return true }
+        return false
     }
 }
 

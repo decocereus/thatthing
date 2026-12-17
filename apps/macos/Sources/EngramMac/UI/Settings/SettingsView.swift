@@ -3,13 +3,14 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case general, capture, agents, profile, sync, vault, updates, about
+    case general, capture, permissions, agents, profile, sync, vault, updates, about
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .general: "General"
         case .capture: "Capture"
+        case .permissions: "Permissions"
         case .agents: "Agents"
         case .profile: "Profile"
         case .sync: "Sync and devices"
@@ -23,6 +24,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .general: nil
         case .capture: "Click a shortcut to change it. Press Delete to reset it."
+        case .permissions: "macOS asks for each one the first time a feature needs it. Fix them here."
         case .agents: "Tools that can read and add to your brain."
         case .profile: "Your profile syncs with your vault. Agent configuration files stay untouched."
         case .sync: "That Thing sync encrypts your vault on this Mac. Files imports are separate."
@@ -68,6 +70,7 @@ struct SettingsView: View {
         switch app.settingsPane {
         case .general: GeneralPane(app: app)
         case .capture: CapturePane(app: app)
+        case .permissions: PermissionsPane()
         case .agents: AgentsPane(app: app, client: client)
         case .profile: ProfilePane(client: client)
         case .sync: SyncPane(app: app, client: client)

@@ -19,8 +19,12 @@ final class CaptureController {
     private var appToRestore: NSRunningApplication?
     private var isSuspended = false
     private var saveGeneration = 0
+    private var pendingAccessibilityPrompt = false
+    private let permissions = PermissionPrompts()
 
     var confirm: (_ message: String, _ area: String?, _ count: Int?, _ tint: Color) -> Void = { _, _, _, _ in }
+    /// Shows a longer one-time explanation under the menu bar icon, such as a missing permission.
+    var notify: (_ text: String) -> Void = { _ in }
 
     init(app: AppModel) {
         self.app = app
@@ -66,6 +70,19 @@ final class CaptureController {
         if hadDraft { model.reopenedWithDraft() } else { model.refile() }
         installMonitors(for: panel)
         ensureKeyFocus(panel)
+        checkPermissionsOnOpen()
+    }
+
+    /// Accessibility is asked for once, after this panel closes, because the system prompt takes
+    /// focus and would dismiss the panel. A browser that refused Automation is explained once.
+    private func checkPermissionsOnOpen() {
+        guard !DevSpace.isOn else { return }
+        if permissions.claimAccessibilityPrompt(trusted: AXIsProcessTrusted(), attachContext: CaptureSettings.attachContext) {
+            pendingAccessibilityPrompt = true
+        }
+        if let denial = permissions.claimAutomationNotice() {
+            notify(denial.notice)
+        }
     }
 
     func hide(restoreApp: Bool = true) {
@@ -81,6 +98,10 @@ final class CaptureController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.presentation.shown else { return }
             panel.orderOut(nil)
+            if self.pendingAccessibilityPrompt {
+                self.pendingAccessibilityPrompt = false
+                ContextGrabber.requestAccessibilityPermission()
+            }
             if case .ask = self.model.view {
                 self.model.clearDraft()
             } else if !self.model.hasUserDraft {
@@ -313,11 +334,16 @@ final class CaptureController {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         process.arguments = ["-i", "-x", file.path]
+        // Without Screen Recording the picture holds only the desktop and this app. Ask once, still take it,
+        // and explain afterwards so the note isn't in the shot.
+        let explain = !DevSpace.isOn && permissions.claimScreenRecordingPrompt(granted: CGPreflightScreenCaptureAccess())
+        if explain { CGRequestScreenCaptureAccess() }
         process.terminationHandler = { [weak self] _ in
             let data = try? Data(contentsOf: file)
             try? FileManager.default.removeItem(at: file)
             Task { @MainActor in
                 guard let self else { return }
+                if explain { self.notify(PermissionNotice.screenRecording) }
                 if let data { self.model.attachImage(data, source: "Screenshot") }
                 panel.orderFrontRegardless()
                 panel.makeKey()
