@@ -273,11 +273,18 @@ pub(crate) async fn mcp_http_post(
         .with_profile_observer(Arc::new(move || {
             profile_ev.emit(DaemonEventKind::ProfileChanged, None);
         }));
+    if let Some(home) = st.harness_home_override() {
+        server = server.with_harness_home(home.clone());
+    }
     if let Some(name) = &caller.remote {
         let paths = VaultPaths::from_root(&st.vault_root);
         if let Err(e) = record_remote_client(&paths, name, effective_agent.as_deref()) {
             tracing::warn!("could not record the visit from remote client {name}: {e:#}");
         }
+        server = server.with_remote_client(name);
+    }
+    if let Some(app) = &effective_agent {
+        server = server.with_client_app(app);
     }
     if let Some(profile) = &caller.profile {
         // A named token proves who is calling, so its name replaces whatever the client says it is.

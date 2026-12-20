@@ -17,8 +17,9 @@ pub mod secrets;
 pub mod sensitive;
 
 pub use adapters::{
-    McpRegistration, McpUnregistration, harness_detected, register_mcp, register_mcp_all,
-    scan_machine, scan_machine_with_home, unregister_mcp,
+    McpRegistration, McpUnregistration, SharedMcpHostReport, harness_detected, register_mcp,
+    register_mcp_all, scan_machine, scan_machine_with_home, scan_shared_mcp_hosts,
+    scan_shared_mcp_hosts_with_home, unregister_mcp,
 };
 pub use agent_rules::{
     RULES_END, RULES_START, RULES_TEXT, install_rules, parse_rules_harnesses, remove_rules,

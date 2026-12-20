@@ -292,6 +292,10 @@ impl DaemonState {
         self
     }
 
+    pub(crate) fn harness_home_override(&self) -> Option<&PathBuf> {
+        self.harness_home.as_ref()
+    }
+
     pub(crate) fn harness_home(&self) -> Result<PathBuf, ApiError> {
         self.harness_home
             .clone()

@@ -3052,6 +3052,14 @@ async fn named_tokens_pick_their_own_permissions_and_show_when_they_were_seen() 
     let reply: Value = serde_json::from_str(&out).unwrap();
     let report: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["connection"]["connected"], true);
+    assert_eq!(report["connection"]["transport"], "remote");
+    assert_eq!(report["connection"]["remote_client"], "zuko");
+    assert_eq!(report["connection"]["shared_token"], false);
+    assert_eq!(report["connection"]["profile"], "zuko");
+    assert_eq!(report["connection"]["app"], "admin");
+    assert_eq!(report["harnesses_scope"], "vault_host");
+    assert!(report["scope_note"].is_string());
     let names: Vec<_> = report["remote_clients"]
         .as_array()
         .unwrap()

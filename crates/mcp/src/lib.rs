@@ -16,9 +16,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thatthing_core::{
     PROFILE_EXPORT_PROMPT_V1, PROFILE_EXPORT_VERSION, PROFILE_INTERVIEW_PROMPT_V1, ProfileEdit,
-    ProfileWriteOutcome, VaultPaths, capture_history_dir, edit_profile, find_version,
-    list_remote_clients, list_versions, load_or_init_config, load_profile, parse_capture_markdown,
-    profile_versions, scan_machine,
+    ProfileWriteOutcome, SHARED_REMOTE_CLIENT, VaultPaths, capture_history_dir, edit_profile,
+    find_version, list_remote_clients, list_versions, load_or_init_config, load_profile,
+    parse_capture_markdown, profile_versions, scan_machine, scan_machine_with_home,
+    scan_shared_mcp_hosts, scan_shared_mcp_hosts_with_home,
 };
 use thatthing_index::{
     BrainGraphOptions, BrainIndex, BrainRoot, CaptureFilter, SemanticEngine, VaultStore,
@@ -62,6 +63,9 @@ pub struct McpServer {
     offline: bool,
     semantic: OnceCell<Option<Arc<SemanticEngine>>>,
     agent_name: std::sync::Mutex<Option<String>>,
+    client_app: Option<String>,
+    remote_client: Option<String>,
+    harness_home: Option<PathBuf>,
     launch_profile: Option<String>,
     read_observer: Option<ReadObserver>,
     space_observer: Option<SpaceObserver>,
@@ -96,6 +100,9 @@ impl McpServer {
             offline: false,
             semantic: OnceCell::new(),
             agent_name: std::sync::Mutex::new(None),
+            client_app: None,
+            remote_client: None,
+            harness_home: None,
             launch_profile: None,
             read_observer: None,
             space_observer: None,
@@ -124,6 +131,21 @@ impl McpServer {
         if let Some(name) = clean_agent_name(name) {
             *self.agent_name.lock().unwrap_or_else(|p| p.into_inner()) = Some(name);
         }
+        self
+    }
+
+    pub fn with_client_app(mut self, app: &str) -> Self {
+        self.client_app = clean_agent_name(app);
+        self
+    }
+
+    pub fn with_remote_client(mut self, client: &str) -> Self {
+        self.remote_client = clean_agent_name(client);
+        self
+    }
+
+    pub fn with_harness_home(mut self, home: PathBuf) -> Self {
+        self.harness_home = Some(home);
         self
     }
 
@@ -908,7 +930,14 @@ impl McpServer {
             }
             "setup_status" => {
                 let full = arg_str(&args, "detail").as_deref() == Some("full");
-                let report = scan_machine()?;
+                let report = match &self.harness_home {
+                    Some(home) => scan_machine_with_home(home)?,
+                    None => scan_machine()?,
+                };
+                let shared_hosts = match &self.harness_home {
+                    Some(home) => scan_shared_mcp_hosts_with_home(home),
+                    None => scan_shared_mcp_hosts(),
+                };
                 let connected: Vec<&str> = report
                     .harnesses
                     .iter()
@@ -942,40 +971,126 @@ impl McpServer {
                         }
                     })
                     .collect();
+                let shared_mcp_hosts: Vec<Value> = shared_hosts
+                    .iter()
+                    .map(|h| {
+                        let mut item = if full {
+                            json!({
+                                "host": h.host,
+                                "display_name": h.display_name,
+                                "detected": h.detected,
+                                "connected": h.connected,
+                                "mcps": h.mcps,
+                            })
+                        } else {
+                            json!({
+                                "host": h.host,
+                                "connected": h.connected,
+                                "mcps": h.mcps.len(),
+                            })
+                        };
+                        if let Some(transport) = &h.transport {
+                            item["transport"] = json!(transport);
+                        }
+                        if full && let Some(url) = &h.url {
+                            item["url"] = json!(url);
+                        }
+                        item
+                    })
+                    .collect();
                 let mut remote = list_remote_clients(&paths)?;
                 if !scope.is_all() {
                     remote.retain(|c| c.name == policy.profile);
                 }
-                if full {
-                    ok_json(json!({
+
+                let is_remote = self.remote_client.is_some();
+                let shared_token = self.remote_client.as_deref() == Some(SHARED_REMOTE_CLIENT);
+                let mut connection = json!({
+                    "connected": true,
+                    "transport": if is_remote { "remote" } else { "local" },
+                    "profile": policy.profile,
+                });
+                if let Some(client) = &self.remote_client {
+                    connection["remote_client"] = json!(client);
+                    connection["shared_token"] = json!(shared_token);
+                }
+                if let Some(app) = self.client_app.clone().or_else(|| self.client_name()) {
+                    connection["app"] = json!(app);
+                }
+                let harnesses_scope = if is_remote {
+                    "vault_host"
+                } else {
+                    "local_machine"
+                };
+                let scope_note = self.remote_client.as_deref().map(|client| {
+                    if shared_token {
+                        format!(
+                            "This MCP connection is live remotely as `{client}` (shared tunnel token). `harnesses` and `connected` reflect only local per-app MCP config files on the vault host, not this client machine or shared MCP hosts like T3 Code."
+                        )
+                    } else {
+                        format!(
+                            "This MCP connection is live remotely as `{client}`. `harnesses` and `connected` reflect only local per-app MCP config files on the vault host, not this client machine or shared MCP hosts like T3 Code."
+                        )
+                    }
+                });
+                let shared_host_connected = shared_hosts.iter().any(|h| h.connected);
+                let hint = if let Some(client) = &self.remote_client {
+                    if shared_token {
+                        "Connected remotely via the shared `default` token. For per-machine identity and scoped permissions, create a dedicated client token on the vault host with `thing agents token create <name>` and configure its policy with `thing agents set <name>`. `harnesses` reflects local per-app configs on the vault host.".to_string()
+                    } else {
+                        format!(
+                            "Connected remotely as `{client}`. `harnesses` reflects local per-app MCP config files on the vault host, not this client machine."
+                        )
+                    }
+                } else if connected.is_empty() && shared_host_connected {
+                    "Connected via T3 Code's shared MCP config (`shared_mcp_hosts`), so per-app MCP config files may intentionally be empty. Run `thing connect all` only if you also use apps outside T3 Code.".to_string()
+                } else {
+                    "Run `thing connect all` to give every detected app access to the Second Brain. Use detail='full' for per-harness MCP lists.".to_string()
+                };
+
+                let mut out = if full {
+                    json!({
                         "detail": "full",
+                        "connection": connection,
+                        "harnesses_scope": harnesses_scope,
                         "harnesses": harnesses,
                         "connected": connected,
-                        "remote_clients": remote
-                    }))
+                        "shared_mcp_hosts": shared_mcp_hosts,
+                        "remote_clients": remote,
+                    })
                 } else if !scope.is_all() {
-                    ok_json(json!({
+                    json!({
                         "detail": "summary",
+                        "connection": connection,
+                        "harnesses_scope": harnesses_scope,
                         "harnesses": harnesses,
                         "connected": connected,
                         "detected_but_not_connected": not_connected,
+                        "shared_mcp_hosts": shared_mcp_hosts,
                         "remote_clients": remote,
                         "agent_profile": policy.profile,
-                        "agent_spaces": scope.to_string()
-                    }))
+                        "agent_spaces": scope.to_string(),
+                    })
                 } else {
                     let (captures, pinned) =
                         store.read(|idx| Ok((idx.count()?, idx.pinned_count()?)))?;
-                    ok_json(json!({
+                    json!({
                         "detail": "summary",
+                        "connection": connection,
+                        "harnesses_scope": harnesses_scope,
                         "harnesses": harnesses,
                         "connected": connected,
                         "detected_but_not_connected": not_connected,
+                        "shared_mcp_hosts": shared_mcp_hosts,
                         "remote_clients": remote,
                         "brain": { "captures": captures, "pinned": pinned },
-                        "hint": "Run `thing connect all` to give every detected app access to the Second Brain. Use detail='full' for per-harness MCP lists."
-                    }))
+                        "hint": hint,
+                    })
+                };
+                if let Some(note) = scope_note {
+                    out["scope_note"] = json!(note);
                 }
+                ok_json(out)
             }
             other => anyhow::bail!("unknown tool: {other}"),
         }
@@ -2579,6 +2694,120 @@ mod tests {
                 json!({"content": "x", "intent": "y", "as_of": "soon"})
             )
             .await
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_status_reports_remote_connection_and_shared_t3_host() {
+        let tmp = TempDir::new().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let fake_home = tmp.path().join("home");
+        thatthing_core::init_vault(&vault_root).unwrap();
+
+        // Simulate a host where per-app configs are empty (T3 Code manages MCPs centrally).
+        std::fs::create_dir_all(fake_home.join(".gemini/config")).unwrap();
+        std::fs::write(
+            fake_home.join(".gemini/config/mcp_config.json"),
+            r#"{"mcpServers":{}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(fake_home.join(".t3/userdata")).unwrap();
+        std::fs::write(
+            fake_home.join(".t3/userdata/settings.json"),
+            r#"{"mcpServers":{"thatthing":{"enabled":true,"transport":{"type":"http","url":"https://mcp.thatthing.app/mcp"}}}}"#,
+        )
+        .unwrap();
+
+        // 1. Local connection sees T3 Code as a connected shared host.
+        let local_srv = McpServer::new(vault_root.clone())
+            .offline(true)
+            .with_harness_home(fake_home.clone())
+            .with_agent_name("antigravity-client");
+        let (err, out) = call(&local_srv, 1, "setup_status", json!({})).await;
+        assert!(!err, "{out}");
+        let local_report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(local_report["connection"]["connected"], true);
+        assert_eq!(local_report["connection"]["transport"], "local");
+        assert_eq!(local_report["connection"]["app"], "antigravity-client");
+        assert_eq!(local_report["harnesses_scope"], "local_machine");
+        assert!(local_report.get("scope_note").is_none());
+        assert_eq!(local_report["shared_mcp_hosts"][0]["host"], "t3-code");
+        assert_eq!(local_report["shared_mcp_hosts"][0]["connected"], true);
+        assert!(
+            local_report["hint"]
+                .as_str()
+                .unwrap()
+                .contains("T3 Code's shared MCP config"),
+            "{local_report}"
+        );
+
+        // 2. Remote connection via shared `default` token explains scope and suggests named token.
+        let remote_shared = McpServer::new(vault_root.clone())
+            .offline(true)
+            .with_harness_home(fake_home.clone())
+            .with_remote_client(SHARED_REMOTE_CLIENT)
+            .with_client_app("antigravity-client");
+        let (err, out) = call(&remote_shared, 2, "setup_status", json!({"detail": "full"})).await;
+        assert!(!err, "{out}");
+        let remote_full: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(remote_full["connection"]["connected"], true);
+        assert_eq!(remote_full["connection"]["transport"], "remote");
+        assert_eq!(remote_full["connection"]["remote_client"], "default");
+        assert_eq!(remote_full["connection"]["shared_token"], true);
+        assert_eq!(remote_full["connection"]["app"], "antigravity-client");
+        assert_eq!(remote_full["harnesses_scope"], "vault_host");
+        assert!(
+            remote_full["scope_note"]
+                .as_str()
+                .unwrap()
+                .contains("shared tunnel token"),
+            "{remote_full}"
+        );
+        assert_eq!(
+            remote_full["shared_mcp_hosts"][0]["url"],
+            "https://mcp.thatthing.app/mcp"
+        );
+
+        let (err, out) = call(&remote_shared, 3, "setup_status", json!({})).await;
+        assert!(!err, "{out}");
+        let remote_summary: Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            remote_summary["hint"]
+                .as_str()
+                .unwrap()
+                .contains("thing agents token create"),
+            "{remote_summary}"
+        );
+        assert!(
+            !remote_summary["hint"]
+                .as_str()
+                .unwrap()
+                .contains("thing connect all"),
+            "{remote_summary}"
+        );
+
+        // 3. Remote named client reports shared_token=false and preserves its client app.
+        let remote_named = McpServer::new(vault_root)
+            .offline(true)
+            .with_harness_home(fake_home)
+            .with_remote_client("astra-t3")
+            .with_launch_profile("astra-t3")
+            .unwrap()
+            .with_agent_name("astra-t3")
+            .with_client_app("antigravity-client");
+        let (err, out) = call(&remote_named, 4, "setup_status", json!({})).await;
+        assert!(!err, "{out}");
+        let named_summary: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(named_summary["connection"]["remote_client"], "astra-t3");
+        assert_eq!(named_summary["connection"]["profile"], "astra-t3");
+        assert_eq!(named_summary["connection"]["shared_token"], false);
+        assert_eq!(named_summary["connection"]["app"], "antigravity-client");
+        assert!(
+            named_summary["hint"]
+                .as_str()
+                .unwrap()
+                .contains("Connected remotely as `astra-t3`"),
+            "{named_summary}"
         );
     }
 }

@@ -19,6 +19,102 @@ fn is_our_entry(def: &McpServerDef) -> bool {
     def.name == MCP_SERVER_NAME
 }
 
+/// Read-only status of a shared MCP host (such as T3 Code) that manages MCP servers centrally
+/// across multiple harnesses instead of writing into each harness's individual config file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedMcpHostReport {
+    pub host: String,
+    pub display_name: String,
+    pub detected: bool,
+    pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub mcps: Vec<String>,
+}
+
+fn sanitize_url_for_status(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return Some(parsed.to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+/// Scans known shared MCP hosts (currently T3 Code's `~/.t3/userdata/settings.json`) read-only.
+pub fn scan_shared_mcp_hosts() -> Vec<SharedMcpHostReport> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    scan_shared_mcp_hosts_with_home(&home)
+}
+
+pub fn scan_shared_mcp_hosts_with_home(home: &Path) -> Vec<SharedMcpHostReport> {
+    let t3_root = home.join(".t3");
+    let settings_path = t3_root.join("userdata").join("settings.json");
+    let detected = t3_root.exists() || settings_path.exists();
+    if !detected {
+        return Vec::new();
+    }
+
+    let mut mcps = Vec::new();
+    let mut connected = false;
+    let mut transport = None;
+    let mut url = None;
+
+    if let Ok(raw) = fs::read_to_string(&settings_path)
+        && let Ok(root) = serde_json::from_str::<JsonValue>(&raw)
+        && let Some(servers) = root.get("mcpServers").and_then(JsonValue::as_object)
+    {
+        for (name, cfg) in servers {
+            let enabled = cfg
+                .get("enabled")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            if enabled {
+                mcps.push(name.clone());
+            }
+            if name == MCP_SERVER_NAME && enabled {
+                connected = true;
+                if let Some(t) = cfg.get("transport").and_then(JsonValue::as_object) {
+                    transport = t
+                        .get("type")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    url = t
+                        .get("url")
+                        .and_then(JsonValue::as_str)
+                        .and_then(sanitize_url_for_status);
+                } else if let Some(u) = cfg.get("url").and_then(JsonValue::as_str) {
+                    transport = Some("http".to_string());
+                    url = sanitize_url_for_status(u);
+                } else if cfg.get("command").and_then(JsonValue::as_str).is_some() {
+                    transport = Some("stdio".to_string());
+                }
+            }
+        }
+        mcps.sort();
+    }
+
+    vec![SharedMcpHostReport {
+        host: "t3-code".to_string(),
+        display_name: "T3 Code".to_string(),
+        detected,
+        connected,
+        transport,
+        url,
+        mcps,
+    }]
+}
+
 #[derive(Debug, Clone)]
 struct AdapterDef {
     id: HarnessId,
@@ -791,5 +887,56 @@ mod tests {
             .unwrap();
         assert!(!claude_desktop.detected);
         assert!(!claude_desktop.connected);
+    }
+
+    #[test]
+    fn scans_t3_code_shared_mcp_host_read_only() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        assert!(scan_shared_mcp_hosts_with_home(home).is_empty());
+
+        let settings = home.join(".t3/userdata/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            r#"{
+                "mcpServers": {
+                    "thatthing": {
+                        "enabled": true,
+                        "transport": {
+                            "type": "http",
+                            "url": "https://user:pass@mcp.thatthing.app/mcp?token=secret",
+                            "headers": [{"name": "Authorization", "value": "Bearer super-secret"}]
+                        }
+                    },
+                    "treg": {"enabled": true, "transport": {"type": "http", "url": "https://treg.to/mcp/"}},
+                    "disabled_srv": {"enabled": false, "transport": {"type": "stdio", "command": "x"}}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let hosts = scan_shared_mcp_hosts_with_home(home);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host, "t3-code");
+        assert!(hosts[0].detected);
+        assert!(hosts[0].connected);
+        assert_eq!(hosts[0].transport.as_deref(), Some("http"));
+        assert_eq!(
+            hosts[0].url.as_deref(),
+            Some("https://mcp.thatthing.app/mcp")
+        );
+        assert_eq!(hosts[0].mcps, vec!["thatthing", "treg"]);
+
+        // Disabled `thatthing` entry reports detected=true, connected=false.
+        fs::write(
+            &settings,
+            r#"{"mcpServers":{"thatthing":{"enabled":false,"transport":{"type":"http","url":"https://mcp.thatthing.app/mcp"}}}}"#,
+        )
+        .unwrap();
+        let hosts = scan_shared_mcp_hosts_with_home(home);
+        assert!(hosts[0].detected);
+        assert!(!hosts[0].connected);
+        assert!(hosts[0].mcps.is_empty());
     }
 }

@@ -72,7 +72,19 @@ fn single_file(home: &Path, id: &str) -> Option<PathBuf> {
         "claude-md" => Some(home.join(".claude").join("CLAUDE.md")),
         "codex-agents" => Some(home.join(".codex").join("AGENTS.md")),
         "opencode-agents" => Some(home.join(".config").join("opencode").join("AGENTS.md")),
-        "antigravity-agents" => Some(home.join(".gemini").join("config").join("AGENTS.md")),
+        "antigravity-agents" => {
+            let primary = home.join(".gemini").join("AGENTS.md");
+            if primary.exists() {
+                Some(primary)
+            } else {
+                let legacy = home.join(".gemini").join("config").join("AGENTS.md");
+                if legacy.exists() {
+                    Some(legacy)
+                } else {
+                    Some(primary)
+                }
+            }
+        }
         _ => None,
     }
 }
@@ -994,6 +1006,32 @@ Working on Tidepool, a tide chart app for surfers. The launch is set for March.\
         assert_eq!(antigravity.detail, "Not found");
         assert!(!by_id("vault-about-me").available);
         assert!(!by_id("current-profile").available);
+
+        // Falls back to legacy `~/.gemini/config/AGENTS.md` when `~/.gemini/AGENTS.md` is absent,
+        // and prefers `~/.gemini/AGENTS.md` when present.
+        write(
+            &home.join(".gemini/config/AGENTS.md"),
+            "I prefer concise legacy notes.\n",
+        );
+        let legacy_sources = discover_profile_sources(&home, &paths);
+        let agy_legacy = legacy_sources
+            .iter()
+            .find(|s| s.id == "antigravity-agents")
+            .unwrap();
+        assert!(agy_legacy.available);
+        assert_eq!(agy_legacy.count, 1);
+
+        write(
+            &home.join(".gemini/AGENTS.md"),
+            "Primary Antigravity rule line 1.\nPrimary Antigravity rule line 2.\n",
+        );
+        let primary_sources = discover_profile_sources(&home, &paths);
+        let agy_primary = primary_sources
+            .iter()
+            .find(|s| s.id == "antigravity-agents")
+            .unwrap();
+        assert!(agy_primary.available);
+        assert_eq!(agy_primary.count, 2);
     }
 
     #[test]
