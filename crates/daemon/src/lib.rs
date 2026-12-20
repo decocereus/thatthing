@@ -1,4 +1,5 @@
 pub mod auto_group;
+pub(crate) mod focus;
 pub(crate) mod import;
 pub mod mcp_http;
 pub mod routes;
@@ -291,6 +292,33 @@ fn local_api_routes() -> Router<DaemonState> {
             post(routes::onboarding::api_apply_import_groups),
         )
         .route("/import/{id}", get(routes::onboarding::api_import_job))
+        .route("/focus/turn", post(routes::focus::api_focus_turn))
+        .route("/focus/status", get(routes::focus::api_focus_status))
+        .route(
+            "/focus/config",
+            get(routes::focus::api_focus_get_config).put(routes::focus::api_focus_put_config),
+        )
+        .route("/focus/mode", post(routes::focus::api_focus_mode))
+        .route("/focus/log", post(routes::focus::api_focus_log))
+        .route("/focus/pass", post(routes::focus::api_focus_create_pass))
+        .route(
+            "/focus/pass/{id}",
+            delete(routes::focus::api_focus_revoke_pass),
+        )
+        .route("/focus/feedback", post(routes::focus::api_focus_feedback))
+        .route(
+            "/focus/diagnostics",
+            get(routes::focus::api_focus_diagnostics),
+        )
+        .route("/focus/hooks", get(routes::focus::api_focus_hooks_status))
+        .route(
+            "/focus/hooks/install",
+            post(routes::focus::api_focus_hooks_install),
+        )
+        .route(
+            "/focus/hooks/remove",
+            post(routes::focus::api_focus_hooks_remove),
+        )
 }
 
 pub fn build_app(state: DaemonState) -> Router {

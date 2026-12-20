@@ -14,10 +14,14 @@ use tracing::warn;
 pub const GEMINI_DECISIONS_ENDPOINT: &str =
     "https://generativelanguage.googleapis.com/v1beta/decisions";
 pub const GEMINI_DECISIONS_MODEL: &str = "gemini-decision-1";
+pub const GEMINI_DECISIONS_V2_MODEL: &str = "gemini-decision-2";
 pub const GEMINI_KEY_ENV: &str = "GEMINI_API_KEY";
 pub const JEV_DECISIONS_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 pub const JEV_DECISIONS_MODEL: &str = "typesafe/jev-router";
 pub const JEV_KEY_ENV: &str = "TYPESAFE_API_KEY";
+pub const OPENAI_DECISIONS_ENDPOINT: &str = "https://api.openai.com/v1/decisions";
+pub const OPENAI_DECISIONS_MODEL: &str = "gpt-6-luna";
+pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
 
 pub const MAX_DECISION_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_NEIGHBOR_QUESTIONS: usize = 6;
@@ -486,6 +490,145 @@ fn outcome_from_answers(
 pub enum DecisionsWire {
     Gemini,
     Jev,
+    OpenAi,
+}
+
+#[derive(Debug, Clone)]
+pub enum GenericQuestionKind {
+    Choice(Vec<(String, String)>),
+    Noul,
+    Score(u8),
+}
+
+#[derive(Debug, Clone)]
+pub struct GenericDecisionQuestion {
+    pub id: String,
+    pub prompt: String,
+    pub kind: GenericQuestionKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GenericDecisionAnswers {
+    pub provider: String,
+    pub choices: BTreeMap<String, (String, f32)>,
+    pub nouls: BTreeMap<String, f32>,
+    /// `(expected_score, optional_spread_aware_confidence)`
+    pub scores: BTreeMap<String, (f32, Option<f32>)>,
+}
+
+fn score_answer(answers: &Value, id: &str) -> Option<(f32, Option<f32>)> {
+    let entry = answer_entry(answers, id)?;
+    if let Some(v) = entry.as_f64().filter(|f| f.is_finite()) {
+        return Some((v as f32, None));
+    }
+    let val = first(entry, &["expected_score", "score", "value", "answer"])
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite())? as f32;
+    let conf =
+        first(entry, &["confidence", "spread_confidence", "probability"]).and_then(probability);
+    Some((val, conf))
+}
+
+fn generic_gemini_payload(
+    model: &str,
+    input_text: &str,
+    questions: &[GenericDecisionQuestion],
+) -> Value {
+    let mut qs = Map::new();
+    for q in questions {
+        let spec = match &q.kind {
+            GenericQuestionKind::Choice(options) => json!({
+                "type": "choice",
+                "prompt": q.prompt,
+                "criteria": options.iter().map(|(v, d)| (v.clone(), Value::String(d.clone()))).collect::<Map<_, _>>(),
+            }),
+            GenericQuestionKind::Noul => json!({ "type": "noul", "prompt": q.prompt }),
+            GenericQuestionKind::Score(levels) => json!({
+                "type": "score",
+                "instructions": q.prompt,
+                "levels": levels,
+            }),
+        };
+        qs.insert(q.id.clone(), spec);
+    }
+    json!({ "model": model, "input": input_text, "questions": qs })
+}
+
+fn generic_jev_payload(
+    model: &str,
+    state_json: &Value,
+    questions: &[GenericDecisionQuestion],
+) -> Value {
+    let qs: Vec<Value> = questions
+        .iter()
+        .map(|q| match &q.kind {
+            GenericQuestionKind::Choice(options) => json!({
+                "id": q.id,
+                "type": "choice",
+                "prompt": q.prompt,
+                "options": options.iter().map(|(v, d)| json!({ "value": v, "description": d })).collect::<Vec<_>>(),
+            }),
+            GenericQuestionKind::Noul => json!({ "id": q.id, "type": "noul", "prompt": q.prompt }),
+            GenericQuestionKind::Score(levels) => json!({
+                "id": q.id,
+                "type": "score",
+                "prompt": q.prompt,
+                "levels": levels,
+            }),
+        })
+        .collect();
+    json!({ "model": model, "state": state_json, "questions": qs })
+}
+
+fn generic_openai_payload(
+    model: &str,
+    input_text: &str,
+    questions: &[GenericDecisionQuestion],
+) -> Value {
+    let qs: Vec<Value> = questions
+        .iter()
+        .map(|q| match &q.kind {
+            GenericQuestionKind::Choice(options) => json!({
+                "id": q.id,
+                "type": "choice",
+                "instructions": q.prompt,
+                "choices": options.iter().map(|(v, d)| json!({ "value": v, "description": d })).collect::<Vec<_>>(),
+            }),
+            GenericQuestionKind::Noul => json!({
+                "id": q.id,
+                "type": "predicate",
+                "instructions": q.prompt,
+            }),
+            GenericQuestionKind::Score(levels) => json!({
+                "id": q.id,
+                "type": "score",
+                "instructions": q.prompt,
+                "levels": levels,
+            }),
+        })
+        .collect();
+    json!({ "model": model, "input": input_text, "questions": qs })
+}
+
+fn openai_capture_payload(model: &str, input: &DecisionInput, questions: &[Question]) -> Value {
+    let text = input_text(input);
+    let qs: Vec<Value> = questions
+        .iter()
+        .map(|q| match &q.kind {
+            QuestionKind::Choice(options) => json!({
+                "id": q.id,
+                "type": "choice",
+                "instructions": q.prompt,
+                "choices": options.iter().map(|(v, d)| json!({ "value": v, "description": d })).collect::<Vec<_>>(),
+            }),
+            QuestionKind::Noul => json!({
+                "id": q.id,
+                "type": "predicate",
+                "instructions": q.prompt,
+            }),
+        })
+        .collect();
+    json!({ "model": model, "input": text, "questions": qs })
 }
 
 fn gemini_payload(model: &str, input: &DecisionInput, questions: &[Question]) -> Value {
@@ -624,7 +767,9 @@ impl RemoteDecisionsEngine {
             DecisionsWire::Gemini => {
                 input.image.is_some() || input.capture_type == CaptureType::Screenshot
             }
-            DecisionsWire::Jev => input.capture_type == CaptureType::Screenshot,
+            DecisionsWire::Jev | DecisionsWire::OpenAi => {
+                input.capture_type == CaptureType::Screenshot
+            }
         }
     }
 
@@ -634,11 +779,12 @@ impl RemoteDecisionsEngine {
         let payload = match self.wire {
             DecisionsWire::Gemini => gemini_payload(&self.model, input, &questions),
             DecisionsWire::Jev => jev_payload(&self.model, input, &questions),
+            DecisionsWire::OpenAi => openai_capture_payload(&self.model, input, &questions),
         };
         let mut req = self.http.post(self.endpoint.clone()).json(&payload);
         match (&self.api_key, self.wire) {
             (Some(key), DecisionsWire::Gemini) => req = req.header("x-goog-api-key", key),
-            (Some(key), DecisionsWire::Jev) => req = req.bearer_auth(key),
+            (Some(key), DecisionsWire::Jev | DecisionsWire::OpenAi) => req = req.bearer_auth(key),
             (None, _) if self.name != "custom" => {
                 bail!(
                     "{} Decisions needs an API key in ${}",
@@ -994,6 +1140,15 @@ fn resolve(cfg: &ThatThingConfig, env: &dyn Fn(&str) -> Option<String>) -> Resol
             key_env: Some(key_env.unwrap_or_else(|| JEV_KEY_ENV.into())),
         }
     };
+    let openai = |endpoint: Option<String>, model: Option<String>, key_env: Option<String>| {
+        Resolved::Remote {
+            name: "openai-decisions",
+            wire: DecisionsWire::OpenAi,
+            endpoint: endpoint.unwrap_or_else(|| OPENAI_DECISIONS_ENDPOINT.into()),
+            model: model.unwrap_or_else(|| OPENAI_DECISIONS_MODEL.into()),
+            key_env: Some(key_env.unwrap_or_else(|| OPENAI_KEY_ENV.into())),
+        }
+    };
     match d.provider.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => {
             if let Some(custom_env) = d_key_env.as_deref()
@@ -1005,8 +1160,16 @@ fn resolve(cfg: &ThatThingConfig, env: &dyn Fn(&str) -> Option<String>) -> Resol
                 }) || d_model
                     .as_deref()
                     .is_some_and(|m| m.to_ascii_lowercase().contains("jev"));
+                let looks_openai = d_endpoint
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains("openai"))
+                    || d_model
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains("gpt-"));
                 if looks_jev {
                     jev(d_endpoint, d_model, d_key_env)
+                } else if looks_openai {
+                    openai(d_endpoint, d_model, d_key_env)
                 } else {
                     gemini(d_endpoint, d_model, d_key_env)
                 }
@@ -1014,12 +1177,15 @@ fn resolve(cfg: &ThatThingConfig, env: &dyn Fn(&str) -> Option<String>) -> Resol
                 gemini(d_endpoint, d_model, None)
             } else if env_key(env, JEV_KEY_ENV).is_some() {
                 jev(d_endpoint, d_model, None)
+            } else if env_key(env, OPENAI_KEY_ENV).is_some() {
+                openai(d_endpoint, d_model, None)
             } else {
                 Resolved::Local
             }
         }
         "gemini-decisions" | "gemini" => gemini(d_endpoint, d_model, d_key_env),
         "jev" => jev(d_endpoint, d_model, d_key_env),
+        "openai-decisions" | "openai" => openai(d_endpoint, d_model, d_key_env),
         "custom" => {
             let Some(endpoint) = d_endpoint else {
                 warn!("decisions provider `custom` needs an `endpoint`; using local rules");
@@ -1057,6 +1223,155 @@ fn resolve(cfg: &ThatThingConfig, env: &dyn Fn(&str) -> Option<String>) -> Resol
 
 pub fn build_decision_engine(cfg: &ThatThingConfig) -> Arc<dyn DecisionEngine> {
     build_decision_engine_with_env(cfg, &|name| std::env::var(name).ok())
+}
+
+/// Shared non-capture Decision Model client supporting Gemini Decisions (`gemini-decision-2`),
+/// TypeSafe Jev (`typesafe/jev-router`), and OpenAI Decisions (`gpt-6-luna`).
+#[derive(Clone)]
+pub struct GenericDecisionsClient {
+    name: String,
+    wire: DecisionsWire,
+    endpoint: url::Url,
+    model: String,
+    api_key: Option<String>,
+    http: reqwest::Client,
+}
+
+impl GenericDecisionsClient {
+    pub fn from_config(cfg: &ThatThingConfig) -> Option<Self> {
+        Self::from_config_with_env(cfg, &|name| std::env::var(name).ok())
+    }
+
+    pub fn from_config_with_env(
+        cfg: &ThatThingConfig,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let Resolved::Remote {
+            name,
+            wire,
+            endpoint,
+            model,
+            key_env,
+        } = resolve(cfg, env)
+        else {
+            return None;
+        };
+        let api_key = key_env.as_deref().and_then(|k| env_key(env, k));
+        if api_key.is_none() && name != "custom" {
+            return None;
+        }
+        // Prefer Gemini Decision 2 when the user did not pin an explicit model override.
+        let effective_model =
+            if wire == DecisionsWire::Gemini && clean_opt(&cfg.decisions.model).is_none() {
+                GEMINI_DECISIONS_V2_MODEL.to_string()
+            } else {
+                model
+            };
+        let endpoint = validate_endpoint(&endpoint).ok()?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        Some(Self {
+            name: name.to_string(),
+            wire,
+            endpoint,
+            model: effective_model,
+            api_key,
+            http,
+        })
+    }
+
+    pub fn new_for_test(
+        name: &str,
+        wire: DecisionsWire,
+        endpoint: &str,
+        model: &str,
+        api_key: Option<String>,
+    ) -> Result<Self> {
+        let endpoint = validate_endpoint(endpoint)?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            name: name.to_string(),
+            wire,
+            endpoint,
+            model: model.to_string(),
+            api_key,
+            http,
+        })
+    }
+
+    pub fn provider_name(&self) -> &str {
+        &self.name
+    }
+
+    pub async fn evaluate(
+        &self,
+        input_text: &str,
+        state_json: &Value,
+        questions: &[GenericDecisionQuestion],
+    ) -> Result<GenericDecisionAnswers> {
+        let payload = match self.wire {
+            DecisionsWire::Gemini => generic_gemini_payload(&self.model, input_text, questions),
+            DecisionsWire::Jev => generic_jev_payload(&self.model, state_json, questions),
+            DecisionsWire::OpenAi => generic_openai_payload(&self.model, input_text, questions),
+        };
+        let mut req = self.http.post(self.endpoint.clone()).json(&payload);
+        match (&self.api_key, self.wire) {
+            (Some(key), DecisionsWire::Gemini) => req = req.header("x-goog-api-key", key),
+            (Some(key), DecisionsWire::Jev | DecisionsWire::OpenAi) => req = req.bearer_auth(key),
+            (None, _) => {}
+        }
+        let resp = req.send().await.map_err(|e| {
+            anyhow!(
+                "{} Decisions request failed: {}",
+                self.name,
+                e.without_url()
+            )
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("{} Decisions API returned HTTP {status}", self.name);
+        }
+        let body: Value = resp.json().await.map_err(|e| {
+            anyhow!(
+                "{} Decisions response was not JSON: {}",
+                self.name,
+                e.without_url()
+            )
+        })?;
+        let answers = answers_of(&body);
+        let mut out = GenericDecisionAnswers {
+            provider: self.name.clone(),
+            ..Default::default()
+        };
+        for q in questions {
+            match q.kind {
+                GenericQuestionKind::Choice(_) => {
+                    if let Some(ans) = choice_answer(answers, &q.id) {
+                        out.choices.insert(q.id.clone(), ans);
+                    }
+                }
+                GenericQuestionKind::Noul => {
+                    if let Some(p) = noul_answer(answers, &q.id) {
+                        out.nouls.insert(q.id.clone(), p);
+                    }
+                }
+                GenericQuestionKind::Score(_) => {
+                    if let Some(sc) = score_answer(answers, &q.id) {
+                        out.scores.insert(q.id.clone(), sc);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 pub fn build_decision_engine_with_env(
@@ -1816,5 +2131,79 @@ mod tests {
         assert_eq!(out.space.as_ref().map(|s| s.0.as_str()), Some("reading"));
         assert_eq!(out.links[0].target, "01NEAR");
         assert_eq!(out.links[0].reason.as_deref(), Some("similar capture"));
+    }
+
+    #[tokio::test]
+    async fn generic_decisions_client_supports_gemini_jev_and_openai_wires() {
+        let questions = vec![
+            GenericDecisionQuestion {
+                id: "intent".into(),
+                prompt: "Classify intent".into(),
+                kind: GenericQuestionKind::Choice(vec![
+                    ("refuge".into(), "Side project refuge".into()),
+                    ("work".into(), "Normal work".into()),
+                ]),
+            },
+            GenericDecisionQuestion {
+                id: "is_refuge".into(),
+                prompt: "Is this refuge?".into(),
+                kind: GenericQuestionKind::Noul,
+            },
+            GenericDecisionQuestion {
+                id: "nudge_score".into(),
+                prompt: "Rate 1..5".into(),
+                kind: GenericQuestionKind::Score(5),
+            },
+        ];
+
+        for (name, wire, model, expected_q_type) in [
+            (
+                "gemini-decisions",
+                DecisionsWire::Gemini,
+                GEMINI_DECISIONS_V2_MODEL,
+                "noul",
+            ),
+            ("jev", DecisionsWire::Jev, JEV_DECISIONS_MODEL, "noul"),
+            (
+                "openai-decisions",
+                DecisionsWire::OpenAi,
+                OPENAI_DECISIONS_MODEL,
+                "predicate",
+            ),
+        ] {
+            let reply = json!({
+                "answers": {
+                    "intent": { "choice": "refuge", "confidence": 0.91 },
+                    "is_refuge": { "probability": 0.89 },
+                    "nudge_score": { "expected_score": 4.4, "confidence": 0.84 }
+                }
+            });
+            let (url, seen) = mock_server("/v1/decisions", StatusCode::OK, reply).await;
+            let client = GenericDecisionsClient::new_for_test(
+                name,
+                wire,
+                &url,
+                model,
+                Some("k-test".into()),
+            )
+            .unwrap();
+            let ans = client
+                .evaluate("state text", &json!({"ok": true}), &questions)
+                .await
+                .unwrap();
+            assert_eq!(ans.provider, name);
+            assert_eq!(ans.choices.get("intent"), Some(&("refuge".into(), 0.91)));
+            assert_eq!(ans.nouls.get("is_refuge"), Some(&0.89));
+            assert_eq!(ans.scores.get("nudge_score"), Some(&(4.4, Some(0.84))));
+            let req = &seen.lock().unwrap()[0];
+            assert_eq!(req.body["model"], model);
+            if wire == DecisionsWire::Gemini {
+                assert_eq!(req.body["questions"]["is_refuge"]["type"], expected_q_type);
+                assert_eq!(req.headers.get("x-goog-api-key").unwrap(), "k-test");
+            } else {
+                assert_eq!(req.body["questions"][1]["type"], expected_q_type);
+                assert_eq!(req.headers.get("authorization").unwrap(), "Bearer k-test");
+            }
+        }
     }
 }

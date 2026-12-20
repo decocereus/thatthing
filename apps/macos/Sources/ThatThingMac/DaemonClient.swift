@@ -30,6 +30,7 @@ final class DaemonClient: ObservableObject {
 
     @Published private(set) var status: DaemonStatus?
     @Published private(set) var scan: ScanReport?
+    @Published var focusStatus: FocusStatusResponse?
     @Published private(set) var isConnected: Bool = false
     @Published private(set) var lastError: String?
     @Published private(set) var revision: Int = 0
@@ -243,6 +244,7 @@ final class DaemonClient: ObservableObject {
                 try? await Task.sleep(for: Self.eventCoalescing)
                 guard !Task.isCancelled else { return }
                 await self.fetchStatus()
+                await self.fetchFocusStatus()
                 guard !Task.isCancelled else { return }
                 self.revision += 1
             }
@@ -280,7 +282,8 @@ final class DaemonClient: ObservableObject {
     func refreshAll() async {
         async let status: Void = fetchStatus()
         async let scan: Void = fetchScan()
-        _ = await (status, scan)
+        async let focus: Void = fetchFocusStatus()
+        _ = await (status, scan, focus)
     }
 
     func fetchStatus() async {

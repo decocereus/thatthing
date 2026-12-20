@@ -267,6 +267,7 @@ async fn run_jsonl_cli(
             .current_dir(cwd)
             .env("PATH", &inv.path_env)
             .env("NO_COLOR", "1")
+            .env("THATTHING_INTERNAL_RUN", "1")
             .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

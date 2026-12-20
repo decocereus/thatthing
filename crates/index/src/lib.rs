@@ -27,7 +27,8 @@ pub use brain::{
 pub use classifier::{Classification, ClassifyInput, LocalClassifier};
 pub use decisions::{
     DecisionCandidateNeighbor, DecisionEngine, DecisionImage, DecisionInput, DecisionOutcome,
-    DecisionThresholds, DecisionsWire, FallbackDecisionEngine, IMAGE_CATEGORIES,
+    DecisionThresholds, DecisionsWire, FallbackDecisionEngine, GenericDecisionAnswers,
+    GenericDecisionQuestion, GenericDecisionsClient, GenericQuestionKind, IMAGE_CATEGORIES,
     LocalDecisionsEngine, RemoteDecisionsEngine, build_decision_engine,
     build_decision_engine_with_env, split_group_choice, validate_endpoint,
 };

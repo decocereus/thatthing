@@ -182,6 +182,7 @@ pub struct DaemonState {
     pub(crate) video_download: Arc<std::sync::Mutex<VideoModelDownloadTracker>>,
     pub(crate) video_tools: thatthing_mcp::video::VideoToolConfig,
     pub(crate) import_jobs: Arc<std::sync::Mutex<crate::import::ImportJobs>>,
+    pub(crate) focus: crate::focus::FocusStore,
 }
 
 impl DaemonState {
@@ -202,6 +203,8 @@ impl DaemonState {
                 .with_secret_store(secrets.clone())
                 .with_index_sink(Arc::new(VaultStoreIndexSink(store.clone()))),
         );
+        let focus = crate::focus::FocusStore::open(store.paths().clone())
+            .expect("open focus store for daemon state");
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             vault_key: Arc::new(Mutex::new(vault_key)),
@@ -224,6 +227,7 @@ impl DaemonState {
             video_download: Arc::default(),
             video_tools: thatthing_mcp::video::VideoToolConfig::default(),
             import_jobs: Arc::default(),
+            focus,
             store,
             vault_root,
         }

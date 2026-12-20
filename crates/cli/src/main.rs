@@ -1,6 +1,7 @@
 mod agent_setup;
 mod agents;
 mod context;
+mod focus;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -144,6 +145,14 @@ enum Commands {
     },
     /// Print your profile and saves about the current project for an agent to read
     Context(context::ContextArgs),
+    /// Active cross-harness focus monitor, daily commitments, passes, hooks, and diagnostics
+    Focus {
+        #[command(subcommand)]
+        command: focus::FocusCommand,
+    },
+    /// Fast fail-open turn hook handler called by Claude Code, Codex, and Antigravity
+    #[command(hide = true)]
+    FocusHook(focus::FocusHookArgs),
     /// Print or generate a bearer token for securing the Streamable HTTP `/mcp` endpoint (e.g. for Grok Bot via tunnel)
     McpToken {
         #[arg(long)]
@@ -507,6 +516,8 @@ async fn main() -> Result<()> {
         Commands::Rules { command } => agent_setup::run_rules(command)?,
         Commands::Hook { command } => agent_setup::run_hook(&vault_root, command)?,
         Commands::Context(args) => context::run(&vault_root, args).await,
+        Commands::Focus { command } => focus::run_focus(&vault_root, command).await?,
+        Commands::FocusHook(args) => focus::run_focus_hook(&vault_root, args).await,
         Commands::Mcp { profile } => {
             let pending: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
             let http = reqwest::Client::builder()

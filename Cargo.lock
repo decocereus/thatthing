@@ -2543,6 +2543,7 @@ dependencies = [
  "futures-util",
  "notify-debouncer-mini",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
