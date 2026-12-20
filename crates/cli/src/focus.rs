@@ -208,14 +208,21 @@ pub fn classify_actor_from(
     {
         return FocusActor::Internal;
     }
-    if env_get("T3CODE_THREAD_ID")
+    let t3_thread_id = env_get("T3CODE_THREAD_ID");
+    if t3_thread_id
         .as_deref()
-        .is_some_and(|id| id.starts_with("thread:delegated-task:"))
+        .is_some_and(|id| id.starts_with("thread:delegated-task:") || id.starts_with("mcp:launch:"))
     {
         return FocusActor::DelegatedAgent;
     }
-    if env_get("CLAUDE_CODE_CHILD_SESSION").as_deref() == Some("1")
-        || env_get("CLAUDE_CODE_SESSION_ATTENDED").as_deref() == Some("0")
+    // Outside T3 Code (standalone CLI), `CLAUDE_CODE_CHILD_SESSION=1` or
+    // `CLAUDE_CODE_SESSION_ATTENDED=0` identifies unattended/subagent runs.
+    // Inside T3 Code, the Claude Agent SDK sets both env vars for *every* session
+    // (including top-level human threads), so T3 provenance relies on `T3CODE_THREAD_ID`,
+    // `prompt_source`, and inter-thread prompt prefixes instead.
+    if t3_thread_id.is_none()
+        && (env_get("CLAUDE_CODE_CHILD_SESSION").as_deref() == Some("1")
+            || env_get("CLAUDE_CODE_SESSION_ATTENDED").as_deref() == Some("0"))
     {
         return FocusActor::DelegatedAgent;
     }
@@ -585,7 +592,7 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
         }
         FocusCommand::Status { json } => {
             let target = require_daemon_target(vault_root)?;
-            let status: FocusStatusResponse = apply_auth(
+            let mut status: FocusStatusResponse = apply_auth(
                 daemon_http(target.is_remote)?
                     .get(format!("{}/api/v1/focus/status", target.base_url)),
                 &target,
@@ -595,6 +602,16 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
             .error_for_status()?
             .json()
             .await?;
+            if target.is_remote
+                && let (Some(home), Ok(exe), Ok(abs_vault)) = (
+                    dirs::home_dir(),
+                    std::env::current_exe(),
+                    std::path::absolute(vault_root),
+                )
+            {
+                status.hooks =
+                    focus_hooks_status(&home, &exe.to_string_lossy(), &abs_vault.to_string_lossy());
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
@@ -1059,6 +1076,29 @@ mod tests {
         assert_eq!(
             classify_actor_from("claude", &json!({"prompt": "help me ship"}), &|_| None),
             FocusActor::Human
+        );
+
+        // Top-level T3 Code Claude threads run under Claude Agent SDK with CHILD_SESSION=1 and
+        // SESSION_ATTENDED=0; they must still classify as Human when T3CODE_THREAD_ID is a normal UUID.
+        let mut t3_human = HashMap::new();
+        t3_human.insert("T3CODE_THREAD_ID", "80a3dbb8-d966-499a-bcfc-5f52d7676e16");
+        t3_human.insert("CLAUDE_CODE_CHILD_SESSION", "1");
+        t3_human.insert("CLAUDE_CODE_SESSION_ATTENDED", "0");
+        assert_eq!(
+            classify_actor_from("claude", &json!({"prompt": "check git status"}), &|k| {
+                t3_human.get(k).map(|s| (*s).to_string())
+            }),
+            FocusActor::Human
+        );
+
+        // Remote delegated T3 threads (`mcp:launch:...`) remain DelegatedAgent.
+        let mut t3_remote_child = HashMap::new();
+        t3_remote_child.insert("T3CODE_THREAD_ID", "mcp:launch:67fff6aa3b99885e");
+        assert_eq!(
+            classify_actor_from("claude", &json!({"prompt": "run deploy"}), &|k| {
+                t3_remote_child.get(k).map(|s| (*s).to_string())
+            }),
+            FocusActor::DelegatedAgent
         );
     }
 
