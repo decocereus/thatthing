@@ -142,12 +142,13 @@ fn unauthorized(headers: &HeaderMap) -> Response {
 }
 
 fn router(state: Ingress) -> Router {
-    Router::new().route("/mcp", any(forward)).with_state(state)
+    Router::new()
+        .route("/mcp", any(forward_mcp))
+        .route("/api/v1/{*rest}", any(forward_api))
+        .with_state(state)
 }
 
-async fn forward(State(state): State<Ingress>, req: Request) -> Result<Response, StatusCode> {
-    let (parts, body) = req.into_parts();
-    let headers = parts.headers;
+fn validate_host_and_origin(state: &Ingress, headers: &HeaderMap) -> Result<(), StatusCode> {
     if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(&state.host)
         || headers
             .get_all(header::ORIGIN)
@@ -156,23 +157,69 @@ async fn forward(State(state): State<Ingress>, req: Request) -> Result<Response,
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    if !matches!(parts.method, Method::GET | Method::POST | Method::DELETE) {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    Ok(())
+}
+
+fn is_allowed_api_v1_subpath(rest: &str) -> bool {
+    if rest.is_empty() || rest.contains("..") || rest.contains("//") || rest.contains('\\') {
+        return false;
     }
-    let (client, bearer) = match state.identify(&headers).await {
-        None => return Ok(unauthorized(&headers)),
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    let first = rest.split('/').next().unwrap_or("");
+    matches!(
+        first,
+        "health"
+            | "events"
+            | "status"
+            | "spaces"
+            | "captures"
+            | "search"
+            | "capture"
+            | "preview"
+            | "recall"
+            | "attachments"
+            | "brain"
+            | "activity"
+            | "profile"
+            | "config"
+            | "focus"
+    )
+}
+
+async fn resolve_caller(
+    state: &Ingress,
+    headers: &HeaderMap,
+) -> Result<(String, Option<String>), Response> {
+    match state.identify(headers).await {
+        None => Err(unauthorized(headers)),
         // The daemon checks a named token itself, because it decides what that client may do.
-        Some(Caller::Named { name, token }) => (name, Some(token)),
+        Some(Caller::Named { name, token }) => Ok((name, Some(token))),
         Some(Caller::Shared) => {
             let Ok(token) = state.daemon_token() else {
-                return Ok(error(
+                return Err(error(
                     StatusCode::BAD_GATEWAY,
                     "daemon_config_unreadable",
                     "The tunnel could not read the local daemon's settings.",
                 ));
             };
-            (SHARED_REMOTE_CLIENT.to_owned(), token)
+            Ok((SHARED_REMOTE_CLIENT.to_owned(), token))
         }
+    }
+}
+
+async fn forward_mcp(State(state): State<Ingress>, req: Request) -> Result<Response, StatusCode> {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+    validate_host_and_origin(&state, &headers)?;
+    if !matches!(parts.method, Method::GET | Method::POST | Method::DELETE) {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let (client, bearer) = match resolve_caller(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
     };
 
     // Never relay an arbitrary URL, forwarding header, cookie, or the shared public bearer to a local process.
@@ -235,6 +282,82 @@ async fn forward(State(state): State<Ingress>, req: Request) -> Result<Response,
         .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
+async fn forward_api(
+    State(state): State<Ingress>,
+    axum::extract::Path(rest): axum::extract::Path<String>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+    validate_host_and_origin(&state, &headers)?;
+    if !is_allowed_api_v1_subpath(&rest) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !matches!(
+        parts.method,
+        Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let (client, bearer) = match resolve_caller(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(resp) => return Ok(resp),
+    };
+
+    let mut target = format!("http://127.0.0.1:{}/api/v1/{rest}", state.daemon_port);
+    if let Some(q) = parts.uri.query()
+        && !q.is_empty()
+    {
+        target.push('?');
+        target.push_str(q);
+    }
+    let mut upstream = state.client.request(parts.method.clone(), target);
+    upstream = upstream.header(REMOTE_CLIENT_HEADER, client);
+    if let Some(token) = bearer {
+        upstream = upstream.bearer_auth(token);
+    }
+    for key in ["accept", "content-type", "last-event-id"] {
+        if let Some(value) = headers.get(key) {
+            upstream = upstream.header(key, value);
+        }
+    }
+    if matches!(parts.method, Method::POST | Method::PUT | Method::PATCH) {
+        let cap = if rest == "capture" {
+            56 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
+        let bytes = tokio::time::timeout(Duration::from_secs(60), to_bytes(body, cap))
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        upstream = upstream.body(bytes);
+    }
+    let is_sse = rest == "events";
+    let reply = if is_sse {
+        tokio::time::timeout(Duration::from_secs(30), upstream.send())
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+    } else {
+        tokio::time::timeout(Duration::from_secs(180), upstream.send())
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+    };
+    let mut response = Response::builder()
+        .status(reply.status())
+        .header(header::CACHE_CONTROL, "private, no-store");
+    for key in ["content-type", "x-next-cursor", "allow"] {
+        if let Some(value) = reply.headers().get(key) {
+            response = response.header(key, value);
+        }
+    }
+    response
+        .body(Body::from_stream(reply.bytes_stream()))
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -253,16 +376,29 @@ async fn main() -> Result<()> {
     let daemon_port = port(args.next(), 47821)?;
     let listen_port = port(args.next(), 53648)?;
     let metrics_port = port(args.next(), 53649)?;
+    let vault_root = std::env::var_os("THATTHING_VAULT")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_vault_dir);
     let ingress = Ingress::new(
         host,
         dir.join("mcp.token"),
-        VaultPaths::from_root(default_vault_dir()),
+        VaultPaths::from_root(vault_root),
         daemon_port,
     )?;
     read_token(&ingress.token).await?;
     let mut terminate = signal(SignalKind::terminate())?;
     let listener = TcpListener::bind(("127.0.0.1", listen_port)).await?;
-    let binary = std::env::current_exe()?.with_file_name("cloudflared");
+    let binary = std::env::var_os("THATTHING_CLOUDFLARED")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let sibling = std::env::current_exe()
+                .ok()
+                .map(|p| p.with_file_name("cloudflared"))
+                .filter(|p| p.exists());
+            sibling.unwrap_or_else(|| PathBuf::from("cloudflared"))
+        });
     let mut connector = Command::new(binary)
         .env_clear()
         .args([

@@ -1,9 +1,9 @@
 //! Local HTTP routes for the Focus & Accountability layer (`/api/focus/*`).
 
 use crate::focus::FocusStore;
-use crate::state::{ApiError, ApiResult, DaemonState};
+use crate::state::{ApiCaller, ApiError, ApiResult, DaemonState};
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
@@ -51,8 +51,16 @@ fn active_decisions_provider(st: &DaemonState) -> String {
 
 pub(crate) async fn api_focus_turn(
     State(st): State<DaemonState>,
-    Json(req): Json<FocusTurnRequest>,
+    Extension(caller): Extension<ApiCaller>,
+    Json(mut req): Json<FocusTurnRequest>,
 ) -> ApiResult<FocusTurnResponse> {
+    if req
+        .device_name
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        req.device_name = caller.remote_client.clone();
+    }
     let (cfg, _) = load_focus_config(st.store.paths())?;
     let (resp, should_eval_async) = st.focus.record_turn(&cfg, &req)?;
 

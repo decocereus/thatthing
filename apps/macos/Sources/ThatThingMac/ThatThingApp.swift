@@ -112,7 +112,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let raw = ProcessInfo.processInfo.environment["THATTHING_START_TAB"], let tab = MainTab(rawValue: raw) {
             app.tab = tab
         }
-        if UserDefaults.standard.bool(forKey: "onboarded") || ProcessInfo.processInfo.environment["THATTHING_SKIP_ONBOARDING"] != nil {
+        if client.isRemote || UserDefaults.standard.bool(forKey: "onboarded")
+            || ProcessInfo.processInfo.environment["THATTHING_SKIP_ONBOARDING"] != nil
+        {
             showMain()
         } else {
             showOnboarding()
@@ -120,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Task {
             await client.ensureDaemonRunning()
             await app.syncHandoffTargetFromDaemon()
-            if !DevSpace.isOn { app.mobileInbox.start() }
+            if !DevSpace.isOn && !client.isRemote { app.mobileInbox.start() }
         }
         openDevHooks()
     }
@@ -443,11 +445,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         guard let statusLine else { return }
         let healthy = client.isConnected
+        let hostPrefix = client.isRemote ? "Remote (\(client.remoteHostLabel ?? "host")) · " : ""
         let text: String
         if healthy, let count = client.status?.captureCount {
-            text = "\(count.formatted()) \(count == 1 ? "save" : "saves")"
+            text = "\(hostPrefix)\(count.formatted()) \(count == 1 ? "save" : "saves")"
         } else {
-            text = healthy ? "Running" : "Not running"
+            text = healthy ? "\(hostPrefix)Running" : (client.isRemote ? "\(hostPrefix)Offline" : "Not running")
         }
         statusLine.attributedTitle = NSAttributedString(
             string: text,

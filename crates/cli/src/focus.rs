@@ -13,9 +13,10 @@ use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::time::Duration;
 use thatthing_core::{
-    INTERNAL_RUN_ENV, MAX_SNIPPET_CHARS, VaultPaths, active_focus_config_path, canonical_repo_id,
-    extract_antigravity_user_request, focus_hooks_status, install_focus_hooks, load_focus_config,
-    parse_focus_hook_harnesses, remove_focus_hooks, save_focus_config, scrub_snippet,
+    INTERNAL_RUN_ENV, MAX_SNIPPET_CHARS, VaultPaths, active_focus_config_path, active_remote_vault,
+    canonical_repo_id, default_device_label, extract_antigravity_user_request, focus_hooks_status,
+    install_focus_hooks, load_focus_config, parse_focus_hook_harnesses, remove_focus_hooks,
+    save_focus_config, scrub_snippet,
 };
 use thatthing_daemon::resolve_stdio_daemon_url;
 use thatthing_protocol::{
@@ -26,9 +27,43 @@ use thatthing_protocol::{
 };
 
 const HOOK_TOTAL_BUDGET: Duration = Duration::from_millis(250);
+const HOOK_REMOTE_TOTAL_BUDGET: Duration = Duration::from_millis(800);
 const HOOK_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
+const HOOK_REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
 const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
+const HOOK_REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_millis(700);
 const MAX_STDIN_BYTES: u64 = 1 << 20;
+
+struct DaemonTarget {
+    base_url: String,
+    bearer: Option<String>,
+    device_name: Option<String>,
+    is_remote: bool,
+}
+
+fn resolve_focus_target(vault_root: &Path) -> Option<DaemonTarget> {
+    if let Some(remote) = active_remote_vault() {
+        return Some(DaemonTarget {
+            base_url: remote.normalized_url(),
+            bearer: (!remote.token.trim().is_empty()).then(|| remote.token.trim().to_string()),
+            device_name: Some(remote.effective_device_name()),
+            is_remote: true,
+        });
+    }
+    resolve_stdio_daemon_url(vault_root).map(|base_url| DaemonTarget {
+        base_url,
+        bearer: None,
+        device_name: Some(default_device_label()),
+        is_remote: false,
+    })
+}
+
+fn apply_auth(req: reqwest::RequestBuilder, target: &DaemonTarget) -> reqwest::RequestBuilder {
+    match target.bearer.as_deref() {
+        Some(tok) if !tok.is_empty() => req.bearer_auth(tok),
+        _ => req,
+    }
+}
 
 #[derive(Args)]
 pub struct FocusHookArgs {
@@ -297,8 +332,8 @@ pub async fn run_focus_hook(vault_root: &Path, args: FocusHookArgs) {
         return;
     }
 
-    let Some(base) = resolve_stdio_daemon_url(vault_root) else {
-        hook_debug("no running daemon found");
+    let Some(target) = resolve_focus_target(vault_root) else {
+        hook_debug("no running daemon or remote vault configured");
         println!("{{}}");
         return;
     };
@@ -409,6 +444,7 @@ pub async fn run_focus_hook(vault_root: &Path, args: FocusHookArgs) {
 
     let payload = FocusTurnRequest {
         event_id,
+        device_name: target.device_name.clone(),
         harness: harness.clone(),
         session_id,
         root_session_id,
@@ -421,7 +457,12 @@ pub async fn run_focus_hook(vault_root: &Path, args: FocusHookArgs) {
         observed_at_ms,
     };
 
-    let out = match tokio::time::timeout(HOOK_TOTAL_BUDGET, post_turn(&base, &payload)).await {
+    let budget = if target.is_remote {
+        HOOK_REMOTE_TOTAL_BUDGET
+    } else {
+        HOOK_TOTAL_BUDGET
+    };
+    let out = match tokio::time::timeout(budget, post_turn(&target, &payload)).await {
         Ok(Some(resp)) => match resp.directive.as_ref() {
             Some(dir) => format_hook_output(&harness, dir),
             None => json!({}),
@@ -438,20 +479,31 @@ pub async fn run_focus_hook(vault_root: &Path, args: FocusHookArgs) {
     );
 }
 
-async fn post_turn(base: &str, payload: &FocusTurnRequest) -> Option<FocusTurnResponse> {
-    let http = reqwest::Client::builder()
+async fn post_turn(target: &DaemonTarget, payload: &FocusTurnRequest) -> Option<FocusTurnResponse> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(HOOK_CONNECT_TIMEOUT)
-        .timeout(HOOK_REQUEST_TIMEOUT)
-        .no_proxy()
-        .build()
-        .ok()?;
-    let resp = http
-        .post(format!("{base}/api/focus/turn"))
-        .json(payload)
-        .send()
-        .await
-        .ok()?;
+        .connect_timeout(if target.is_remote {
+            HOOK_REMOTE_CONNECT_TIMEOUT
+        } else {
+            HOOK_CONNECT_TIMEOUT
+        })
+        .timeout(if target.is_remote {
+            HOOK_REMOTE_REQUEST_TIMEOUT
+        } else {
+            HOOK_REQUEST_TIMEOUT
+        });
+    if !target.is_remote {
+        builder = builder.no_proxy();
+    }
+    let http = builder.build().ok()?;
+    let resp = apply_auth(
+        http.post(format!("{}/api/v1/focus/turn", target.base_url)),
+        target,
+    )
+    .json(payload)
+    .send()
+    .await
+    .ok()?;
     if !resp.status().is_success() {
         hook_debug(format!("daemon returned {}", resp.status()));
         return None;
@@ -459,18 +511,20 @@ async fn post_turn(base: &str, payload: &FocusTurnRequest) -> Option<FocusTurnRe
     resp.json::<FocusTurnResponse>().await.ok()
 }
 
-fn daemon_http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn daemon_http(is_remote: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_millis(500))
-        .timeout(Duration::from_secs(5))
-        .no_proxy()
-        .build()?)
+        .connect_timeout(Duration::from_millis(if is_remote { 3000 } else { 500 }))
+        .timeout(Duration::from_secs(if is_remote { 15 } else { 5 }));
+    if !is_remote {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
 }
 
-fn require_daemon_url(vault_root: &Path) -> Result<String> {
-    resolve_stdio_daemon_url(vault_root)
-        .context("That Thing daemon is not running; start `thing daemon` or open That Thing.app")
+fn require_daemon_target(vault_root: &Path) -> Result<DaemonTarget> {
+    resolve_focus_target(vault_root)
+        .context("That Thing daemon is not running and no remote vault is configured; start `thing daemon` or run `thing remote connect`")
 }
 
 pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
@@ -530,18 +584,26 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
             );
         }
         FocusCommand::Status { json } => {
-            let base = require_daemon_url(vault_root)?;
-            let status: FocusStatusResponse = daemon_http()?
-                .get(format!("{base}/api/focus/status"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let target = require_daemon_target(vault_root)?;
+            let status: FocusStatusResponse = apply_auth(
+                daemon_http(target.is_remote)?
+                    .get(format!("{}/api/v1/focus/status", target.base_url)),
+                &target,
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                print_status(&status, &active_focus_config_path(&paths));
+                let source = if target.is_remote {
+                    target.base_url.clone()
+                } else {
+                    active_focus_config_path(&paths).display().to_string()
+                };
+                print_status(&status, &source);
             }
         }
         FocusCommand::Mode { mode, delivery } => {
@@ -554,19 +616,27 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
                 })?),
                 None => None,
             };
-            if let Some(base) = resolve_stdio_daemon_url(vault_root) {
-                let status: FocusStatusResponse = daemon_http()?
-                    .post(format!("{base}/api/focus/mode"))
-                    .json(&FocusModeRequest {
-                        mode: parsed,
-                        delivery: parsed_del,
-                    })
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                print_status(&status, &active_focus_config_path(&paths));
+            if let Some(target) = resolve_focus_target(vault_root) {
+                let status: FocusStatusResponse = apply_auth(
+                    daemon_http(target.is_remote)?
+                        .post(format!("{}/api/v1/focus/mode", target.base_url)),
+                    &target,
+                )
+                .json(&FocusModeRequest {
+                    mode: parsed,
+                    delivery: parsed_del,
+                })
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+                let source = if target.is_remote {
+                    target.base_url.clone()
+                } else {
+                    active_focus_config_path(&paths).display().to_string()
+                };
+                print_status(&status, &source);
             } else {
                 let (mut cfg, _) = load_focus_config(&paths)?;
                 cfg.mode = parsed;
@@ -596,16 +666,24 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
                 "off" | "false" | "0" | "disable" | "disabled" => false,
                 other => bail!("invalid sync state `{other}` (use `on` or `off`)"),
             };
-            if let Some(base) = resolve_stdio_daemon_url(vault_root) {
-                let status: FocusStatusResponse = daemon_http()?
-                    .post(format!("{base}/api/focus/sync"))
-                    .json(&FocusSyncRequest { enabled })
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                print_status(&status, &active_focus_config_path(&paths));
+            if let Some(target) = resolve_focus_target(vault_root) {
+                let status: FocusStatusResponse = apply_auth(
+                    daemon_http(target.is_remote)?
+                        .post(format!("{}/api/v1/focus/sync", target.base_url)),
+                    &target,
+                )
+                .json(&FocusSyncRequest { enabled })
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+                let source = if target.is_remote {
+                    target.base_url.clone()
+                } else {
+                    active_focus_config_path(&paths).display().to_string()
+                };
+                print_status(&status, &source);
             } else {
                 let (mut cfg, _) = load_focus_config(&paths)?;
                 cfg.sync_enabled = enabled;
@@ -622,61 +700,85 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
             delta,
             note,
         } => {
-            let base = require_daemon_url(vault_root)?;
-            let status: FocusStatusResponse = daemon_http()?
-                .post(format!("{base}/api/focus/log"))
-                .json(&FocusLogRequest {
-                    commitment_id,
-                    action: "done".into(),
-                    delta: Some(delta.max(1)),
-                    source: Some("cli".into()),
-                    note,
-                    event_id: None,
-                })
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            print_status(&status, &active_focus_config_path(&paths));
+            let target = require_daemon_target(vault_root)?;
+            let status: FocusStatusResponse = apply_auth(
+                daemon_http(target.is_remote)?
+                    .post(format!("{}/api/v1/focus/log", target.base_url)),
+                &target,
+            )
+            .json(&FocusLogRequest {
+                commitment_id,
+                action: "done".into(),
+                delta: Some(delta.max(1)),
+                source: Some("cli".into()),
+                note,
+                event_id: None,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            let source = if target.is_remote {
+                target.base_url.clone()
+            } else {
+                active_focus_config_path(&paths).display().to_string()
+            };
+            print_status(&status, &source);
         }
         FocusCommand::Pending { commitment_id } => {
-            let base = require_daemon_url(vault_root)?;
-            let status: FocusStatusResponse = daemon_http()?
-                .post(format!("{base}/api/focus/log"))
-                .json(&FocusLogRequest {
-                    commitment_id,
-                    action: "pending".into(),
-                    delta: None,
-                    source: Some("cli".into()),
-                    note: None,
-                    event_id: None,
-                })
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            print_status(&status, &active_focus_config_path(&paths));
+            let target = require_daemon_target(vault_root)?;
+            let status: FocusStatusResponse = apply_auth(
+                daemon_http(target.is_remote)?
+                    .post(format!("{}/api/v1/focus/log", target.base_url)),
+                &target,
+            )
+            .json(&FocusLogRequest {
+                commitment_id,
+                action: "pending".into(),
+                delta: None,
+                source: Some("cli".into()),
+                note: None,
+                event_id: None,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            let source = if target.is_remote {
+                target.base_url.clone()
+            } else {
+                active_focus_config_path(&paths).display().to_string()
+            };
+            print_status(&status, &source);
         }
         FocusCommand::Reset { commitment_id } => {
-            let base = require_daemon_url(vault_root)?;
-            let status: FocusStatusResponse = daemon_http()?
-                .post(format!("{base}/api/focus/log"))
-                .json(&FocusLogRequest {
-                    commitment_id,
-                    action: "reset".into(),
-                    delta: None,
-                    source: Some("cli".into()),
-                    note: None,
-                    event_id: None,
-                })
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            print_status(&status, &active_focus_config_path(&paths));
+            let target = require_daemon_target(vault_root)?;
+            let status: FocusStatusResponse = apply_auth(
+                daemon_http(target.is_remote)?
+                    .post(format!("{}/api/v1/focus/log", target.base_url)),
+                &target,
+            )
+            .json(&FocusLogRequest {
+                commitment_id,
+                action: "reset".into(),
+                delta: None,
+                source: Some("cli".into()),
+                note: None,
+                event_id: None,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            let source = if target.is_remote {
+                target.base_url.clone()
+            } else {
+                active_focus_config_path(&paths).display().to_string()
+            };
+            print_status(&status, &source);
         }
         FocusCommand::Pass {
             scope,
@@ -697,20 +799,23 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
                 }),
                 FocusPassScope::Thread => target,
             };
-            let base = require_daemon_url(vault_root)?;
-            let pass: FocusPass = daemon_http()?
-                .post(format!("{base}/api/focus/pass"))
-                .json(&FocusPassRequest {
-                    scope,
-                    target: resolved_target,
-                    duration_minutes: Some(mins),
-                    reason,
-                })
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let daemon = require_daemon_target(vault_root)?;
+            let pass: FocusPass = apply_auth(
+                daemon_http(daemon.is_remote)?
+                    .post(format!("{}/api/v1/focus/pass", daemon.base_url)),
+                &daemon,
+            )
+            .json(&FocusPassRequest {
+                scope,
+                target: resolved_target,
+                duration_minutes: Some(mins),
+                reason,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
             println!(
                 "Granted {} pass ({}) for {}m [{}]",
                 pass.scope.as_str(),
@@ -754,18 +859,21 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
             let parsed = FocusFeedbackVerdict::parse(&verdict).with_context(|| {
                 format!("invalid verdict `{verdict}` (use helpful, false-positive, or bad-timing)")
             })?;
-            let base = require_daemon_url(vault_root)?;
-            let resp: Value = daemon_http()?
-                .post(format!("{base}/api/focus/feedback"))
-                .json(&FocusFeedbackRequest {
-                    intervention_id: intervention_id.clone(),
-                    verdict: parsed,
-                })
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let target = require_daemon_target(vault_root)?;
+            let resp: Value = apply_auth(
+                daemon_http(target.is_remote)?
+                    .post(format!("{}/api/v1/focus/feedback", target.base_url)),
+                &target,
+            )
+            .json(&FocusFeedbackRequest {
+                intervention_id: intervention_id.clone(),
+                verdict: parsed,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
             if resp.get("updated").and_then(Value::as_bool) == Some(true) {
                 println!(
                     "Recorded `{}` feedback for {intervention_id}.",
@@ -776,14 +884,19 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
             }
         }
         FocusCommand::Diagnostics { limit, json } => {
-            let base = require_daemon_url(vault_root)?;
-            let diag: FocusDiagnosticsResponse = daemon_http()?
-                .get(format!("{base}/api/focus/diagnostics?limit={limit}"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let target = require_daemon_target(vault_root)?;
+            let diag: FocusDiagnosticsResponse = apply_auth(
+                daemon_http(target.is_remote)?.get(format!(
+                    "{}/api/v1/focus/diagnostics?limit={limit}",
+                    target.base_url
+                )),
+                &target,
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&diag)?);
             } else {
@@ -794,7 +907,7 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
     Ok(())
 }
 
-fn print_status(status: &FocusStatusResponse, cfg_path: &Path) {
+fn print_status(status: &FocusStatusResponse, cfg_source: &str) {
     println!(
         "Focus [{}] — day {} (delivery: {}, sync: {}, nudges: {}/{}, decisions: {})",
         status.mode.as_str(),
@@ -805,7 +918,7 @@ fn print_status(status: &FocusStatusResponse, cfg_path: &Path) {
         status.max_interventions_per_day,
         status.decisions_provider,
     );
-    println!("  Config: {}", cfg_path.display());
+    println!("  Config: {cfg_source}");
     for c in &status.commitments {
         println!(
             "  Commitment [{}]: {} — {} ({}/{})",

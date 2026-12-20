@@ -12,6 +12,7 @@ pub mod keychain;
 pub mod profile;
 pub mod profile_draft;
 pub mod remote_clients;
+pub mod remote_vault;
 pub mod secrets;
 pub mod sensitive;
 
@@ -75,6 +76,11 @@ pub use remote_clients::{
     REMOTE_CLIENT_HEADER, RemoteClient, SHARED_REMOTE_CLIENT, create_remote_client,
     list_remote_clients, record_remote_client, remote_client_for_token, revoke_remote_client,
     rotate_remote_client,
+};
+pub use remote_vault::{
+    DAEMON_TOKEN_ENV, DAEMON_URL_ENV, REMOTE_CONFIG_ENV, RemoteVaultConfig, active_remote_vault,
+    clear_remote_vault_config, default_device_label, load_remote_vault_config,
+    remote_vault_config_path, save_remote_vault_config,
 };
 pub use secrets::{is_secret_key_name, looks_like_secret_value, scrub_mcp_server};
 pub use sensitive::find_sensitive;

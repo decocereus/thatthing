@@ -405,7 +405,14 @@ impl FocusStore {
             ));
         }
 
-        let (device_id, device_name) = self.device_identity();
+        let (device_id, local_device_name) = self.device_identity();
+        let device_name = req
+            .device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(local_device_name);
         // Insert turn first so repo count / first timestamp include this turn cleanly.
         tx.execute(
             "INSERT INTO turns (
@@ -1449,6 +1456,7 @@ mod tests {
 
         let req1 = FocusTurnRequest {
             event_id: "ev-1".into(),
+            device_name: None,
             harness: "claude-code".into(),
             session_id: "s1".into(),
             root_session_id: None,

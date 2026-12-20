@@ -116,10 +116,30 @@ final class ImageCache {
     static let shared = ImageCache()
     private let cache = NSCache<NSURL, NSImage>()
     private var inFlight: [URL: Task<NSImage?, Never>] = [:]
+    private var remoteHost: String?
+    private var remoteBearer: String?
 
     private init() {
         cache.countLimit = 300
         cache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    func setRemoteAuth(host: String?, bearer: String?) {
+        remoteHost = host?.lowercased()
+        remoteBearer = bearer
+    }
+
+    func request(for url: URL, timeout: TimeInterval = 20) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        if let remoteHost,
+            let remoteBearer,
+            !remoteBearer.isEmpty,
+            url.host?.lowercased() == remoteHost
+        {
+            req.setValue("Bearer \(remoteBearer)", forHTTPHeaderField: "Authorization")
+        }
+        return req
     }
 
     func cached(_ url: URL) -> NSImage? {
@@ -129,9 +149,8 @@ final class ImageCache {
     func load(_ url: URL) async -> NSImage? {
         if let hit = cached(url) { return hit }
         if let existing = inFlight[url] { return await existing.value }
+        let request = self.request(for: url)
         let task = Task<NSImage?, Never> {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 20
             guard let (data, response) = try? await URLSession.shared.data(for: request),
                 (response as? HTTPURLResponse)?.statusCode ?? 200 < 400,
                 let image = NSImage(data: data)

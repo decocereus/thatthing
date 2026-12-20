@@ -1,6 +1,6 @@
-use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
+use crate::state::{ApiCaller, ApiError, ApiResult, DaemonState, emit_if_loopback};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path as AxPath, State},
     http::StatusCode,
 };
@@ -16,16 +16,31 @@ pub(crate) struct AddSpaceReq {
     description: String,
 }
 
-pub(crate) async fn api_spaces(State(st): State<DaemonState>) -> ApiResult<Vec<SpaceCount>> {
+pub(crate) async fn api_spaces(
+    State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
+) -> ApiResult<Vec<SpaceCount>> {
+    caller.require_read()?;
     let cfg = st.store.load_config()?;
-    let counts = st.store.read(|idx| idx.space_counts(&cfg.spaces))?;
+    let mut counts = st.store.read(|idx| idx.space_counts(&cfg.spaces))?;
+    if caller.is_scoped() {
+        counts.retain(|sc| caller.allows_space(&sc.slug));
+    }
     Ok(Json(counts))
 }
 
 pub(crate) async fn api_add_space(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     Json(req): Json<AddSpaceReq>,
 ) -> ApiResult<Vec<SpaceCount>> {
+    caller.require_write()?;
+    if caller.space_scope().is_some_and(|s| !s.is_all()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "creating spaces requires unrestricted space access",
+        ));
+    }
     let _config = st.config_lock.lock().await;
     let store = st.store.clone();
     let counts =
@@ -42,8 +57,16 @@ pub(crate) async fn api_add_space(
 
 pub(crate) async fn api_delete_space(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(slug): AxPath<String>,
 ) -> ApiResult<Vec<SpaceCount>> {
+    caller.require_delete()?;
+    if caller.space_scope().is_some_and(|s| !s.is_all()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "deleting spaces requires unrestricted space access",
+        ));
+    }
     let _config = st.config_lock.lock().await;
     let store = st.store.clone();
     let (moved_ids, counts) = tokio::task::spawn_blocking(

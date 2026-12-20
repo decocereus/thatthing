@@ -1,7 +1,7 @@
 use super::{APP_EDITOR, SearchParams, cursor_error, paginated_response, resolve_capture_on};
-use crate::state::{ApiError, ApiResult, DaemonState, SEARCH_EMBED_TIMEOUT};
+use crate::state::{ApiCaller, ApiError, ApiResult, DaemonState, SEARCH_EMBED_TIMEOUT};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path as AxPath, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -18,9 +18,12 @@ use thatthing_protocol::{
 
 pub(crate) async fn api_captures(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     Query(p): Query<SearchParams>,
 ) -> Result<Response, ApiError> {
-    let filter = p.filter();
+    caller.require_read()?;
+    let mut filter = p.filter();
+    caller.apply_space_filter(&mut filter);
     let (items, next_cursor) = st
         .store
         .read(|idx| idx.list_filtered_page(&filter, p.cursor.as_deref()))
@@ -30,8 +33,10 @@ pub(crate) async fn api_captures(
 
 pub(crate) async fn api_search(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     Query(p): Query<SearchParams>,
 ) -> ApiResult<Vec<SearchHit>> {
+    caller.require_read()?;
     let engine = st.semantic().filter(|_| !p.q.trim().is_empty());
     let vector = match &engine {
         Some(e) => e.query_vector_within(&p.q, SEARCH_EMBED_TIMEOUT).await,
@@ -41,7 +46,8 @@ pub(crate) async fn api_search(
         .as_deref()
         .zip(vector.as_deref())
         .map(|(e, v)| e.semantic_query(v));
-    let filter = p.filter();
+    let mut filter = p.filter();
+    caller.apply_space_filter(&mut filter);
     let hits = st
         .store
         .read(|idx| idx.search_hybrid(&p.q, &filter, semantic))?;
@@ -50,20 +56,44 @@ pub(crate) async fn api_search(
 
 pub(crate) async fn api_get_capture(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(id): AxPath<String>,
 ) -> ApiResult<CaptureItem> {
+    caller.require_read()?;
     let item = st
         .store
         .read_capture(&id)?
         .ok_or_else(|| ApiError::not_found("capture"))?;
+    if !caller.allows_space(&item.frontmatter.space) {
+        return Err(ApiError::not_found("capture"));
+    }
     Ok(Json(item))
 }
 
 pub(crate) async fn api_patch_capture(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(id): AxPath<String>,
     Json(patch): Json<CapturePatchRequest>,
 ) -> ApiResult<CaptureItem> {
+    caller.require_write()?;
+    if caller.is_scoped() {
+        let existing = st
+            .store
+            .read_capture(&id)?
+            .ok_or_else(|| ApiError::not_found("capture"))?;
+        if !caller.allows_space(&existing.frontmatter.space) {
+            return Err(ApiError::not_found("capture"));
+        }
+        if let Some(target_space) = patch.space.as_deref()
+            && !caller.allows_space(target_space)
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "moving a capture to a space outside this client's allowlist is not permitted",
+            ));
+        }
+    }
     let outcome = st
         .store
         .patch_capture(&id, &patch, LinkSource::User, APP_EDITOR)?;
@@ -83,8 +113,19 @@ pub(crate) async fn api_patch_capture(
 
 pub(crate) async fn api_delete_capture(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(id): AxPath<String>,
 ) -> ApiResult<DeleteCaptureResponse> {
+    caller.require_delete()?;
+    if caller.is_scoped() {
+        let existing = st
+            .store
+            .read_capture(&id)?
+            .ok_or_else(|| ApiError::not_found("capture"))?;
+        if !caller.allows_space(&existing.frontmatter.space) {
+            return Err(ApiError::not_found("capture"));
+        }
+    }
     let item = st
         .store
         .delete_capture(&id)?
@@ -101,13 +142,18 @@ pub(crate) async fn api_delete_capture(
 
 pub(crate) async fn api_enrich_capture(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(id): AxPath<String>,
 ) -> ApiResult<CaptureItem> {
+    caller.require_write()?;
     let cfg = st.store.load_config()?;
     let item = st
         .store
         .read_capture(&id)?
         .ok_or_else(|| ApiError::not_found("capture"))?;
+    if !caller.allows_space(&item.frontmatter.space) {
+        return Err(ApiError::not_found("capture"));
+    }
     if item
         .frontmatter
         .source_url
@@ -134,9 +180,20 @@ pub(crate) async fn api_enrich_capture(
 
 pub(crate) async fn api_analyze_capture(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(id): AxPath<String>,
 ) -> ApiResult<CaptureItem> {
+    caller.require_write()?;
     let id = resolve_capture_on(&st, &id)?;
+    if caller.is_scoped() {
+        let existing = st
+            .store
+            .read_capture(&id)?
+            .ok_or_else(|| ApiError::not_found("capture"))?;
+        if !caller.allows_space(&existing.frontmatter.space) {
+            return Err(ApiError::not_found("capture"));
+        }
+    }
     let (item, changed) = st
         .run_decisions(&id)
         .await?
@@ -153,8 +210,22 @@ pub(crate) async fn api_analyze_capture(
 
 pub(crate) async fn api_capture(
     State(st): State<DaemonState>,
-    Json(req): Json<CaptureRequest>,
+    Extension(caller): Extension<ApiCaller>,
+    Json(mut req): Json<CaptureRequest>,
 ) -> ApiResult<CaptureItem> {
+    caller.require_write()?;
+    if let Some(scope) = caller.space_scope() {
+        if let Some(ref s) = req.space {
+            if !scope.allows(s) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "capturing into a space outside this client's allowlist is not permitted",
+                ));
+            }
+        } else if let Some(first) = scope.first() {
+            req.space = Some(first.to_string());
+        }
+    }
     if req.attachment_path.is_some() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -202,8 +273,10 @@ pub(crate) async fn api_capture(
 /// Look up a page without fetching it or sharing the URL with an enrichment provider.
 pub(crate) async fn api_saved_source(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     Json(req): Json<PreviewRequest>,
 ) -> ApiResult<Option<SearchHit>> {
+    caller.require_read()?;
     let url = req.url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 16384 {
         return Err(ApiError::new(
@@ -211,7 +284,11 @@ pub(crate) async fn api_saved_source(
             "expected an HTTP(S) URL",
         ));
     }
-    Ok(Json(st.store.read(|idx| idx.find_by_source_url(url))?))
+    let hit = st
+        .store
+        .read(|idx| idx.find_by_source_url(url))?
+        .filter(|h| caller.allows_space(&h.space));
+    Ok(Json(hit))
 }
 
 pub(crate) async fn api_preview(
@@ -297,13 +374,35 @@ fn attachment_content_type(name: &str) -> &'static str {
 
 pub(crate) async fn api_attachment(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(filename): AxPath<String>,
 ) -> Result<Response, ApiError> {
+    caller.require_read()?;
     if !safe_attachment_name(&filename) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid attachment name",
         ));
+    }
+    if caller.is_scoped() {
+        let mut filter = thatthing_index::CaptureFilter {
+            include_archived: true,
+            limit: 1000,
+            ..Default::default()
+        };
+        caller.apply_space_filter(&mut filter);
+        let allowed = st.store.read(|idx| {
+            let hits = idx.list_filtered(&filter)?;
+            Ok(hits.iter().any(|h| {
+                h.attachment_path
+                    .as_deref()
+                    .and_then(|p| p.rsplit('/').next())
+                    == Some(filename.as_str())
+            }))
+        })?;
+        if !allowed {
+            return Err(ApiError::not_found("attachment"));
+        }
     }
     let paths = st.store.paths();
     let path = paths.attachments_dir.join(&filename);

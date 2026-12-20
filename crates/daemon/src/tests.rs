@@ -3301,3 +3301,200 @@ async fn focus_e2ee_sync_merges_two_devices_without_conflicts() {
     assert_eq!(turn_a2["decision"], "all_commitments_completed");
     assert!(turn_a2["directive"].is_null());
 }
+
+#[tokio::test]
+async fn remote_api_enforces_user_configurable_per_client_space_and_write_policy() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = init_vault(tmp.path()).unwrap();
+    let paths = VaultPaths::from_root(&cfg.vault_dir);
+    cfg.mcp_http_token = Some("eng_mcp_owner0123456789abcdef0123456789".into());
+    save_config(&paths, &cfg).unwrap();
+
+    let state = test_state(paths.root.clone(), None);
+    let app = build_app(state.clone());
+
+    // Put one capture in `personal` and one in `agency` (both default spaces).
+
+    let (code, personal_item) = send_json(
+        &app,
+        "POST",
+        "/api/v1/capture",
+        Some(serde_json::json!({
+            "content": "Private journal note",
+            "intent": "private",
+            "space": "personal",
+            "skip_enrich": true
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let personal_id = personal_item["frontmatter"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, agency_item) = send_json(
+        &app,
+        "POST",
+        "/api/v1/capture",
+        Some(serde_json::json!({
+            "content": "Agency client proposal",
+            "intent": "agency",
+            "space": "agency",
+            "skip_enrich": true
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let agency_id = agency_item["frontmatter"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create named client `decocereus` with read-only access restricted to `agency` and no profile.
+    let deco_tok = thatthing_core::create_remote_client(&paths, "decocereus").unwrap();
+    let mut policy = thatthing_mcp::policy::AgentPolicyFile::default();
+    policy.profiles.insert(
+        "decocereus".into(),
+        thatthing_mcp::policy::AgentRule {
+            read: true,
+            write: false,
+            delete: false,
+            video: true,
+            profile: thatthing_mcp::policy::ProfileAccess::None,
+            spaces: vec!["agency".into()],
+        },
+    );
+    thatthing_mcp::policy::save_policy_file(&paths, &policy).unwrap();
+
+    let call_remote = |method: &str, uri: &str, token: &str, body: Option<serde_json::Value>| {
+        let app = app.clone();
+        let method = method.to_string();
+        let uri = uri.to_string();
+        let token = token.to_string();
+        async move {
+            let mut b = HttpRequest::builder()
+                .method(method.as_str())
+                .uri(&uri)
+                .header("host", "mcp.thatthing.app")
+                .header("authorization", format!("Bearer {token}"));
+            let req = if let Some(val) = body {
+                b = b.header("content-type", "application/json");
+                b.body(Body::from(val.to_string())).unwrap()
+            } else {
+                b.body(Body::empty()).unwrap()
+            };
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, json)
+        }
+    };
+
+    // Scoped client sees only `agency` captures & spaces, never `personal`.
+    let (status, captures) = call_remote("GET", "/api/v1/captures", &deco_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = captures
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![agency_id.as_str()]);
+
+    let (status, _) = call_remote(
+        "GET",
+        &format!("/api/v1/captures/{personal_id}"),
+        &deco_tok,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call_remote(
+        "GET",
+        &format!("/api/v1/captures/{agency_id}"),
+        &deco_tok,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, daemon_status) = call_remote("GET", "/api/v1/status", &deco_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let slugs: Vec<&str> = daemon_status["space_counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["slug"].as_str())
+        .collect();
+    assert_eq!(slugs, vec!["agency"]);
+    assert_eq!(daemon_status["capture_count"], 1);
+
+    // Scoped client blocked from profile, settings, and writes.
+    assert_eq!(
+        call_remote("GET", "/api/v1/profile", &deco_tok, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_remote("GET", "/api/v1/config/settings", &deco_tok, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_remote(
+            "POST",
+            "/api/v1/capture",
+            &deco_tok,
+            Some(serde_json::json!({"content": "blocked", "intent": "blocked", "space": "agency", "skip_enrich": true}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Scoped client CAN report Focus turns (attributed to `decocereus`) and view Focus status.
+    let (status, _) = call_remote(
+        "POST",
+        "/api/v1/focus/turn",
+        &deco_tok,
+        Some(serde_json::json!({
+            "event_id": "remote-deco-1",
+            "harness": "claude",
+            "session_id": "s-deco",
+            "actor": "human",
+            "canonical_repo_id": "thatthing",
+            "observed_at_ms": chrono::Utc::now().timestamp_millis()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, diag) =
+        call_remote("GET", "/api/v1/focus/diagnostics?limit=5", &deco_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(diag["recent_turns"][0]["device_name"], "decocereus");
+
+    // Owner token sees everything (both spaces, profile, settings).
+    let owner_tok = "eng_mcp_owner0123456789abcdef0123456789";
+    let (status, all_captures) = call_remote("GET", "/api/v1/captures", owner_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all_captures.as_array().unwrap().len(), 2);
+    assert_eq!(
+        call_remote("GET", "/api/v1/profile", owner_tok, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_remote("GET", "/api/v1/config/settings", owner_tok, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+}

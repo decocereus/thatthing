@@ -2,6 +2,7 @@ mod agent_setup;
 mod agents;
 mod context;
 mod focus;
+mod remote;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -153,6 +154,11 @@ enum Commands {
     /// Fast fail-open turn hook handler called by Claude Code, Codex, and Antigravity
     #[command(hide = true)]
     FocusHook(focus::FocusHookArgs),
+    /// Connect this machine (CLI, Focus hooks, Mac app) to a central remote vault host
+    Remote {
+        #[command(subcommand)]
+        command: remote::RemoteCommand,
+    },
     /// Print or generate a bearer token for securing the Streamable HTTP `/mcp` endpoint (e.g. for Grok Bot via tunnel)
     McpToken {
         #[arg(long)]
@@ -518,6 +524,7 @@ async fn main() -> Result<()> {
         Commands::Context(args) => context::run(&vault_root, args).await,
         Commands::Focus { command } => focus::run_focus(&vault_root, command).await?,
         Commands::FocusHook(args) => focus::run_focus_hook(&vault_root, args).await,
+        Commands::Remote { command } => remote::run_remote(command).await?,
         Commands::Mcp { profile } => {
             let pending: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
             let http = reqwest::Client::builder()

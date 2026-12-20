@@ -323,9 +323,13 @@ fn local_api_routes() -> Router<DaemonState> {
 }
 
 pub fn build_app(state: DaemonState) -> Router {
-    let api = local_api_routes()
-        .nest("/v1", local_api_routes())
-        .layer(middleware::from_fn(state::require_localhost_and_origin));
+    let api =
+        local_api_routes()
+            .nest("/v1", local_api_routes())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                state::require_api_auth,
+            ));
     Router::new()
         .nest("/api", api)
         .route(
