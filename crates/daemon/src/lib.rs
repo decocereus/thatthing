@@ -136,6 +136,7 @@ fn local_api_routes() -> Router<DaemonState> {
             "/health",
             get(|| async { Json(serde_json::json!({"ok": true})) }),
         )
+        .route("/context", get(routes::context::api_context))
         .route("/status", get(routes::harnesses::api_status))
         .route("/events", get(routes::harnesses::api_events))
         .route("/scan", get(routes::harnesses::api_scan))

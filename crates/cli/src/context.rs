@@ -11,11 +11,12 @@ use serde_json::Value;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thatthing_core::{VaultPaths, remote_client_for_token};
 use thatthing_daemon::resolve_stdio_daemon_url;
+use thatthing_daemon::routes::context::{AgentContext, ContextSave as Save};
 
 /// Most characters printed, about 1,500 tokens.
 pub const MAX_CONTEXT_CHARS: usize = 6_000;
-const MAX_SAVES: usize = 5;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_INTENT_CHARS: usize = 200;
 const MAX_HOOK_INPUT_BYTES: u64 = 1 << 20;
@@ -35,13 +36,6 @@ pub struct ContextArgs {
     project: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Save {
-    pub id: String,
-    pub title: String,
-    pub intent: String,
-}
-
 fn debug(msg: impl std::fmt::Display) {
     if std::env::var_os("THING_CONTEXT_DEBUG").is_some() {
         eprintln!("thing context: {msg}");
@@ -51,9 +45,12 @@ fn debug(msg: impl std::fmt::Display) {
 /// Runs the command. Never fails: problems mean printing nothing.
 pub async fn run(vault_root: &Path, args: ContextArgs) {
     let cwd = match args.hook.as_deref() {
-        Some("session-start") => read_hook_cwd(),
-        Some(other) => {
-            debug(format!("unsupported hook {other}"));
+        Some("session-start") => {
+            let Some(cwd) = read_hook_cwd() else { return };
+            Some(cwd)
+        }
+        Some(_) => {
+            debug("unsupported hook");
             return;
         }
         None => None,
@@ -64,23 +61,20 @@ pub async fn run(vault_root: &Path, args: ContextArgs) {
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .or_else(|| cwd.as_deref().and_then(project_name));
-    let Some(base) = resolve_stdio_daemon_url(vault_root) else {
-        debug("no running daemon found");
-        return;
-    };
-    match tokio::time::timeout(TOTAL_BUDGET, fetch(&base, project.as_deref())).await {
-        Ok(Some((profile, saves))) => {
-            let block = render(profile.as_deref(), project.as_deref(), &saves);
+    match tokio::time::timeout(TOTAL_BUDGET, fetch(vault_root, project.as_deref())).await {
+        Ok(Some(context)) => {
+            let profile = profile_text(&context.profile);
+            let block = render(profile.as_deref(), project.as_deref(), &context.saves);
             if !block.is_empty() {
                 println!("{block}");
             }
         }
-        Ok(None) => {}
+        Ok(None) => debug("no authorized context available"),
         Err(_) => debug("timed out"),
     }
 }
 
-/// The `cwd` of the hook event on stdin, if any. Missing or invalid input is fine.
+/// The `cwd` of the hook event on stdin, if any. Reject missing or malformed events.
 fn read_hook_cwd() -> Option<PathBuf> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -89,9 +83,12 @@ fn read_hook_cwd() -> Option<PathBuf> {
     let mut raw = String::new();
     stdin
         .lock()
-        .take(MAX_HOOK_INPUT_BYTES)
+        .take(MAX_HOOK_INPUT_BYTES + 1)
         .read_to_string(&mut raw)
         .ok()?;
+    if raw.len() as u64 > MAX_HOOK_INPUT_BYTES {
+        return None;
+    }
     hook_cwd(&raw)
 }
 
@@ -116,7 +113,22 @@ pub fn project_name(cwd: &Path) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-async fn fetch(base: &str, project: Option<&str>) -> Option<(Option<String>, Vec<Save>)> {
+async fn fetch(root: &Path, project: Option<&str>) -> Option<AgentContext> {
+    let token = std::env::var("THING_CONTEXT_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    // Do not forward a token to a different vault or an environment override.
+    // The daemon independently checks the token and named rule on each request.
+    let paths = VaultPaths::from_root(root);
+    let base = resolve_stdio_daemon_url(root)?;
+    if base
+        != std::fs::read_to_string(paths.local_state_dir.join("daemon.url"))
+            .ok()?
+            .trim()
+    {
+        return None;
+    }
+    remote_client_for_token(&paths, &token).ok()??;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
@@ -124,43 +136,21 @@ async fn fetch(base: &str, project: Option<&str>) -> Option<(Option<String>, Vec
         .no_proxy()
         .build()
         .ok()?;
-    let get_json = |url: String| {
-        let http = http.clone();
-        async move {
-            let resp = http.get(&url).send().await.ok()?;
-            if !resp.status().is_success() {
-                debug(format!("{url} returned {}", resp.status()));
-                return None;
-            }
-            resp.json::<Value>().await.ok()
-        }
-    };
-    let search = async {
-        match project {
-            Some(p) => {
-                let mut url = reqwest::Url::parse(&format!("{base}/api/search")).ok()?;
-                url.query_pairs_mut()
-                    .append_pair("q", p)
-                    .append_pair("limit", &MAX_SAVES.to_string());
-                get_json(url.to_string()).await
-            }
-            None => Some(Value::Array(Vec::new())),
-        }
-    };
-    let (profile, hits) = tokio::join!(get_json(format!("{base}/api/profile")), search);
-    let (Some(profile), Some(hits)) = (profile, hits) else {
-        debug("a request to the daemon failed");
-        return None;
-    };
-    Some((profile_text(&profile), saves_from(&hits)))
-}
-
-/// The saved profile, without the blank template bullets. `None` when nothing is filled in.
-pub fn profile_text(payload: &Value) -> Option<String> {
-    if payload.get("exists").and_then(Value::as_bool) == Some(false) {
+    let response = http
+        .get(format!("{base}/api/context"))
+        .bearer_auth(token)
+        .query(&[("project", project)])
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
         return None;
     }
-    let content = payload.get("content")?.as_str()?;
+    response.json().await.ok()
+}
+
+/// The saved profile, without blank template bullets.
+fn profile_text(content: &str) -> Option<String> {
     let lines: Vec<&str> = content
         .lines()
         .map(str::trim_end)
@@ -177,23 +167,6 @@ pub fn profile_text(payload: &Value) -> Option<String> {
         text = text.replace("\n\n\n", "\n\n");
     }
     Some(text.trim().to_string())
-}
-
-pub fn saves_from(hits: &Value) -> Vec<Save> {
-    hits.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|h| {
-            let id = h.get("id")?.as_str()?.to_string();
-            let title = one_line(h.get("title").and_then(Value::as_str).unwrap_or(""));
-            Some(Save {
-                title: if title.is_empty() { id.clone() } else { title },
-                intent: one_line(h.get("intent").and_then(Value::as_str).unwrap_or("")),
-                id,
-            })
-        })
-        .take(MAX_SAVES)
-        .collect()
 }
 
 fn one_line(s: &str) -> String {
@@ -217,9 +190,16 @@ pub fn render(profile: Option<&str>, project: Option<&str>, saves: &[Save]) -> S
             let mut block = format!("Saves about {}:", clip(&one_line(project), 80));
             for s in saves {
                 block.push_str("\n- ");
-                block.push_str(&clip(&s.title, MAX_TITLE_CHARS));
+                let title = one_line(&s.title);
+                block.push_str(&clip(
+                    if title.is_empty() { &s.id } else { &title },
+                    MAX_TITLE_CHARS,
+                ));
                 if !s.intent.is_empty() {
-                    block.push_str(&format!(" (why: {})", clip(&s.intent, MAX_INTENT_CHARS)));
+                    block.push_str(&format!(
+                        " (why: {})",
+                        clip(&one_line(&s.intent), MAX_INTENT_CHARS)
+                    ));
                 }
                 block.push_str(&format!(" [{}]", s.id));
             }
@@ -264,7 +244,6 @@ fn clip_lines(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use tempfile::TempDir;
 
     fn save(n: usize) -> Save {
@@ -328,42 +307,26 @@ mod tests {
 
     #[test]
     fn profile_skips_the_empty_template() {
-        let template = json!({"exists": true, "content": thatthing_core::DEFAULT_PROFILE_TEMPLATE});
-        assert_eq!(profile_text(&template), None);
+        assert_eq!(profile_text(thatthing_core::DEFAULT_PROFILE_TEMPLATE), None);
+        assert_eq!(profile_text(""), None);
         assert_eq!(
-            profile_text(&json!({"exists": false, "content": "x"})),
-            None
-        );
-        let filled = json!({"exists": true, "content": "# About Me\n\n## Focus & Projects\n- That Thing\n\n## Tools & Taste\n- \n"});
-        assert_eq!(
-            profile_text(&filled).as_deref(),
-            Some("# About Me\n\n## Focus & Projects\n- That Thing\n\n## Tools & Taste")
+            profile_text("# About Me\n- That Thing\n- \n").as_deref(),
+            Some("# About Me\n- That Thing")
         );
     }
 
     #[test]
-    fn saves_come_from_search_hits() {
-        let hits = json!([
-            {"id": "A", "title": "  Hook\nlist ", "intent": "for the intro"},
-            {"id": "B", "title": "", "intent": ""},
-            {"title": "no id"}
-        ]);
-        assert_eq!(
-            saves_from(&hits),
-            vec![
-                Save {
-                    id: "A".into(),
-                    title: "Hook list".into(),
-                    intent: "for the intro".into()
-                },
-                Save {
-                    id: "B".into(),
-                    title: "B".into(),
-                    intent: String::new()
-                },
-            ]
+    fn saves_are_single_line_with_a_title_fallback() {
+        let out = render(
+            None,
+            Some("p"),
+            &[Save {
+                title: " ".into(),
+                intent: "for\nthe intro".into(),
+                id: "B".into(),
+            }],
         );
-        assert!(saves_from(&json!({"error": "x"})).is_empty());
+        assert!(out.ends_with("- B (why: for the intro) [B]"));
     }
 
     #[test]

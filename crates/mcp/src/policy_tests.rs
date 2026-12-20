@@ -165,7 +165,8 @@ async fn space_allowlist_covers_every_read_path() {
     let recent = ok(&s, "brain_recent", json!({})).await.to_string();
     assert!(recent.contains(a) && !recent.contains(b), "{recent}");
 
-    denied(&s, "brain_get", json!({"id": b})).await;
+    let error = denied(&s, "brain_get", json!({"id": b})).await;
+    assert!(!error.contains("personal") && !error.contains(b));
     denied(&s, "brain_get", json!({"id": &b[..10]})).await;
     let got = ok(&s, "brain_get", json!({"id": a})).await.to_string();
     assert!(!got.contains(b), "brain_get leaked a hidden link: {got}");

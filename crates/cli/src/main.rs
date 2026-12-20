@@ -144,7 +144,7 @@ enum Commands {
         #[command(subcommand)]
         command: agent_setup::HookCommand,
     },
-    /// Print your profile and saves about the current project for an agent to read
+    /// Print authorized project context (requires THING_CONTEXT_TOKEN and a named rule)
     Context(context::ContextArgs),
     /// Active cross-harness focus monitor, daily commitments, passes, hooks, and diagnostics
     Focus {

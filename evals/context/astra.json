@@ -1,0 +1,157 @@
+{
+  "machine": "Astra",
+  "base": "35271be",
+  "date": "2026-12-20",
+  "sessions_per_variant": 10,
+  "turns_per_variant": 12,
+  "offline_runs": [
+    {
+      "hook_ms": 22.685,
+      "variants": {
+        "none": {
+          "startup_chars": 0,
+          "result_chars": 0,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 0,
+          "replayed_evidence_chars": 0,
+          "reads": 0,
+          "retrieval_ms": 0
+        },
+        "production": {
+          "startup_chars": 8650,
+          "result_chars": 24853,
+          "exact_repeat_chars": 1611,
+          "repeated_chars": 9730,
+          "unique_chars": 23773,
+          "replayed_evidence_chars": 11460,
+          "reads": 14,
+          "retrieval_ms": 97.732
+        },
+        "selective": {
+          "startup_chars": 490,
+          "result_chars": 8431,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 8921,
+          "replayed_evidence_chars": 7742,
+          "reads": 10,
+          "retrieval_ms": 27.339
+        },
+        "full": {
+          "startup_chars": 82320,
+          "result_chars": 0,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 82320,
+          "replayed_evidence_chars": 16464,
+          "reads": 0,
+          "retrieval_ms": 0
+        }
+      }
+    },
+    {
+      "hook_ms": 23.663,
+      "variants": {
+        "none": {
+          "startup_chars": 0,
+          "result_chars": 0,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 0,
+          "replayed_evidence_chars": 0,
+          "reads": 0,
+          "retrieval_ms": 0
+        },
+        "production": {
+          "startup_chars": 8650,
+          "result_chars": 24853,
+          "exact_repeat_chars": 1611,
+          "repeated_chars": 9730,
+          "unique_chars": 23773,
+          "replayed_evidence_chars": 11460,
+          "reads": 14,
+          "retrieval_ms": 95.056
+        },
+        "selective": {
+          "startup_chars": 490,
+          "result_chars": 8431,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 8921,
+          "replayed_evidence_chars": 7742,
+          "reads": 10,
+          "retrieval_ms": 24.68
+        },
+        "full": {
+          "startup_chars": 82320,
+          "result_chars": 0,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 82320,
+          "replayed_evidence_chars": 16464,
+          "reads": 0,
+          "retrieval_ms": 0
+        }
+      }
+    },
+    {
+      "hook_ms": 22.214,
+      "variants": {
+        "none": {
+          "startup_chars": 0,
+          "result_chars": 0,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 0,
+          "replayed_evidence_chars": 0,
+          "reads": 0,
+          "retrieval_ms": 0
+        },
+        "production": {
+          "startup_chars": 8650,
+          "result_chars": 24853,
+          "exact_repeat_chars": 1611,
+          "repeated_chars": 9730,
+          "unique_chars": 23773,
+          "replayed_evidence_chars": 11460,
+          "reads": 14,
+          "retrieval_ms": 94.135
+        },
+        "selective": {
+          "startup_chars": 490,
+          "result_chars": 8431,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 8921,
+          "replayed_evidence_chars": 7742,
+          "reads": 10,
+          "retrieval_ms": 24.924
+        },
+        "full": {
+          "startup_chars": 82320,
+          "result_chars": 0,
+          "exact_repeat_chars": 0,
+          "repeated_chars": 0,
+          "unique_chars": 82320,
+          "replayed_evidence_chars": 16464,
+          "reads": 0,
+          "retrieval_ms": 0
+        }
+      }
+    }
+  ],
+  "hosted": {
+    "codex_cli": "0.179.0",
+    "claude_code": "2.1.353",
+    "clean_home_logins": false,
+    "ambient_api_keys": false,
+    "requests": 0,
+    "executed_models": [],
+    "input_tokens": null,
+    "output_tokens": null,
+    "cache_read_tokens": null,
+    "cache_write_tokens": null,
+    "quality": null
+  }
+}

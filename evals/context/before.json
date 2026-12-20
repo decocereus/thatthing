@@ -1,0 +1,78 @@
+{
+  "missing_hook": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "missing_cli": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "invalid_hook": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "invalid_cli": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "hook_ms": 11.003,
+  "allowed_hook": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "allowed_cli": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "profile_denied_hook": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "profile_denied_cli": {
+    "empty": false,
+    "profile": true,
+    "allowed_save": true,
+    "private_id": true,
+    "private_title": true,
+    "private_intent": true,
+    "private_space": false
+  },
+  "get_denied": true,
+  "denial_redacted": false,
+  "recall_filtered": true
+}

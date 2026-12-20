@@ -124,6 +124,9 @@ fn print_hook(status: &HookStatus) {
         "not installed"
     };
     println!("Claude Code session-start hook: {state}");
+    if status.installed {
+        println!("  Context requires THING_CONTEXT_TOKEN and a matching named permission rule.");
+    }
     println!("  settings: {}", status.settings_file);
     println!("  command:  {}", status.command);
 }

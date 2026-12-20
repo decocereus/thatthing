@@ -8,8 +8,8 @@ use axum::{
 };
 use thatthing_core::{MAX_ATTACHMENT_BYTES, extract_domain, extract_url_from_content};
 use thatthing_index::{
-    ClassifyInput, ENRICHMENT_PENDING, LocalClassifier, enrichment_target, initial_capture_type,
-    preview_url,
+    CaptureFilter, ClassifyInput, ENRICHMENT_PENDING, LocalClassifier, enrichment_target,
+    initial_capture_type, preview_url,
 };
 use thatthing_protocol::{
     CaptureItem, CapturePatchRequest, CaptureRequest, DaemonEventKind, DeleteCaptureResponse,
@@ -37,21 +37,27 @@ pub(crate) async fn api_search(
     Query(p): Query<SearchParams>,
 ) -> ApiResult<Vec<SearchHit>> {
     caller.require_read()?;
-    let engine = st.semantic().filter(|_| !p.q.trim().is_empty());
+    let mut filter = p.filter();
+    caller.apply_space_filter(&mut filter);
+    Ok(Json(search(&st, &p.q, &filter).await?))
+}
+
+pub(super) async fn search(
+    st: &DaemonState,
+    query: &str,
+    filter: &CaptureFilter,
+) -> anyhow::Result<Vec<SearchHit>> {
+    let engine = st.semantic().filter(|_| !query.trim().is_empty());
     let vector = match &engine {
-        Some(e) => e.query_vector_within(&p.q, SEARCH_EMBED_TIMEOUT).await,
+        Some(e) => e.query_vector_within(query, SEARCH_EMBED_TIMEOUT).await,
         None => None,
     };
     let semantic = engine
         .as_deref()
         .zip(vector.as_deref())
         .map(|(e, v)| e.semantic_query(v));
-    let mut filter = p.filter();
-    caller.apply_space_filter(&mut filter);
-    let hits = st
-        .store
-        .read(|idx| idx.search_hybrid(&p.q, &filter, semantic))?;
-    Ok(Json(hits))
+    st.store
+        .read(|idx| idx.search_hybrid(query, filter, semantic))
 }
 
 pub(crate) async fn api_get_capture(
