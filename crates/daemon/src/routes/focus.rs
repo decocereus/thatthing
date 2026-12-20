@@ -17,7 +17,7 @@ use thatthing_index::GenericDecisionsClient;
 use thatthing_protocol::{
     DaemonEventKind, FocusConfig, FocusDiagnosticsResponse, FocusFeedbackRequest,
     FocusHookTargetStatus, FocusHooksChangeRequest, FocusLogRequest, FocusModeRequest, FocusPass,
-    FocusPassRequest, FocusStatusResponse, FocusTurnRequest, FocusTurnResponse,
+    FocusPassRequest, FocusStatusResponse, FocusSyncRequest, FocusTurnRequest, FocusTurnResponse,
 };
 
 #[derive(Deserialize)]
@@ -81,6 +81,7 @@ pub(crate) async fn api_focus_turn(
 pub(crate) async fn api_focus_status(
     State(st): State<DaemonState>,
 ) -> ApiResult<FocusStatusResponse> {
+    let _ = st.focus.ingest_synced_events();
     let (cfg, configured) = load_focus_config(st.store.paths())?;
     let now_ms = FocusStore::now_ms();
     let (day_key, commitments, active_passes, interventions_today) =
@@ -88,6 +89,7 @@ pub(crate) async fn api_focus_status(
     let hooks = hooks_for_state(&st)?;
     Ok(Json(FocusStatusResponse {
         configured,
+        sync_enabled: cfg.sync_enabled,
         mode: cfg.mode,
         delivery: cfg.delivery,
         day_key,
@@ -128,6 +130,26 @@ pub(crate) async fn api_focus_mode(
     api_focus_status(State(st)).await
 }
 
+pub(crate) async fn api_focus_set_sync(
+    State(st): State<DaemonState>,
+    Json(req): Json<FocusSyncRequest>,
+) -> ApiResult<FocusStatusResponse> {
+    let (mut cfg, _) = load_focus_config(st.store.paths())?;
+    let was_enabled = cfg.sync_enabled;
+    cfg.sync_enabled = req.enabled;
+    save_focus_config(st.store.paths(), &cfg)?;
+    if req.enabled {
+        if !was_enabled {
+            let _ = st
+                .focus
+                .export_today_to_sync_log(&cfg, FocusStore::now_ms());
+        }
+        let _ = st.focus.ingest_synced_events();
+    }
+    st.events.emit(DaemonEventKind::FocusChanged, None);
+    api_focus_status(State(st)).await
+}
+
 pub(crate) async fn api_focus_log(
     State(st): State<DaemonState>,
     Json(req): Json<FocusLogRequest>,
@@ -144,7 +166,8 @@ pub(crate) async fn api_focus_create_pass(
     State(st): State<DaemonState>,
     Json(req): Json<FocusPassRequest>,
 ) -> ApiResult<FocusPass> {
-    let pass = st.focus.create_pass(&req, FocusStore::now_ms())?;
+    let (cfg, _) = load_focus_config(st.store.paths())?;
+    let pass = st.focus.create_pass(&cfg, &req, FocusStore::now_ms())?;
     st.events.emit(DaemonEventKind::FocusChanged, None);
     Ok(Json(pass))
 }
@@ -153,7 +176,8 @@ pub(crate) async fn api_focus_revoke_pass(
     State(st): State<DaemonState>,
     Path(id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
-    let revoked = st.focus.revoke_pass(&id, FocusStore::now_ms())?;
+    let (cfg, _) = load_focus_config(st.store.paths())?;
+    let revoked = st.focus.revoke_pass(&cfg, &id, FocusStore::now_ms())?;
     if revoked {
         st.events.emit(DaemonEventKind::FocusChanged, None);
     }
@@ -164,9 +188,10 @@ pub(crate) async fn api_focus_feedback(
     State(st): State<DaemonState>,
     Json(req): Json<FocusFeedbackRequest>,
 ) -> ApiResult<serde_json::Value> {
+    let (cfg, _) = load_focus_config(st.store.paths())?;
     let updated = st
         .focus
-        .record_feedback(&req.intervention_id, req.verdict)?;
+        .record_feedback(&cfg, &req.intervention_id, req.verdict)?;
     if updated {
         st.events.emit(DaemonEventKind::FocusChanged, None);
     }
@@ -177,6 +202,7 @@ pub(crate) async fn api_focus_diagnostics(
     State(st): State<DaemonState>,
     Query(params): Query<DiagnosticsParams>,
 ) -> ApiResult<FocusDiagnosticsResponse> {
+    let _ = st.focus.ingest_synced_events();
     let (cfg, _) = load_focus_config(st.store.paths())?;
     let limit = params.limit.unwrap_or(40);
     Ok(Json(st.focus.diagnostics(

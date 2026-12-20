@@ -13,17 +13,16 @@ use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::time::Duration;
 use thatthing_core::{
-    INTERNAL_RUN_ENV, MAX_SNIPPET_CHARS, VaultPaths, canonical_repo_id,
-    extract_antigravity_user_request, focus_config_path, focus_hooks_status, install_focus_hooks,
-    load_focus_config, parse_focus_hook_harnesses, remove_focus_hooks, save_focus_config,
-    scrub_snippet,
+    INTERNAL_RUN_ENV, MAX_SNIPPET_CHARS, VaultPaths, active_focus_config_path, canonical_repo_id,
+    extract_antigravity_user_request, focus_hooks_status, install_focus_hooks, load_focus_config,
+    parse_focus_hook_harnesses, remove_focus_hooks, save_focus_config, scrub_snippet,
 };
 use thatthing_daemon::resolve_stdio_daemon_url;
 use thatthing_protocol::{
     FocusActor, FocusConfig, FocusDelivery, FocusDiagnosticsResponse, FocusDirective,
     FocusFeedbackRequest, FocusFeedbackVerdict, FocusHookTargetStatus, FocusLogRequest, FocusMode,
     FocusModeRequest, FocusPass, FocusPassRequest, FocusPassScope, FocusStatusResponse,
-    FocusTurnRequest, FocusTurnResponse,
+    FocusSyncRequest, FocusTurnRequest, FocusTurnResponse,
 };
 
 const HOOK_TOTAL_BUDGET: Duration = Duration::from_millis(250);
@@ -69,6 +68,11 @@ pub enum FocusCommand {
     },
     /// Set nudge delivery style (`model`, `banner`, or `both`)
     Delivery { delivery: String },
+    /// Enable or disable cross-device E2EE Focus sync (`on` or `off`)
+    Sync {
+        /// `on` (moves config & per-device event logs into E2EE-synced `<vault>/focus/`) or `off`
+        state: String,
+    },
     /// Log completion progress on a daily commitment (idempotent)
     Done {
         /// Commitment ID (defaults to primary)
@@ -537,7 +541,7 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                print_status(&status, &focus_config_path(&paths));
+                print_status(&status, &active_focus_config_path(&paths));
             }
         }
         FocusCommand::Mode { mode, delivery } => {
@@ -562,7 +566,7 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
                     .error_for_status()?
                     .json()
                     .await?;
-                print_status(&status, &focus_config_path(&paths));
+                print_status(&status, &active_focus_config_path(&paths));
             } else {
                 let (mut cfg, _) = load_focus_config(&paths)?;
                 cfg.mode = parsed;
@@ -586,6 +590,33 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
             save_focus_config(&paths, &cfg)?;
             println!("Focus delivery set to `{}`.", cfg.delivery.as_str());
         }
+        FocusCommand::Sync { state } => {
+            let enabled = match state.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" | "enable" | "enabled" => true,
+                "off" | "false" | "0" | "disable" | "disabled" => false,
+                other => bail!("invalid sync state `{other}` (use `on` or `off`)"),
+            };
+            if let Some(base) = resolve_stdio_daemon_url(vault_root) {
+                let status: FocusStatusResponse = daemon_http()?
+                    .post(format!("{base}/api/focus/sync"))
+                    .json(&FocusSyncRequest { enabled })
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                print_status(&status, &active_focus_config_path(&paths));
+            } else {
+                let (mut cfg, _) = load_focus_config(&paths)?;
+                cfg.sync_enabled = enabled;
+                let saved = save_focus_config(&paths, &cfg)?;
+                println!(
+                    "Focus E2EE sync {} (config: {}).",
+                    if enabled { "enabled" } else { "disabled" },
+                    saved.display()
+                );
+            }
+        }
         FocusCommand::Done {
             commitment_id,
             delta,
@@ -607,7 +638,7 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
                 .error_for_status()?
                 .json()
                 .await?;
-            print_status(&status, &focus_config_path(&paths));
+            print_status(&status, &active_focus_config_path(&paths));
         }
         FocusCommand::Pending { commitment_id } => {
             let base = require_daemon_url(vault_root)?;
@@ -626,7 +657,7 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
                 .error_for_status()?
                 .json()
                 .await?;
-            print_status(&status, &focus_config_path(&paths));
+            print_status(&status, &active_focus_config_path(&paths));
         }
         FocusCommand::Reset { commitment_id } => {
             let base = require_daemon_url(vault_root)?;
@@ -645,7 +676,7 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
                 .error_for_status()?
                 .json()
                 .await?;
-            print_status(&status, &focus_config_path(&paths));
+            print_status(&status, &active_focus_config_path(&paths));
         }
         FocusCommand::Pass {
             scope,
@@ -765,10 +796,11 @@ pub async fn run_focus(vault_root: &Path, command: FocusCommand) -> Result<()> {
 
 fn print_status(status: &FocusStatusResponse, cfg_path: &Path) {
     println!(
-        "Focus [{}] — day {} (delivery: {}, nudges: {}/{}, decisions: {})",
+        "Focus [{}] — day {} (delivery: {}, sync: {}, nudges: {}/{}, decisions: {})",
         status.mode.as_str(),
         status.day_key,
         status.delivery.as_str(),
+        if status.sync_enabled { "on" } else { "off" },
         status.interventions_today,
         status.max_interventions_per_day,
         status.decisions_provider,
@@ -828,8 +860,10 @@ fn print_diagnostics(diag: &FocusDiagnosticsResponse) {
     );
     println!("  Recent turns ({}):", diag.recent_turns.len());
     for t in &diag.recent_turns {
+        let dev = t.device_name.as_deref().unwrap_or("local");
         println!(
-            "    {:11} {:15} repo={:<18} -> {}",
+            "    {:12} {:11} {:15} repo={:<18} -> {}",
+            dev,
             t.harness,
             t.actor.as_str(),
             t.canonical_repo_id.as_deref().unwrap_or("-"),

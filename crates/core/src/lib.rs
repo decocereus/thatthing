@@ -44,11 +44,12 @@ pub use config::{
 };
 pub use facts::{FACT_CONFIDENCE, fact_day, merge_fact, normalize_fact};
 pub use focus::{
-    DirectiveSpec, FOCUS_CONFIG_FILE, FOCUS_DB_FILE, FOCUS_DIR_NAME, INTERNAL_RUN_ENV,
-    MAX_SNIPPET_CHARS, TurnDecision, TurnEvalInput, build_directive, canonical_repo_id,
-    ensure_focus_dir, evaluate_turn, extract_antigravity_user_request, focus_config_path,
-    focus_db_path, focus_dir, glob_matches, load_focus_config, local_day_key_at, pass_covers,
-    repo_matches_any, save_focus_config, scrub_snippet,
+    DirectiveSpec, FOCUS_CONFIG_FILE, FOCUS_DB_FILE, FOCUS_DIR_NAME, FOCUS_EVENTS_DIR_NAME,
+    INTERNAL_RUN_ENV, MAX_SNIPPET_CHARS, TurnDecision, TurnEvalInput, active_focus_config_path,
+    append_synced_focus_event, build_directive, canonical_repo_id, ensure_focus_dir, evaluate_turn,
+    extract_antigravity_user_request, focus_config_path, focus_db_path, focus_dir, glob_matches,
+    load_focus_config, local_day_key_at, pass_covers, repo_matches_any, save_focus_config,
+    scrub_snippet, synced_focus_config_path, synced_focus_dir, synced_focus_events_dir,
 };
 pub use focus_hooks::{
     FOCUS_HOOK_MARKER, focus_hook_command, focus_hook_settings_path, focus_hooks_status,

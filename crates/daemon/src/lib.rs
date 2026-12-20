@@ -299,6 +299,7 @@ fn local_api_routes() -> Router<DaemonState> {
             get(routes::focus::api_focus_get_config).put(routes::focus::api_focus_put_config),
         )
         .route("/focus/mode", post(routes::focus::api_focus_mode))
+        .route("/focus/sync", post(routes::focus::api_focus_set_sync))
         .route("/focus/log", post(routes::focus::api_focus_log))
         .route("/focus/pass", post(routes::focus::api_focus_create_pass))
         .route(

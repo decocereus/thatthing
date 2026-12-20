@@ -7,18 +7,20 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thatthing_core::{
-    DirectiveSpec, TurnDecision, TurnEvalInput, VaultPaths, build_directive, ensure_focus_dir,
-    evaluate_turn, focus_db_path, load_focus_config, local_day_key_at, repo_matches_any,
+    DirectiveSpec, TurnDecision, TurnEvalInput, VaultPaths, append_synced_focus_event,
+    build_directive, ensure_focus_dir, evaluate_turn, focus_db_path, load_config,
+    load_focus_config, local_day_key_at, repo_matches_any, synced_focus_events_dir,
 };
 use thatthing_index::{GenericDecisionQuestion, GenericDecisionsClient, GenericQuestionKind};
 use thatthing_protocol::{
     CommitmentStateKind, CommitmentStatus, FocusActor, FocusConfig, FocusDecisionEvalDiagnostic,
     FocusDelivery, FocusDiagnosticsResponse, FocusFeedbackVerdict, FocusInterventionDiagnostic,
-    FocusLogRequest, FocusPass, FocusPassRequest, FocusPassScope, FocusTurnDiagnostic,
-    FocusTurnRequest, FocusTurnResponse,
+    FocusLogRequest, FocusPass, FocusPassRequest, FocusPassScope, FocusSyncEvent,
+    FocusTurnDiagnostic, FocusTurnRequest, FocusTurnResponse,
 };
 use tracing::debug;
 use uuid::Uuid;
@@ -46,6 +48,7 @@ impl FocusStore {
              CREATE TABLE IF NOT EXISTS turns (
                  event_id TEXT PRIMARY KEY,
                  day_key TEXT NOT NULL,
+                 device_name TEXT,
                  harness TEXT NOT NULL,
                  session_id TEXT NOT NULL,
                  root_session_id TEXT,
@@ -57,6 +60,10 @@ impl FocusStore {
                  snippet TEXT,
                  decision TEXT NOT NULL,
                  observed_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sync_cursors (
+                 filename TEXT PRIMARY KEY,
+                 byte_offset INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_turns_day_repo_actor
                  ON turns(day_key, canonical_repo_id, actor, observed_at_ms);
@@ -123,11 +130,236 @@ impl FocusStore {
              CREATE INDEX IF NOT EXISTS idx_decision_evals_day
                  ON decision_evals(day_key, created_at_ms);",
         )?;
+        // Migrate pre-sync local DBs cleanly if `device_name` column is absent.
+        let _ = conn.execute("ALTER TABLE turns ADD COLUMN device_name TEXT", []);
         enforce_private_db_perms(&db_path);
-        Ok(Self {
+        let store = Self {
             paths,
             conn: Arc::new(Mutex::new(conn)),
-        })
+        };
+        let _ = store.ingest_synced_events();
+        Ok(store)
+    }
+
+    fn device_identity(&self) -> (String, String) {
+        load_config(&self.paths)
+            .map(|c| (c.device_id, c.device_name))
+            .unwrap_or_else(|_| ("local".into(), "macOS".into()))
+    }
+
+    fn emit_sync_event(&self, cfg: &FocusConfig, ts_ms: i64, event: &FocusSyncEvent) {
+        if !cfg.sync_enabled {
+            return;
+        }
+        let (device_id, _) = self.device_identity();
+        if let Err(e) = append_synced_focus_event(&self.paths, &device_id, ts_ms, event) {
+            debug!("failed to append synced focus event: {e:#}");
+        }
+    }
+
+    /// Incrementally replays any new lines from `<vault>/focus/events/*.jsonl` into local SQLite.
+    /// Safe to call repeatedly after sync pulls, file watcher events, or daemon startup.
+    pub(crate) fn ingest_synced_events(&self) -> Result<usize> {
+        let dir = synced_focus_events_dir(&self.paths);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(0);
+        };
+        let mut files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                let is_jsonl = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+                if !is_jsonl || !path.is_file() {
+                    return None;
+                }
+                let name = path.file_name()?.to_string_lossy().to_string();
+                Some((name, path))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut applied = 0usize;
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (name, path) in files {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let file_len = meta.len();
+            let saved_offset: u64 = tx
+                .query_row(
+                    "SELECT byte_offset FROM sync_cursors WHERE filename = ?1",
+                    params![name],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+            if file_len == saved_offset {
+                continue;
+            }
+            let start_offset = if file_len < saved_offset {
+                0
+            } else {
+                saved_offset
+            };
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if file.seek(SeekFrom::Start(start_offset)).is_err() {
+                continue;
+            }
+            let mut reader = BufReader::new(file);
+            let mut cursor = start_offset;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = match reader.read_line(&mut line) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                if !line.ends_with('\n') {
+                    break;
+                }
+                cursor += n as u64;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<FocusSyncEvent>(trimmed)
+                    && apply_sync_event_tx(&tx, &ev)?
+                {
+                    applied += 1;
+                }
+            }
+            tx.execute(
+                "INSERT INTO sync_cursors (filename, byte_offset) VALUES (?1, ?2)
+                 ON CONFLICT(filename) DO UPDATE SET byte_offset = excluded.byte_offset",
+                params![name, cursor as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    /// Exports today's local focus records into this device's append-only sync file when enabling
+    /// cross-device focus sync.
+    pub(crate) fn export_today_to_sync_log(&self, cfg: &FocusConfig, now_ms: i64) -> Result<usize> {
+        let day_key = local_day_key_at(now_ms, cfg.day_reset_hour);
+        let (device_id, device_name) = self.device_identity();
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut events = Vec::new();
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT event_id, harness, session_id, actor, canonical_repo_id, decision, observed_at_ms
+                 FROM turns WHERE day_key = ?1 ORDER BY observed_at_ms ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![day_key], |r| {
+                    Ok(FocusSyncEvent::Turn {
+                        event_id: r.get(0)?,
+                        device_id: device_id.clone(),
+                        device_name: device_name.clone(),
+                        day_key: day_key.clone(),
+                        harness: r.get(1)?,
+                        session_id: r.get(2)?,
+                        actor: FocusActor::parse(&r.get::<_, String>(3)?),
+                        canonical_repo_id: r.get(4)?,
+                        decision: r.get(5)?,
+                        observed_at_ms: r.get(6)?,
+                    })
+                })?
+                .flatten();
+            events.extend(rows);
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT event_id, commitment_id, action, delta, source, note, created_at_ms
+                 FROM commitment_events WHERE day_key = ?1 ORDER BY created_at_ms ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![day_key], |r| {
+                    Ok(FocusSyncEvent::Commitment {
+                        event_id: r.get(0)?,
+                        device_id: device_id.clone(),
+                        day_key: day_key.clone(),
+                        commitment_id: r.get(1)?,
+                        action: r.get(2)?,
+                        delta: r.get(3)?,
+                        source: r.get(4)?,
+                        note: r.get(5)?,
+                        created_at_ms: r.get(6)?,
+                    })
+                })?
+                .flatten();
+            events.extend(rows);
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, target, reason, created_at_ms, expires_at_ms
+                 FROM passes WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![now_ms], |r| {
+                    let scope_raw: String = r.get(1)?;
+                    Ok(FocusSyncEvent::Pass {
+                        id: r.get(0)?,
+                        device_id: device_id.clone(),
+                        scope: FocusPassScope::parse(&scope_raw).unwrap_or(FocusPassScope::Day),
+                        target: r.get(2)?,
+                        reason: r.get(3)?,
+                        created_at_ms: r.get(4)?,
+                        expires_at_ms: r.get(5)?,
+                    })
+                })?
+                .flatten();
+            events.extend(rows);
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, harness, session_id, canonical_repo_id, loop_label, delivery, status, reason, created_at_ms
+                 FROM interventions WHERE day_key = ?1 ORDER BY created_at_ms ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![day_key], |r| {
+                    let del_raw: String = r.get(5)?;
+                    Ok(FocusSyncEvent::Intervention {
+                        id: r.get(0)?,
+                        device_id: device_id.clone(),
+                        day_key: day_key.clone(),
+                        harness: r.get(1)?,
+                        session_id: r.get(2)?,
+                        canonical_repo_id: r.get(3)?,
+                        loop_label: r.get(4)?,
+                        delivery: FocusDelivery::parse(&del_raw).unwrap_or(FocusDelivery::Model),
+                        status: r.get(6)?,
+                        reason: r.get(7)?,
+                        created_at_ms: r.get(8)?,
+                    })
+                })?
+                .flatten();
+            events.extend(rows);
+        }
+        drop(conn);
+
+        for ev in &events {
+            let ts = match ev {
+                FocusSyncEvent::Turn { observed_at_ms, .. } => *observed_at_ms,
+                FocusSyncEvent::Commitment { created_at_ms, .. }
+                | FocusSyncEvent::Pass { created_at_ms, .. }
+                | FocusSyncEvent::Intervention { created_at_ms, .. }
+                | FocusSyncEvent::Feedback { created_at_ms, .. } => *created_at_ms,
+                FocusSyncEvent::PassRevoke { revoked_at_ms, .. } => *revoked_at_ms,
+            };
+            let _ = append_synced_focus_event(&self.paths, &device_id, ts, ev);
+        }
+        Ok(events.len())
     }
 
     pub(crate) fn now_ms() -> i64 {
@@ -173,15 +405,17 @@ impl FocusStore {
             ));
         }
 
+        let (device_id, device_name) = self.device_identity();
         // Insert turn first so repo count / first timestamp include this turn cleanly.
         tx.execute(
             "INSERT INTO turns (
-                event_id, day_key, harness, session_id, root_session_id, turn_id,
+                event_id, day_key, device_name, harness, session_id, root_session_id, turn_id,
                 actor, canonical_repo_id, cwd, model, snippet, decision, observed_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 req.event_id,
                 day_key,
+                device_name,
                 req.harness,
                 req.session_id,
                 req.root_session_id,
@@ -258,6 +492,7 @@ impl FocusStore {
             cached_decision_reason: cached_ref,
         });
 
+        let mut sync_intervention: Option<FocusSyncEvent> = None;
         let (decision_str, directive, should_eval_async) = match eval {
             TurnDecision::Silent { code } => {
                 let eligible_async = req.actor == FocusActor::Human
@@ -291,6 +526,19 @@ impl FocusStore {
                         req.observed_at_ms,
                     ],
                 )?;
+                sync_intervention = Some(FocusSyncEvent::Intervention {
+                    id,
+                    device_id: device_id.clone(),
+                    day_key: day_key.clone(),
+                    harness: req.harness.clone(),
+                    session_id: req.session_id.clone(),
+                    canonical_repo_id: req.canonical_repo_id.clone(),
+                    loop_label,
+                    delivery: cfg.delivery,
+                    status: "shadow".into(),
+                    reason,
+                    created_at_ms: req.observed_at_ms,
+                });
                 (
                     format!("shadow:{code}"),
                     None,
@@ -323,6 +571,19 @@ impl FocusStore {
                         req.observed_at_ms,
                     ],
                 )?;
+                sync_intervention = Some(FocusSyncEvent::Intervention {
+                    id: id.clone(),
+                    device_id: device_id.clone(),
+                    day_key: day_key.clone(),
+                    harness: req.harness.clone(),
+                    session_id: req.session_id.clone(),
+                    canonical_repo_id: req.canonical_repo_id.clone(),
+                    loop_label: loop_label.clone(),
+                    delivery: cfg.delivery,
+                    status: "delivered".into(),
+                    reason: reason.clone(),
+                    created_at_ms: req.observed_at_ms,
+                });
                 if code == "decision_model_verdict"
                     && let Some((eval_id, _, _)) = &cached_eval
                 {
@@ -362,7 +623,27 @@ impl FocusStore {
         );
 
         tx.commit()?;
+        drop(conn);
         enforce_private_db_perms(&focus_db_path(&self.paths));
+
+        if cfg.sync_enabled {
+            let turn_ev = FocusSyncEvent::Turn {
+                event_id: req.event_id.clone(),
+                device_id,
+                device_name,
+                day_key,
+                harness: req.harness.clone(),
+                session_id: req.session_id.clone(),
+                actor: req.actor,
+                canonical_repo_id: req.canonical_repo_id.clone(),
+                decision: decision_str.clone(),
+                observed_at_ms: req.observed_at_ms,
+            };
+            self.emit_sync_event(cfg, req.observed_at_ms, &turn_ev);
+            if let Some(int_ev) = sync_intervention {
+                self.emit_sync_event(cfg, req.observed_at_ms, &int_ev);
+            }
+        }
 
         Ok((
             FocusTurnResponse {
@@ -420,7 +701,7 @@ impl FocusStore {
 
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO commitment_events (
                 event_id, day_key, commitment_id, action, delta, source, note, created_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -437,10 +718,34 @@ impl FocusStore {
         )?;
         let out = load_commitments_tx(&tx, cfg, &day_key)?;
         tx.commit()?;
+        drop(conn);
+        if inserted > 0 && cfg.sync_enabled {
+            let (device_id, _) = self.device_identity();
+            self.emit_sync_event(
+                cfg,
+                now_ms,
+                &FocusSyncEvent::Commitment {
+                    event_id,
+                    device_id,
+                    day_key,
+                    commitment_id,
+                    action: normalized_action.into(),
+                    delta,
+                    source: source.into(),
+                    note: req.note.clone(),
+                    created_at_ms: now_ms,
+                },
+            );
+        }
         Ok(out)
     }
 
-    pub(crate) fn create_pass(&self, req: &FocusPassRequest, now_ms: i64) -> Result<FocusPass> {
+    pub(crate) fn create_pass(
+        &self,
+        cfg: &FocusConfig,
+        req: &FocusPassRequest,
+        now_ms: i64,
+    ) -> Result<FocusPass> {
         let mins = req.duration_minutes.unwrap_or(120).clamp(5, 24 * 60);
         let id = Uuid::new_v4().to_string();
         let expires_at_ms = now_ms + i64::from(mins) * 60_000;
@@ -457,27 +762,59 @@ impl FocusStore {
                 expires_at_ms
             ],
         )?;
-        Ok(FocusPass {
-            id,
+        drop(conn);
+        let pass = FocusPass {
+            id: id.clone(),
             scope: req.scope,
             target: req.target.clone(),
             reason: req.reason.clone(),
             created_at_ms: now_ms,
             expires_at_ms,
-        })
+        };
+        if cfg.sync_enabled {
+            let (device_id, _) = self.device_identity();
+            self.emit_sync_event(
+                cfg,
+                now_ms,
+                &FocusSyncEvent::Pass {
+                    id,
+                    device_id,
+                    scope: req.scope,
+                    target: req.target.clone(),
+                    reason: req.reason.clone(),
+                    created_at_ms: now_ms,
+                    expires_at_ms,
+                },
+            );
+        }
+        Ok(pass)
     }
 
-    pub(crate) fn revoke_pass(&self, id: &str, now_ms: i64) -> Result<bool> {
+    pub(crate) fn revoke_pass(&self, cfg: &FocusConfig, id: &str, now_ms: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let n = conn.execute(
             "UPDATE passes SET revoked_at_ms = ?1 WHERE id = ?2 AND revoked_at_ms IS NULL",
             params![now_ms, id],
         )?;
+        drop(conn);
+        if n > 0 && cfg.sync_enabled {
+            let (device_id, _) = self.device_identity();
+            self.emit_sync_event(
+                cfg,
+                now_ms,
+                &FocusSyncEvent::PassRevoke {
+                    id: id.to_string(),
+                    device_id,
+                    revoked_at_ms: now_ms,
+                },
+            );
+        }
         Ok(n > 0)
     }
 
     pub(crate) fn record_feedback(
         &self,
+        cfg: &FocusConfig,
         intervention_id: &str,
         verdict: FocusFeedbackVerdict,
     ) -> Result<bool> {
@@ -487,6 +824,21 @@ impl FocusStore {
             "UPDATE interventions SET status = ?1 WHERE id = ?2",
             params![status, intervention_id],
         )?;
+        drop(conn);
+        if n > 0 && cfg.sync_enabled {
+            let now_ms = Self::now_ms();
+            let (device_id, _) = self.device_identity();
+            self.emit_sync_event(
+                cfg,
+                now_ms,
+                &FocusSyncEvent::Feedback {
+                    intervention_id: intervention_id.to_string(),
+                    device_id,
+                    verdict,
+                    created_at_ms: now_ms,
+                },
+            );
+        }
         Ok(n > 0)
     }
 
@@ -519,19 +871,20 @@ impl FocusStore {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
 
         let mut stmt = conn.prepare(
-            "SELECT event_id, harness, session_id, actor, canonical_repo_id, decision, observed_at_ms
+            "SELECT event_id, device_name, harness, session_id, actor, canonical_repo_id, decision, observed_at_ms
              FROM turns ORDER BY observed_at_ms DESC LIMIT ?1",
         )?;
         let recent_turns = stmt
             .query_map(params![limit], |r| {
                 Ok(FocusTurnDiagnostic {
                     event_id: r.get(0)?,
-                    harness: r.get(1)?,
-                    session_id: r.get(2)?,
-                    actor: FocusActor::parse(&r.get::<_, String>(3)?),
-                    canonical_repo_id: r.get(4)?,
-                    decision: r.get(5)?,
-                    observed_at_ms: r.get(6)?,
+                    device_name: r.get(1)?,
+                    harness: r.get(2)?,
+                    session_id: r.get(3)?,
+                    actor: FocusActor::parse(&r.get::<_, String>(4)?),
+                    canonical_repo_id: r.get(5)?,
+                    decision: r.get(6)?,
+                    observed_at_ms: r.get(7)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -927,6 +1280,133 @@ fn load_active_passes_conn(conn: &Connection, now_ms: i64) -> Result<Vec<FocusPa
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(passes)
+}
+
+fn apply_sync_event_tx(tx: &rusqlite::Transaction<'_>, ev: &FocusSyncEvent) -> Result<bool> {
+    let changed = match ev {
+        FocusSyncEvent::Turn {
+            event_id,
+            device_name,
+            day_key,
+            harness,
+            session_id,
+            actor,
+            canonical_repo_id,
+            decision,
+            observed_at_ms,
+            ..
+        } => tx.execute(
+            "INSERT OR IGNORE INTO turns (
+                event_id, day_key, device_name, harness, session_id, actor,
+                canonical_repo_id, decision, observed_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                event_id,
+                day_key,
+                device_name,
+                harness,
+                session_id,
+                actor.as_str(),
+                canonical_repo_id,
+                decision,
+                observed_at_ms
+            ],
+        )?,
+        FocusSyncEvent::Commitment {
+            event_id,
+            day_key,
+            commitment_id,
+            action,
+            delta,
+            source,
+            note,
+            created_at_ms,
+            ..
+        } => tx.execute(
+            "INSERT OR IGNORE INTO commitment_events (
+                event_id, day_key, commitment_id, action, delta, source, note, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                event_id,
+                day_key,
+                commitment_id,
+                action,
+                delta,
+                source,
+                note,
+                created_at_ms
+            ],
+        )?,
+        FocusSyncEvent::Pass {
+            id,
+            scope,
+            target,
+            reason,
+            created_at_ms,
+            expires_at_ms,
+            ..
+        } => tx.execute(
+            "INSERT OR IGNORE INTO passes (
+                id, scope, target, reason, created_at_ms, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                scope.as_str(),
+                target,
+                reason,
+                created_at_ms,
+                expires_at_ms
+            ],
+        )?,
+        FocusSyncEvent::PassRevoke {
+            id, revoked_at_ms, ..
+        } => tx.execute(
+            "UPDATE passes SET revoked_at_ms = ?1 WHERE id = ?2 AND revoked_at_ms IS NULL",
+            params![revoked_at_ms, id],
+        )?,
+        FocusSyncEvent::Intervention {
+            id,
+            day_key,
+            harness,
+            session_id,
+            canonical_repo_id,
+            loop_label,
+            delivery,
+            status,
+            reason,
+            created_at_ms,
+            ..
+        } => tx.execute(
+            "INSERT OR IGNORE INTO interventions (
+                id, day_key, harness, session_id, canonical_repo_id,
+                loop_label, delivery, status, reason, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                day_key,
+                harness,
+                session_id,
+                canonical_repo_id,
+                loop_label,
+                delivery.as_str(),
+                status,
+                reason,
+                created_at_ms
+            ],
+        )?,
+        FocusSyncEvent::Feedback {
+            intervention_id,
+            verdict,
+            ..
+        } => {
+            let status = format!("feedback_{}", verdict.as_str());
+            tx.execute(
+                "UPDATE interventions SET status = ?1 WHERE id = ?2",
+                params![status, intervention_id],
+            )?
+        }
+    };
+    Ok(changed > 0)
 }
 
 fn enforce_private_db_perms(db_path: &Path) {

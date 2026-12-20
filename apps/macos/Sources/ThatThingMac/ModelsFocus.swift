@@ -69,6 +69,7 @@ struct FocusHookTargetStatus: Decodable, Equatable, Identifiable {
 
 struct FocusStatusResponse: Decodable, Equatable {
     let configured: Bool
+    let syncEnabled: Bool?
     let mode: String
     let delivery: String
     let dayKey: String
@@ -81,6 +82,7 @@ struct FocusStatusResponse: Decodable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case configured, mode, delivery, commitments, hooks
+        case syncEnabled = "sync_enabled"
         case dayKey = "day_key"
         case activePasses = "active_passes"
         case interventionsToday = "interventions_today"
@@ -93,6 +95,7 @@ struct FocusStatusResponse: Decodable, Equatable {
 
 struct FocusTurnDiagnostic: Decodable, Equatable, Identifiable {
     let eventId: String
+    let deviceName: String?
     let harness: String
     let sessionId: String
     let actor: String
@@ -105,6 +108,7 @@ struct FocusTurnDiagnostic: Decodable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case harness, actor, decision
         case eventId = "event_id"
+        case deviceName = "device_name"
         case sessionId = "session_id"
         case canonicalRepoId = "canonical_repo_id"
         case observedAtMs = "observed_at_ms"

@@ -41,8 +41,9 @@ struct FocusDiagnosticsView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Palette.text)
                 if let status = client.focusStatus {
+                    let syncLabel = (status.syncEnabled ?? false) ? "on" : "off"
                     Text(
-                        "Day \(status.dayKey) · Mode: \(status.mode) · Delivery: \(status.delivery) · Decisions: \(status.decisionsProvider)"
+                        "Day \(status.dayKey) · Mode: \(status.mode) · Delivery: \(status.delivery) · Sync: \(syncLabel) · Decisions: \(status.decisionsProvider)"
                     )
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.text2)
@@ -116,6 +117,13 @@ struct FocusDiagnosticsView: View {
             } else {
                 ForEach(turns.prefix(20)) { turn in
                     HStack(spacing: 8) {
+                        if let device = turn.deviceName, !device.isEmpty {
+                            Text(device)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Palette.text3)
+                                .frame(width: 78, alignment: .leading)
+                                .lineLimit(1)
+                        }
                         Text(turn.harness)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(Palette.text2)

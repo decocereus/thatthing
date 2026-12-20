@@ -12,14 +12,15 @@ use crate::sensitive::find_sensitive;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Local, TimeZone, Timelike};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use thatthing_protocol::{
     CommitmentStateKind, CommitmentStatus, FocusActor, FocusBoundariesConfig, FocusConfig,
-    FocusDelivery, FocusDirective, FocusMode, FocusPass, FocusPassScope,
+    FocusDelivery, FocusDirective, FocusMode, FocusPass, FocusPassScope, FocusSyncEvent,
 };
 
 pub const FOCUS_DIR_NAME: &str = "focus";
+pub const FOCUS_EVENTS_DIR_NAME: &str = "events";
 pub const FOCUS_CONFIG_FILE: &str = "config.toml";
 pub const FOCUS_DB_FILE: &str = "activity.sqlite";
 pub const INTERNAL_RUN_ENV: &str = "THATTHING_INTERNAL_RUN";
@@ -33,8 +34,74 @@ pub fn focus_config_path(paths: &VaultPaths) -> PathBuf {
     focus_dir(paths).join(FOCUS_CONFIG_FILE)
 }
 
+/// Synced focus directory inside the vault root (`<vault>/focus/`), included in E2EE vault sync.
+pub fn synced_focus_dir(paths: &VaultPaths) -> PathBuf {
+    paths.root.join(FOCUS_DIR_NAME)
+}
+
+pub fn synced_focus_config_path(paths: &VaultPaths) -> PathBuf {
+    synced_focus_dir(paths).join(FOCUS_CONFIG_FILE)
+}
+
+pub fn synced_focus_events_dir(paths: &VaultPaths) -> PathBuf {
+    synced_focus_dir(paths).join(FOCUS_EVENTS_DIR_NAME)
+}
+
+/// Active focus config path (synced `<vault>/focus/config.toml` when present, else local).
+pub fn active_focus_config_path(paths: &VaultPaths) -> PathBuf {
+    let synced = synced_focus_config_path(paths);
+    if synced.exists() {
+        synced
+    } else {
+        focus_config_path(paths)
+    }
+}
+
 pub fn focus_db_path(paths: &VaultPaths) -> PathBuf {
     focus_dir(paths).join(FOCUS_DB_FILE)
+}
+
+fn sanitize_device_slug(device_id: &str) -> String {
+    let clean: String = device_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "device".into()
+    } else {
+        clean
+    }
+}
+
+/// Appends one conflict-free event line to `<vault>/focus/events/<device_id>-<YYYY-MM>.jsonl`.
+pub fn append_synced_focus_event(
+    paths: &VaultPaths,
+    device_id: &str,
+    ts_ms: i64,
+    event: &FocusSyncEvent,
+) -> Result<PathBuf> {
+    let dir = synced_focus_events_dir(paths);
+    fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let month = chrono::DateTime::from_timestamp_millis(ts_ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .format("%Y-%m");
+    let filename = format!("{}-{month}.jsonl", sanitize_device_slug(device_id));
+    let path = dir.join(filename);
+    let mut line = serde_json::to_string(event).context("failed to serialize focus sync event")?;
+    line.push('\n');
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?
+        .write_all(line.as_bytes())
+        .with_context(|| format!("failed to append {}", path.display()))?;
+    Ok(path)
 }
 
 /// Ensures `<vault>/.thatthing/focus/` exists with private permissions (`0700` on Unix).
@@ -49,30 +116,62 @@ pub fn ensure_focus_dir(paths: &VaultPaths) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Loads `.thatthing/focus/config.toml`, returning `(config, exists_on_disk)`.
+/// Loads focus config: prefers synced `<vault>/focus/config.toml` when present, falling back
+/// to local `<vault>/.thatthing/focus/config.toml`. Returns `(config, exists_on_disk)`.
 pub fn load_focus_config(paths: &VaultPaths) -> Result<(FocusConfig, bool)> {
-    let path = focus_config_path(paths);
-    match fs::read_to_string(&path) {
+    let synced_path = synced_focus_config_path(paths);
+    if let Some(cfg) = read_focus_config_file(&synced_path)? {
+        let mut cfg = cfg;
+        cfg.sync_enabled = true;
+        return Ok((cfg, true));
+    }
+    let local_path = focus_config_path(paths);
+    if let Some(cfg) = read_focus_config_file(&local_path)? {
+        return Ok((cfg, true));
+    }
+    Ok((FocusConfig::default(), false))
+}
+
+fn read_focus_config_file(path: &Path) -> Result<Option<FocusConfig>> {
+    match fs::read_to_string(path) {
         Ok(raw) => {
             if raw.trim().is_empty() {
-                return Ok((FocusConfig::default(), true));
+                return Ok(Some(FocusConfig::default()));
             }
             let cfg: FocusConfig = toml::from_str(&raw)
                 .with_context(|| format!("failed to parse {}", path.display()))?;
-            Ok((cfg, true))
+            Ok(Some(cfg))
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok((FocusConfig::default(), false)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("failed to read {}", path.display())),
     }
 }
 
-/// Atomically writes `.thatthing/focus/config.toml` with mode `0600`.
+/// Atomically writes focus config with mode `0600` to `<vault>/focus/config.toml` when
+/// `cfg.sync_enabled` is true (removing any stale local copy), or to
+/// `<vault>/.thatthing/focus/config.toml` when local-only.
 pub fn save_focus_config(paths: &VaultPaths, cfg: &FocusConfig) -> Result<PathBuf> {
-    ensure_focus_dir(paths)?;
-    let path = focus_config_path(paths);
     let text = toml::to_string_pretty(cfg).context("failed to serialize focus config")?;
-    atomic_write(&path, text.as_bytes(), Some(0o600), SymlinkPolicy::Reject)?;
-    Ok(path)
+    if cfg.sync_enabled {
+        let dir = synced_focus_dir(paths);
+        fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+        let path = synced_focus_config_path(paths);
+        atomic_write(&path, text.as_bytes(), Some(0o600), SymlinkPolicy::Reject)?;
+        let local = focus_config_path(paths);
+        if local.exists() {
+            let _ = fs::remove_file(&local);
+        }
+        Ok(path)
+    } else {
+        ensure_focus_dir(paths)?;
+        let path = focus_config_path(paths);
+        atomic_write(&path, text.as_bytes(), Some(0o600), SymlinkPolicy::Reject)?;
+        let synced = synced_focus_config_path(paths);
+        if synced.exists() {
+            let _ = fs::remove_file(&synced);
+        }
+        Ok(path)
+    }
 }
 
 /// Computes the local commitment day key (`YYYY-MM-DD`), shifting the rollover to `day_reset_hour`

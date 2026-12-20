@@ -460,6 +460,12 @@ impl DaemonState {
     }
 
     pub fn emit_synced(&self, rep: &SyncCycleReport) {
+        if rep.pulled > 0 {
+            let applied = self.focus.ingest_synced_events().unwrap_or(0);
+            if applied > 0 {
+                self.emit(DaemonEventKind::FocusChanged, None);
+            }
+        }
         if rep.pulled > 0 || rep.pushed > 0 {
             self.emit(DaemonEventKind::Synced, None);
         }

@@ -267,6 +267,10 @@ impl Default for FocusDecisionsConfig {
 #[serde(default)]
 pub struct FocusConfig {
     pub version: u32,
+    /// When true, store config in `<vault>/focus/config.toml` and append conflict-free per-device
+    /// events to `<vault>/focus/events/<device_id>-<YYYY-MM>.jsonl` so E2EE vault sync replicates
+    /// commitments, passes, budgets, and turn summaries across Macs and iOS.
+    pub sync_enabled: bool,
     pub mode: FocusMode,
     pub delivery: FocusDelivery,
     /// Local hour (0..23) when a new commitment day starts (default 5 = 05:00 local).
@@ -283,6 +287,7 @@ impl Default for FocusConfig {
     fn default() -> Self {
         Self {
             version: 1,
+            sync_enabled: false,
             mode: FocusMode::Shadow,
             delivery: FocusDelivery::Both,
             day_reset_hour: 5,
@@ -380,6 +385,7 @@ pub struct FocusHookTargetStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FocusStatusResponse {
     pub configured: bool,
+    pub sync_enabled: bool,
     pub mode: FocusMode,
     pub delivery: FocusDelivery,
     pub day_key: String,
@@ -440,6 +446,8 @@ pub struct FocusHooksChangeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FocusTurnDiagnostic {
     pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     pub harness: String,
     pub session_id: String,
     pub actor: FocusActor,
@@ -489,6 +497,80 @@ pub struct FocusDecisionEvalDiagnostic {
     pub nudge_confidence: Option<f32>,
     pub would_nudge: bool,
     pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FocusSyncRequest {
+    pub enabled: bool,
+}
+
+/// Append-only per-device focus event stored in `<vault>/focus/events/<device_id>-<YYYY-MM>.jsonl`
+/// when `FocusConfig::sync_enabled` is true. Never contains raw prompt snippets or local paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FocusSyncEvent {
+    Turn {
+        event_id: String,
+        device_id: String,
+        device_name: String,
+        day_key: String,
+        harness: String,
+        session_id: String,
+        actor: FocusActor,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canonical_repo_id: Option<String>,
+        decision: String,
+        observed_at_ms: i64,
+    },
+    Commitment {
+        event_id: String,
+        device_id: String,
+        day_key: String,
+        commitment_id: String,
+        action: String,
+        delta: u32,
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        created_at_ms: i64,
+    },
+    Pass {
+        id: String,
+        device_id: String,
+        scope: FocusPassScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        created_at_ms: i64,
+        expires_at_ms: i64,
+    },
+    PassRevoke {
+        id: String,
+        device_id: String,
+        revoked_at_ms: i64,
+    },
+    Intervention {
+        id: String,
+        device_id: String,
+        day_key: String,
+        harness: String,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canonical_repo_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loop_label: Option<String>,
+        delivery: FocusDelivery,
+        status: String,
+        reason: String,
+        created_at_ms: i64,
+    },
+    Feedback {
+        intervention_id: String,
+        device_id: String,
+        verdict: FocusFeedbackVerdict,
+        created_at_ms: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
