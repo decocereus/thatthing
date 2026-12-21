@@ -20,11 +20,14 @@ You need these on the Mac that cuts releases:
 
 1. The `Developer ID Application: Amartya Singh (FLKT9MQCZ6)` certificate and its private key in the login Keychain. Check with `security find-identity -v -p codesigning`.
 2. `cloudflared` from Homebrew (`brew install cloudflared`). The app bundles it.
-3. A notarytool profile named `thatthing-notary`. Create it once with an app-specific password from appleid.apple.com:
+3. A notarytool profile named `decocereus-notary`. It belongs to the developer account, not to this app, so every Mac app released from this Mac (That Thing, Encore) uses the same one. Create it once with an app-specific password from account.apple.com:
 
    ```sh
-   xcrun notarytool store-credentials thatthing-notary --apple-id <apple-id-email> --team-id FLKT9MQCZ6
+   xcrun notarytool store-credentials decocereus-notary --apple-id <apple-id-email> --team-id FLKT9MQCZ6 \
+     --keychain ~/Library/Keychains/login.keychain-db
    ```
+
+   Pass `--keychain` as shown. In December 2026, a profile stored without it reported success and then could not be found. Check the profile with `xcrun notarytool history --keychain-profile decocereus-notary`.
 
    An App Store Connect API key works too: pass `--key <AuthKey.p8> --key-id <id> --issuer <issuer-uuid>` instead of `--apple-id`.
 4. The Sparkle signing key in the login Keychain, under the account `thatthing`.
