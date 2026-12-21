@@ -221,3 +221,58 @@ async fn named_tokens_reach_the_daemon_and_stop_working_when_revoked() {
     assert_eq!(call(TOKEN).await.0, StatusCode::OK);
     task.abort();
 }
+
+#[tokio::test]
+async fn api_v1_routes_require_auth_and_forward_query_and_cursor() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_dir, app) = app(listener.local_addr().unwrap().port());
+    let upstream = Router::new().route(
+        "/api/v1/captures",
+        any(|req: Request<Body>| async move {
+            let q = req.uri().query().unwrap_or("");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .header("x-next-cursor", "cur-42")
+                .body(Body::from(format!("{{\"q\":\"{q}\"}}")))
+                .unwrap()
+        }),
+    );
+    let task = tokio::spawn(axum::serve(listener, upstream).into_future());
+
+    // Unauthenticated API request is rejected.
+    let mut unauth = request(Method::GET, "/api/v1/captures?limit=10", TOKEN);
+    unauth.headers_mut().remove(header::AUTHORIZATION);
+    assert_eq!(
+        app.clone().oneshot(unauth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Traversal or unknown API subpaths stay 404.
+    for bad in [
+        "/api/v1/../mcp",
+        "/api/v1/unknown",
+        "/api/v1/harnesses/status",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request(Method::GET, bad, TOKEN))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "path {bad} should be 404"
+        );
+    }
+
+    // Authenticated allowlisted API request forwards query string and x-next-cursor.
+    let reply = app
+        .clone()
+        .oneshot(request(Method::GET, "/api/v1/captures?limit=10", TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["x-next-cursor"], "cur-42");
+    assert_eq!(json(reply).await["q"], "limit=10");
+    task.abort();
+}

@@ -1,10 +1,10 @@
 use crate::auto_group::AutoGroupGate;
-use crate::mcp_http::McpSessions;
+use crate::mcp_http::{McpSessions, effective_mcp_token};
 use anyhow::{Context, Result};
 use axum::{
     Json,
-    extract::Request,
-    http::{HeaderMap, StatusCode, header},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -12,13 +12,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thatthing_agent_bridge::{AgentBridge, BridgeError, BridgeOptions, McpEndpoint};
-use thatthing_core::{ConfigFileLock, SecretStore, VaultPaths, load_or_init_config, lock_config};
+use thatthing_core::{
+    ConfigFileLock, REMOTE_CLIENT_HEADER, SHARED_REMOTE_CLIENT, SecretStore, VaultPaths,
+    load_or_init_config, lock_config, remote_client_for_token,
+};
 use thatthing_crypto::VaultKey;
 use thatthing_index::{
-    DecisionEngine, ENRICHMENT_PENDING, LocalDecisionsEngine, PatchError, SemanticEngine,
-    SpaceError, VaultStore, build_decision_engine, needs_enrichment_sweep, relink_automatic,
-    relink_is_current, titles,
+    CaptureFilter, DecisionEngine, ENRICHMENT_PENDING, LocalDecisionsEngine, PatchError,
+    SemanticEngine, SpaceError, VaultStore, build_decision_engine, needs_enrichment_sweep,
+    relink_automatic, relink_is_current, titles,
 };
+use thatthing_mcp::policy::{AgentRule, ProfileAccess, SpaceScope, load_policy_file};
 use thatthing_protocol::{
     ApiErrorBody, CaptureItem, DaemonEvent, DaemonEventKind, VideoModelDownloadState,
 };
@@ -182,6 +186,7 @@ pub struct DaemonState {
     pub(crate) video_download: Arc<std::sync::Mutex<VideoModelDownloadTracker>>,
     pub(crate) video_tools: thatthing_mcp::video::VideoToolConfig,
     pub(crate) import_jobs: Arc<std::sync::Mutex<crate::import::ImportJobs>>,
+    pub(crate) focus: crate::focus::FocusStore,
 }
 
 impl DaemonState {
@@ -202,6 +207,8 @@ impl DaemonState {
                 .with_secret_store(secrets.clone())
                 .with_index_sink(Arc::new(VaultStoreIndexSink(store.clone()))),
         );
+        let focus = crate::focus::FocusStore::open(store.paths().clone())
+            .expect("open focus store for daemon state");
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             vault_key: Arc::new(Mutex::new(vault_key)),
@@ -224,6 +231,7 @@ impl DaemonState {
             video_download: Arc::default(),
             video_tools: thatthing_mcp::video::VideoToolConfig::default(),
             import_jobs: Arc::default(),
+            focus,
             store,
             vault_root,
         }
@@ -282,6 +290,10 @@ impl DaemonState {
     pub(crate) fn with_harness_home(mut self, home: PathBuf) -> Self {
         self.harness_home = Some(home);
         self
+    }
+
+    pub(crate) fn harness_home_override(&self) -> Option<&PathBuf> {
+        self.harness_home.as_ref()
     }
 
     pub(crate) fn harness_home(&self) -> Result<PathBuf, ApiError> {
@@ -456,6 +468,12 @@ impl DaemonState {
     }
 
     pub fn emit_synced(&self, rep: &SyncCycleReport) {
+        if rep.pulled > 0 {
+            let applied = self.focus.ingest_synced_events().unwrap_or(0);
+            if applied > 0 {
+                self.emit(DaemonEventKind::FocusChanged, None);
+            }
+        }
         if rep.pulled > 0 || rep.pushed > 0 {
             self.emit(DaemonEventKind::Synced, None);
         }
@@ -820,13 +838,239 @@ pub(crate) async fn require_safe_origin(req: Request, next: Next) -> Result<Resp
     Ok(next.run(req).await)
 }
 
-pub(crate) async fn require_localhost_and_origin(
-    req: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    if !is_loopback_host_header(req.headers()) || !is_loopback_origin_header(req.headers()) {
-        return Err(StatusCode::FORBIDDEN);
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ApiCaller {
+    /// `None` for local loopback requests; `Some(name)` for authenticated remote clients.
+    pub(crate) remote_client: Option<String>,
+    /// `Some(rule)` for named remote clients governed by `agent-policy.toml`; `None` for local/owner.
+    pub(crate) rule: Option<AgentRule>,
+}
+
+impl ApiCaller {
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.rule.is_some()
     }
+
+    pub(crate) fn require_read(&self) -> Result<(), ApiError> {
+        if self.rule.as_ref().is_some_and(|r| !r.read) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "read access is disabled for this remote client",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_write(&self) -> Result<(), ApiError> {
+        if self.rule.as_ref().is_some_and(|r| !r.write) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "write access is disabled for this remote client",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_delete(&self) -> Result<(), ApiError> {
+        if self.rule.as_ref().is_some_and(|r| !r.delete) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "delete access is disabled for this remote client",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_profile_read(&self) -> Result<(), ApiError> {
+        if self
+            .rule
+            .as_ref()
+            .is_some_and(|r| r.profile == ProfileAccess::None)
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "profile access is disabled for this remote client",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_profile_write(&self) -> Result<(), ApiError> {
+        if self
+            .rule
+            .as_ref()
+            .is_some_and(|r| r.profile != ProfileAccess::Write)
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "profile write access is disabled for this remote client",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn space_scope(&self) -> Option<SpaceScope> {
+        self.rule.as_ref().map(AgentRule::scope)
+    }
+
+    pub(crate) fn allows_space(&self, space: &str) -> bool {
+        self.space_scope().is_none_or(|scope| scope.allows(space))
+    }
+
+    pub(crate) fn apply_space_filter(&self, filter: &mut CaptureFilter) {
+        if let Some(SpaceScope::Only(set)) = self.space_scope() {
+            filter.allowed_spaces = Some(set.into_iter().collect());
+        }
+    }
+}
+
+fn api_constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
+fn api_unauthorized(token_sent: bool) -> Response {
+    let (challenge, code, message) = if token_sent {
+        (
+            "Bearer error=\"invalid_token\"",
+            "invalid_token",
+            "The bearer token is not valid.",
+        )
+    } else {
+        (
+            "Bearer",
+            "missing_token",
+            "Send an Authorization: Bearer header.",
+        )
+    };
+    let mut resp = (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": code, "message": message })),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(challenge),
+    );
+    resp
+}
+
+fn scoped_route_blocked(method: &Method, path: &str) -> bool {
+    let stripped = path
+        .strip_prefix("/api/v1")
+        .or_else(|| path.strip_prefix("/api"))
+        .or_else(|| path.strip_prefix("/v1"))
+        .unwrap_or(path);
+    if stripped.starts_with("/config")
+        || stripped.starts_with("/classify")
+        || stripped.starts_with("/settings")
+        || stripped.starts_with("/sync")
+        || stripped.starts_with("/harnesses")
+        || stripped.starts_with("/agents")
+        || stripped.starts_with("/import")
+        || stripped.starts_with("/projects")
+        || stripped.starts_with("/profile/sources")
+        || stripped.starts_with("/profile/draft")
+        || stripped.starts_with("/focus/hooks")
+        || stripped.starts_with("/focus/sync")
+        || stripped == "/scan"
+        || stripped == "/handoff"
+        || stripped == "/ask"
+    {
+        return true;
+    }
+    if stripped == "/focus/config" && *method != Method::GET {
+        return true;
+    }
+    false
+}
+
+pub(crate) async fn require_api_auth(
+    State(st): State<DaemonState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, Response> {
+    if !is_loopback_origin_header(req.headers()) {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    let headers = req.headers();
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let remote_hdr = headers
+        .get(REMOTE_CLIENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let caller = if let Some(token) = provided {
+        let (paths, cfg) = load_or_init_config(&st.vault_root)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        let named = remote_client_for_token(&paths, token).unwrap_or_else(|e| {
+            tracing::warn!("could not check named remote tokens: {e:#}");
+            None
+        });
+        if let Some(name) = named {
+            let rule = match load_policy_file(&paths) {
+                Ok(Some(policy)) => policy.rule(&name).clone(),
+                Ok(None) => AgentRule::unrestricted(),
+                Err(e) => {
+                    tracing::warn!("refusing scoped API access due to invalid policy: {e:#}");
+                    return Err(StatusCode::FORBIDDEN.into_response());
+                }
+            };
+            ApiCaller {
+                remote_client: Some(name),
+                rule: Some(rule),
+            }
+        } else if let Some(secret) = effective_mcp_token(&cfg) {
+            if !api_constant_time_eq(token.as_bytes(), secret.as_bytes()) {
+                return Err(api_unauthorized(true));
+            }
+            ApiCaller {
+                remote_client: Some(remote_hdr.unwrap_or_else(|| SHARED_REMOTE_CLIENT.to_string())),
+                rule: None,
+            }
+        } else {
+            return Err(api_unauthorized(true));
+        }
+    } else if let Some(remote_name) = remote_hdr {
+        let (_, cfg) = load_or_init_config(&st.vault_root)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        if remote_name == SHARED_REMOTE_CLIENT
+            && effective_mcp_token(&cfg).is_none()
+            && is_loopback_host_header(headers)
+        {
+            ApiCaller {
+                remote_client: Some(SHARED_REMOTE_CLIENT.to_string()),
+                rule: None,
+            }
+        } else {
+            return Err(api_unauthorized(false));
+        }
+    } else {
+        if !is_loopback_host_header(headers) {
+            return Err(StatusCode::FORBIDDEN.into_response());
+        }
+        ApiCaller::default()
+    };
+
+    if caller.is_scoped() && scoped_route_blocked(req.method(), req.uri().path()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this endpoint is not permitted for a scoped remote client",
+        )
+        .into_response());
+    }
+    req.extensions_mut().insert(caller);
     Ok(next.run(req).await)
 }
 

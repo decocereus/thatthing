@@ -1,6 +1,6 @@
 use super::APP_EDITOR;
-use crate::state::{ApiError, ApiResult, DaemonState, emit_if_loopback};
-use axum::{Json, extract::State, http::StatusCode};
+use crate::state::{ApiCaller, ApiError, ApiResult, DaemonState, emit_if_loopback};
+use axum::{Extension, Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use thatthing_core::{
     DEFAULT_PROFILE_TEMPLATE, HARNESS_PROFILE_SNIPPET, PROFILE_EXPORT_PROMPT_V1,
@@ -53,7 +53,11 @@ fn profile_payload(snap: ProfileSnapshot, load_error: Option<String>) -> Profile
     }
 }
 
-pub(crate) async fn api_get_profile(State(st): State<DaemonState>) -> ApiResult<ProfilePayload> {
+pub(crate) async fn api_get_profile(
+    State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
+) -> ApiResult<ProfilePayload> {
+    caller.require_profile_read()?;
     let paths = st.store.paths().clone();
     let path_str = paths.profile_file.to_string_lossy().into_owned();
     let res = tokio::task::spawn_blocking(move || load_profile(&paths))
@@ -78,8 +82,10 @@ pub(crate) async fn api_get_profile(State(st): State<DaemonState>) -> ApiResult<
 
 pub(crate) async fn api_put_profile(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     Json(req): Json<PutProfileReq>,
 ) -> ApiResult<ProfilePayload> {
+    caller.require_profile_write()?;
     let paths = st.store.paths().clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let expected = req

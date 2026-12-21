@@ -107,6 +107,7 @@ impl AcpConnection {
             .current_dir(launch.cwd)
             .env("PATH", launch.path_env)
             .env("NO_COLOR", "1")
+            .env("THATTHING_INTERNAL_RUN", "1")
             .env_remove("CLAUDECODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

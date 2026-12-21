@@ -1,7 +1,7 @@
 use super::{cursor_error, paginated_response, resolve_capture_on};
-use crate::state::{ApiError, ApiResult, DaemonState, is_loopback_peer};
+use crate::state::{ApiCaller, ApiError, ApiResult, DaemonState, is_loopback_peer};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path as AxPath, Query, State},
     http::StatusCode,
     response::Response,
@@ -31,19 +31,35 @@ fn default_max_points() -> usize {
 
 pub(crate) async fn api_brain_graph(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     Query(p): Query<GraphParams>,
 ) -> ApiResult<BrainGraph> {
+    caller.require_read()?;
     let root = BrainRoot::parse(&p.root)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let cfg = st.store.load_config()?;
+    let mut cfg = st.store.load_config()?;
+    if caller.is_scoped() {
+        cfg.spaces.retain(|s| caller.allows_space(&s.slug));
+    }
     let opts = BrainGraphOptions {
         include_captures: p.include_captures,
         max_points: p.max_points.min(MAX_BRAIN_POINTS),
     };
-    let graph = st
+    let mut graph = st
         .store
         .read(|idx| idx.brain_graph(&cfg.spaces, &root, &opts))?
         .ok_or_else(|| ApiError::not_found(&root.key()))?;
+    if caller.is_scoped() {
+        graph.nodes.retain(|node| caller.allows_space(&node.space));
+        let allowed_ids: std::collections::HashSet<&str> =
+            graph.nodes.iter().map(|n| n.id.as_str()).collect();
+        graph.edges.retain(|e| {
+            allowed_ids.contains(e.source.as_str()) && allowed_ids.contains(e.target.as_str())
+        });
+        graph
+            .cross_area_anchors
+            .retain(|a| caller.allows_space(&a.space));
+    }
     Ok(Json(graph))
 }
 
@@ -58,12 +74,23 @@ fn default_related_limit() -> usize {
 
 pub(crate) async fn api_related(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(id): AxPath<String>,
     Query(p): Query<RelatedParams>,
 ) -> ApiResult<Vec<RelatedHit>> {
+    caller.require_read()?;
     let id = resolve_capture_on(&st, &id)?;
+    if caller.is_scoped() {
+        let item = st
+            .store
+            .read_capture(&id)?
+            .ok_or_else(|| ApiError::not_found("capture"))?;
+        if !caller.allows_space(&item.frontmatter.space) {
+            return Err(ApiError::not_found("capture"));
+        }
+    }
     let engine = st.semantic();
-    let related = st.store.read(|idx| {
+    let mut related = st.store.read(|idx| {
         idx.related_captures(
             &id,
             engine.as_ref().map(|e| e.model_id()),
@@ -71,6 +98,9 @@ pub(crate) async fn api_related(
             p.limit.clamp(1, 50),
         )
     })?;
+    if caller.is_scoped() {
+        related.retain(|r| caller.allows_space(&r.hit.space));
+    }
     Ok(Json(related))
 }
 
@@ -85,10 +115,21 @@ pub(crate) struct AddLinkReq {
 
 pub(crate) async fn api_add_link(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath(id): AxPath<String>,
     Json(req): Json<AddLinkReq>,
 ) -> ApiResult<CaptureItem> {
+    caller.require_write()?;
     let id = resolve_capture_on(&st, &id)?;
+    if caller.is_scoped() {
+        let item = st
+            .store
+            .read_capture(&id)?
+            .ok_or_else(|| ApiError::not_found("capture"))?;
+        if !caller.allows_space(&item.frontmatter.space) {
+            return Err(ApiError::not_found("capture"));
+        }
+    }
     let raw = CaptureLink {
         target: req.target,
         target_kind: req.target_kind.unwrap_or_default(),
@@ -120,10 +161,21 @@ pub(crate) struct RemoveLinkParams {
 
 pub(crate) async fn api_remove_link(
     State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
     AxPath((id, target)): AxPath<(String, String)>,
     Query(p): Query<RemoveLinkParams>,
 ) -> ApiResult<CaptureItem> {
+    caller.require_write()?;
     let id = resolve_capture_on(&st, &id)?;
+    if caller.is_scoped() {
+        let item = st
+            .store
+            .read_capture(&id)?
+            .ok_or_else(|| ApiError::not_found("capture"))?;
+        if !caller.allows_space(&item.frontmatter.space) {
+            return Err(ApiError::not_found("capture"));
+        }
+    }
     let (item, changed) = st
         .store
         .unlink_capture(&id, &target, p.target_kind)?

@@ -25,11 +25,15 @@ struct CaptureQuery: Equatable {
 
 @MainActor
 final class DaemonClient: ObservableObject {
-    let baseURL: URL
+    private(set) var baseURL: URL
+    private(set) var bearerToken: String?
     let session: URLSession
 
+    @Published private(set) var isRemote: Bool = false
+    @Published private(set) var remoteHostLabel: String?
     @Published private(set) var status: DaemonStatus?
     @Published private(set) var scan: ScanReport?
+    @Published var focusStatus: FocusStatusResponse?
     @Published private(set) var isConnected: Bool = false
     @Published private(set) var lastError: String?
     @Published private(set) var revision: Int = 0
@@ -65,12 +69,52 @@ final class DaemonClient: ObservableObject {
     static let decoder = JSONDecoder()
 
     init(baseURLString: String? = nil, session: URLSession = .shared) {
-        let raw =
-            baseURLString
-            ?? ProcessInfo.processInfo.environment["THATTHING_DAEMON_URL"]
-            ?? "http://127.0.0.1:47821"
-        self.baseURL = URL(string: raw) ?? URL(string: "http://127.0.0.1:47821")!
         self.session = session
+        if let baseURLString {
+            self.baseURL = URL(string: baseURLString) ?? URL(string: "http://127.0.0.1:47821")!
+            self.bearerToken = nil
+            self.isRemote = false
+            self.remoteHostLabel = nil
+            return
+        }
+        if let remote = RemoteVaultConnection.loadActive() {
+            self.baseURL = remote.url
+            self.bearerToken = remote.token.isEmpty ? nil : remote.token
+            self.isRemote = true
+            self.remoteHostLabel = remote.hostLabel
+            ImageCache.shared.setRemoteAuth(host: remote.url.host, bearer: self.bearerToken)
+        } else {
+            let raw = ProcessInfo.processInfo.environment["THATTHING_DAEMON_URL"] ?? "http://127.0.0.1:47821"
+            self.baseURL = URL(string: raw) ?? URL(string: "http://127.0.0.1:47821")!
+            self.bearerToken = nil
+            self.isRemote = false
+            self.remoteHostLabel = nil
+        }
+    }
+
+    func applyRemoteConnection(_ conn: RemoteVaultConnection?) async {
+        stopManagedDaemon()
+        hasEverConnectedStream = false
+        lastEventRevision = nil
+        isConnected = false
+        lastError = nil
+        status = nil
+        focusStatus = nil
+        if let conn {
+            baseURL = conn.url
+            bearerToken = conn.token.isEmpty ? nil : conn.token
+            isRemote = true
+            remoteHostLabel = conn.hostLabel
+            ImageCache.shared.setRemoteAuth(host: conn.url.host, bearer: bearerToken)
+        } else {
+            baseURL = URL(string: "http://127.0.0.1:47821")!
+            bearerToken = nil
+            isRemote = false
+            remoteHostLabel = nil
+            ImageCache.shared.setRemoteAuth(host: nil, bearer: nil)
+        }
+        revision += 1
+        await ensureDaemonRunning()
     }
 
     static func pathSegment(_ raw: String) -> String {
@@ -82,6 +126,10 @@ final class DaemonClient: ObservableObject {
         defer { startEventStream() }
         if await checkHealth() {
             await refreshAll()
+            return
+        }
+        if isRemote {
+            lastError = "Can't reach remote vault at \(remoteHostLabel ?? baseURL.absoluteString)."
             return
         }
         guard let binary = Self.locateThingBinary() else {
@@ -199,6 +247,9 @@ final class DaemonClient: ObservableObject {
     private func readEventStream() async -> Bool {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/events"))
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
         request.timeoutInterval = Self.eventStreamIdleTimeout
         var wentLive = false
         do {
@@ -243,6 +294,7 @@ final class DaemonClient: ObservableObject {
                 try? await Task.sleep(for: Self.eventCoalescing)
                 guard !Task.isCancelled else { return }
                 await self.fetchStatus()
+                await self.fetchFocusStatus()
                 guard !Task.isCancelled else { return }
                 self.revision += 1
             }
@@ -280,22 +332,27 @@ final class DaemonClient: ObservableObject {
     func refreshAll() async {
         async let status: Void = fetchStatus()
         async let scan: Void = fetchScan()
-        _ = await (status, scan)
+        async let focus: Void = fetchFocusStatus()
+        _ = await (status, scan, focus)
     }
 
     func fetchStatus() async {
         do {
-            let fresh: DaemonStatus = try await get("api/v1/status", timeout: 6)
+            let fresh: DaemonStatus = try await get("api/v1/status", timeout: isRemote ? 12 : 6)
             if status != fresh { status = fresh }
             if !isConnected { isConnected = true }
             if lastError != nil { lastError = nil }
         } catch {
             if isConnected { isConnected = false }
-            lastError = "Can't reach the local daemon at \(baseURL.absoluteString)."
+            lastError =
+                isRemote
+                ? "Can't reach remote vault at \(remoteHostLabel ?? baseURL.absoluteString)."
+                : "Can't reach the local daemon at \(baseURL.absoluteString)."
         }
     }
 
     func fetchScan() async {
+        guard !isRemote else { return }
         if let fresh: ScanReport = try? await get("api/v1/scan"), scan != fresh {
             scan = fresh
         }
@@ -439,6 +496,9 @@ final class DaemonClient: ObservableObject {
         var request = URLRequest(url: components.url!)
         request.httpMethod = method
         request.timeoutInterval = timeout
+        if let bearerToken, !bearerToken.isEmpty {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body

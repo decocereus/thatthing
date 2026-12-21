@@ -49,8 +49,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let hotkeys = GlobalHotkeyCenter()
     private var statusItem: NSStatusItem?
     private var statusLine: NSMenuItem?
+    private var focusStatusLine: NSMenuItem?
+    private var focusToggleItem: NSMenuItem?
     private var mainWindow: MainWindow?
     private var settingsWindow: NSWindow?
+    private var focusWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var dock = DockVisibility()
     private let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -109,7 +112,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let raw = ProcessInfo.processInfo.environment["THATTHING_START_TAB"], let tab = MainTab(rawValue: raw) {
             app.tab = tab
         }
-        if UserDefaults.standard.bool(forKey: "onboarded") || ProcessInfo.processInfo.environment["THATTHING_SKIP_ONBOARDING"] != nil {
+        if client.isRemote || UserDefaults.standard.bool(forKey: "onboarded")
+            || ProcessInfo.processInfo.environment["THATTHING_SKIP_ONBOARDING"] != nil
+        {
             showMain()
         } else {
             showOnboarding()
@@ -117,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Task {
             await client.ensureDaemonRunning()
             await app.syncHandoffTargetFromDaemon()
-            if !DevSpace.isOn { app.mobileInbox.start() }
+            if !DevSpace.isOn && !client.isRemote { app.mobileInbox.start() }
         }
         openDevHooks()
     }
@@ -409,6 +414,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menu.addItem(menuItem("Ask", #selector(openAskAction)))
         menu.addItem(menuItem("Open That Thing", #selector(openMainAction), key: "o"))
         menu.addItem(.separator())
+        let focusStatus = NSMenuItem(title: "Focus: Shadow", action: nil, keyEquivalent: "")
+        focusStatus.isEnabled = false
+        menu.addItem(focusStatus)
+        focusStatusLine = focusStatus
+        menu.addItem(menuItem("Mark Focus Done (+1)", #selector(focusDoneAction)))
+        menu.addItem(menuItem("Mark Focus Still Pending", #selector(focusPendingAction)))
+        menu.addItem(menuItem("Grant 2h Focus Pass", #selector(focusPassAction)))
+        let pauseToggle = menuItem("Pause Focus Today", #selector(focusTogglePauseAction))
+        menu.addItem(pauseToggle)
+        focusToggleItem = pauseToggle
+        menu.addItem(menuItem("Focus Diagnostics…", #selector(openFocusDiagnosticsAction)))
+        menu.addItem(.separator())
         let updates = checkForUpdatesItem()
         updates.isEnabled = AppUpdater.shared.isAvailable
         menu.addItem(updates)
@@ -428,18 +445,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         guard let statusLine else { return }
         let healthy = client.isConnected
+        let hostPrefix = client.isRemote ? "Remote (\(client.remoteHostLabel ?? "host")) · " : ""
         let text: String
         if healthy, let count = client.status?.captureCount {
-            text = "\(count.formatted()) \(count == 1 ? "save" : "saves")"
+            text = "\(hostPrefix)\(count.formatted()) \(count == 1 ? "save" : "saves")"
         } else {
-            text = healthy ? "Running" : "Not running"
+            text = healthy ? "\(hostPrefix)Running" : (client.isRemote ? "\(hostPrefix)Offline" : "Not running")
         }
         statusLine.attributedTitle = NSAttributedString(
             string: text,
             attributes: [
                 .font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.secondaryLabelColor,
             ])
-        Task { await client.fetchStatus() }
+        Task {
+            await client.fetchStatus()
+            await client.fetchFocusStatus()
+        }
+        updateFocusMenuItems()
+    }
+
+    private func updateFocusMenuItems() {
+        if let focusStatusLine {
+            let line: String
+            if let focus = client.focusStatus, let primary = focus.primaryCommitment {
+                let passTag = focus.activePasses.first.map { " · Pass \($0.remainingMinutes)m" } ?? ""
+                line = "Focus (\(focus.mode.capitalized)): \(primary.shortStatus)\(passTag)"
+            } else {
+                line = "Focus: Not configured"
+            }
+            focusStatusLine.attributedTitle = NSAttributedString(
+                string: line,
+                attributes: [
+                    .font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.secondaryLabelColor,
+                ])
+        }
+        if let focusToggleItem {
+            let isPaused = client.focusStatus?.mode == "paused"
+            focusToggleItem.title = isPaused ? "Resume Focus" : "Pause Focus"
+        }
+    }
+
+    func showFocusDiagnostics() {
+        let window = focusWindow ?? makeFocusWindow()
+        focusWindow = window
+        showWindow(window)
+        (window as? MainWindow)?.layoutTrafficLights()
+    }
+
+    private func makeFocusWindow() -> NSWindow {
+        let size = NSSize(width: 680, height: 500)
+        let window = MainWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.trafficLightTop = 14
+        window.title = "Focus Diagnostics"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.delegate = self
+        window.backgroundColor = NSColor(Palette.ground)
+        window.contentView = pinnedHost(FocusDiagnosticsView(client: client), size: size)
+        window.setContentSize(size)
+        window.center()
+        return window
     }
 
     private func menuItem(_ title: String, _ action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = .command) -> NSMenuItem
@@ -528,6 +599,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     @objc private func openMainAction() { showMain() }
     @objc private func openSettingsAction() { showSettings(nil) }
+    @objc private func openFocusDiagnosticsAction() { showFocusDiagnostics() }
+    @objc private func focusDoneAction() {
+        Task { await client.logFocusAction("done", delta: 1) }
+    }
+    @objc private func focusPendingAction() {
+        Task { await client.logFocusAction("pending") }
+    }
+    @objc private func focusPassAction() {
+        Task { await client.grantFocusPass(scope: "day", durationMinutes: 120, reason: "Menu bar 2h pass") }
+    }
+    @objc private func focusTogglePauseAction() {
+        let next = client.focusStatus?.mode == "paused" ? "active" : "paused"
+        Task { await client.setFocusMode(next) }
+    }
     @objc private func quitAction() { NSApp.terminate(nil) }
     @objc private func tabAsk() {
         app.tab = .ask

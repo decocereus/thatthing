@@ -49,7 +49,9 @@ pub fn rules_file(home: &Path, harness: &HarnessId) -> Option<PathBuf> {
         HarnessId::ClaudeCode => Some(home.join(".claude").join("CLAUDE.md")),
         HarnessId::Codex => Some(home.join(".codex").join("AGENTS.md")),
         HarnessId::OpenCode => Some(home.join(".config").join("opencode").join("AGENTS.md")),
-        HarnessId::Antigravity => Some(home.join(".gemini").join("config").join("AGENTS.md")),
+        // Both standalone Antigravity (`agy`) and T3 Code's Antigravity ACP profile read
+        // `~/.gemini/AGENTS.md` (T3 Code does not link `~/.gemini/config/AGENTS.md`).
+        HarnessId::Antigravity => Some(home.join(".gemini").join("AGENTS.md")),
         HarnessId::Windsurf => Some(
             home.join(".codeium")
                 .join("windsurf")
@@ -480,6 +482,10 @@ mod tests {
         assert_eq!(
             parse_rules_harnesses(&["claude".into()]).unwrap(),
             [HarnessId::ClaudeCode]
+        );
+        assert_eq!(
+            rules_file(home, &HarnessId::Antigravity),
+            Some(home.join(".gemini").join("AGENTS.md"))
         );
     }
 }

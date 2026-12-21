@@ -29,6 +29,8 @@ fn thing(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_thing"));
     cmd.env("HOME", home)
         .env("THATTHING_KEYCHAIN_BACKEND", "none")
+        .env_remove("THING_CONTEXT_TOKEN")
+        .env_remove("THING_CONTEXT_DEBUG")
         .env_remove("THATTHING_DAEMON_URL")
         .env_remove("GEMINI_API_KEY")
         .env_remove("TYPESAFE_API_KEY");
@@ -135,8 +137,37 @@ async fn session_start_hook_prints_profile_and_project_saves() {
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::create_dir_all(repo.join("src")).unwrap();
     let event = json!({"cwd": repo.join("src"), "session_id": "abc", "source": "startup"});
+    let paths = thatthing_core::VaultPaths::from_root(&vault);
+    let token = thatthing_core::create_remote_client(&paths, "bench").unwrap();
+    let auth = [("THING_CONTEXT_TOKEN", token.as_str())];
+    let policy = thatthing_mcp::policy::policy_path(&paths);
+    let event = event.to_string();
+    let silent = |input: &str, env: &[(&str, &str)]| {
+        let out = run_context(&home, &vault, input, env);
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    };
+    // Neither a missing rule nor a permissive default grants agent startup reads.
+    silent(&event, &auth);
+    std::fs::write(&policy, "[default]\nread = true").unwrap();
+    silent(&event, &auth);
+    std::fs::write(&policy, "[profiles.bench]\nread = true").unwrap();
+    silent(&event, &[]);
+    silent(&event, &[("THING_CONTEXT_TOKEN", "invalid")]);
+    silent("not json", &auth);
+    silent(r#"{"profile":"bench"}"#, &auth);
+    silent(
+        &event,
+        &[auth[0], ("THATTHING_DAEMON_URL", "http://127.0.0.1:1")],
+    );
+    let url = format!("{base}/api/context?project=Tidepool&profile=bench");
+    for key in ["", "invalid"] {
+        let res = http.get(&url).bearer_auth(key).send().await.unwrap();
+        assert_eq!(res.status(), 401);
+        let body = res.text().await.unwrap();
+        assert!(!body.contains("Tidepool"), "{body}");
+    }
     let started = Instant::now();
-    let out = run_context(&home, &vault, &event.to_string(), &[]);
+    let out = run_context(&home, &vault, &event, &auth);
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -154,12 +185,61 @@ async fn session_start_hook_prints_profile_and_project_saves() {
     );
     assert!(stdout.chars().count() <= 6_001);
 
-    let garbage = run_context(&home, &vault, "not json", &[]);
-    assert!(garbage.status.success());
+    let scoped = |rule: &str| {
+        std::fs::write(&policy, format!("[profiles.bench]\n{rule}")).unwrap();
+        let out = run_context(&home, &vault, &event, &auth);
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let only_profile = scoped("read = false");
+    assert!(only_profile.contains("Builds Tidepool") && !only_profile.contains(&id));
+    let only_save = scoped(r#"profile = "none""#);
+    assert!(!only_save.contains("Builds Tidepool") && only_save.contains(&id));
+    let restricted = scoped(r#"spaces = ["lab"]"#);
+    assert!(restricted.contains("Builds Tidepool"));
+    for hidden in [&id, "onboarding sketches", "layout ideas"] {
+        assert!(!restricted.contains(hidden));
+    }
+    let body = http
+        .get(format!(
+            "{base}/api/context?project=Tidepool&profile=default"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(body["saves"], json!([]));
     assert!(
-        String::from_utf8(garbage.stdout)
+        body["profile"]
+            .as_str()
             .unwrap()
             .contains("Builds Tidepool")
+    );
+    assert!(scoped("spaces = []\nprofile = \"none\"").is_empty());
+    assert!(scoped("invalid = true").is_empty());
+    assert_eq!(
+        http.get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert!(!scoped("read = true").is_empty());
+    thatthing_core::revoke_remote_client(&paths, "bench").unwrap();
+    silent(&event, &auth);
+    assert_eq!(
+        http.get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
     );
 }
 

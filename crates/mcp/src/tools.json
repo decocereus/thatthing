@@ -356,7 +356,7 @@
   },
   {
     "name": "setup_status",
-    "description": "Show which AI apps on this Mac (Claude Desktop, Claude Code, Cursor, Codex, Windsurf, OpenCode, Antigravity) are connected to the user's That Thing library, plus capture totals. Use detail='full' for per-app MCP lists.",
+    "description": "Show the current MCP connection (local or remote client identity), connected shared MCP hosts (such as T3 Code), remote clients, and local per-app MCP configs detected on the vault host, plus capture totals. Use detail='full' for per-app MCP lists.",
     "inputSchema": {
       "type": "object",
       "properties": {

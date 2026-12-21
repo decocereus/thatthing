@@ -2,7 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod focus;
 mod onboarding;
+pub use focus::*;
 pub use onboarding::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1024,6 +1026,8 @@ pub enum DaemonEventKind {
     Synced,
     /// An agent read a capture over MCP; `id` is the capture and `agent` names the agent.
     AgentRead,
+    /// Focus state, commitment progress, or an intervention changed.
+    FocusChanged,
 }
 
 impl DaemonEventKind {
@@ -1039,6 +1043,7 @@ impl DaemonEventKind {
             Self::VaultReindexed => "vault_reindexed",
             Self::Synced => "synced",
             Self::AgentRead => "agent_read",
+            Self::FocusChanged => "focus_changed",
         }
     }
 }

@@ -31,7 +31,8 @@ struct MatchedScreenshot: View {
         .task(id: url.absoluteString + excerpt) {
             image = nil
             boxes = []
-            guard let (data, _) = try? await URLSession.shared.data(from: url), !Task.isCancelled else { return }
+            let request = ImageCache.shared.request(for: url)
+            guard let (data, _) = try? await URLSession.shared.data(for: request), !Task.isCancelled else { return }
             image = NSImage(data: data)
             let regions = await ScreenshotOCR.matchingBoxes(data, excerpt: excerpt)
             if !Task.isCancelled { boxes = regions }

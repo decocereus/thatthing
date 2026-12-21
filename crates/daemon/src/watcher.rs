@@ -2,7 +2,7 @@ use crate::state::DaemonState;
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use thatthing_core::{VaultPaths, capture_write_lock, parse_capture_markdown};
+use thatthing_core::{VaultPaths, capture_write_lock, parse_capture_markdown, synced_focus_dir};
 use thatthing_index::{BrainIndex, VaultStore};
 use thatthing_protocol::DaemonEventKind;
 
@@ -27,12 +27,18 @@ pub(crate) fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Re
     let _ = debouncer
         .watcher()
         .watch(&paths.root, RecursiveMode::NonRecursive);
+    let focus_dir = synced_focus_dir(&paths);
+    let mut watching_focus = focus_dir.exists()
+        && debouncer
+            .watcher()
+            .watch(&focus_dir, RecursiveMode::Recursive)
+            .is_ok();
     let canon_root = std::fs::canonicalize(&paths.root).ok();
 
     std::thread::Builder::new()
         .name("thatthing-capture-watcher".into())
         .spawn(move || {
-            let _keep_alive = debouncer;
+            let mut debouncer = debouncer;
             let _runtime = runtime.enter();
             let bus = &state.events;
             for res in rx {
@@ -40,6 +46,32 @@ pub(crate) fn spawn_capture_watcher(paths: VaultPaths, state: DaemonState) -> Re
                     Ok(events) => {
                         let raw_paths: Vec<PathBuf> =
                             events.into_iter().map(|ev| ev.path).collect();
+                        let mut focus_config_touched = false;
+                        let mut focus_events_touched = false;
+                        for p in &raw_paths {
+                            if let Some(rel) =
+                                vault_rel_path(state.store.paths(), canon_root.as_deref(), p)
+                                && (rel == "focus" || rel.starts_with("focus/"))
+                            {
+                                if !watching_focus && focus_dir.exists() {
+                                    watching_focus = debouncer
+                                        .watcher()
+                                        .watch(&focus_dir, RecursiveMode::Recursive)
+                                        .is_ok();
+                                }
+                                if rel == "focus/config.toml" {
+                                    focus_config_touched = true;
+                                } else {
+                                    focus_events_touched = true;
+                                }
+                            }
+                        }
+                        if focus_events_touched || focus_config_touched {
+                            let applied = state.focus.ingest_synced_events().unwrap_or(0);
+                            if applied > 0 || focus_config_touched {
+                                bus.emit(DaemonEventKind::FocusChanged, None);
+                            }
+                        }
                         let changes =
                             sync_capture_batch_on(&state.store, canon_root.as_deref(), raw_paths);
                         for change in changes {

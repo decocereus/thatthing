@@ -3052,6 +3052,14 @@ async fn named_tokens_pick_their_own_permissions_and_show_when_they_were_seen() 
     let reply: Value = serde_json::from_str(&out).unwrap();
     let report: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["connection"]["connected"], true);
+    assert_eq!(report["connection"]["transport"], "remote");
+    assert_eq!(report["connection"]["remote_client"], "zuko");
+    assert_eq!(report["connection"]["shared_token"], false);
+    assert_eq!(report["connection"]["profile"], "zuko");
+    assert_eq!(report["connection"]["app"], "admin");
+    assert_eq!(report["harnesses_scope"], "vault_host");
+    assert!(report["scope_note"].is_string());
     let names: Vec<_> = report["remote_clients"]
         .as_array()
         .unwrap()
@@ -3104,5 +3112,397 @@ async fn a_token_revoked_on_the_way_in_is_not_treated_as_a_local_caller() {
     assert_eq!(
         app.oneshot(req).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn focus_e2ee_sync_merges_two_devices_without_conflicts() {
+    let (_server_dir, base) = spawn_sync_server().await;
+    let passphrase = "focus sync e2ee test passphrase";
+
+    // Device A ("Astra")
+    let tmp_a = TempDir::new().unwrap();
+    let mut cfg_a = init_vault(tmp_a.path()).unwrap();
+    cfg_a.device_name = "Astra".into();
+    let paths_a = VaultPaths::from_root(&cfg_a.vault_dir);
+    save_config(&paths_a, &cfg_a).unwrap();
+    let state_a = test_state(paths_a.root.clone(), None);
+    let app_a = build_app(state_a.clone());
+
+    let (code, _) = send_json(
+        &app_a,
+        "POST",
+        "/api/sync/register",
+        Some(serde_json::json!({ "server_url": base, "passphrase": passphrase })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let vault_id = thatthing_core::load_config(&paths_a)
+        .unwrap()
+        .sync
+        .vault_id
+        .unwrap();
+
+    // Configure Focus on Astra and enable E2EE Focus sync.
+    let mut focus_cfg = thatthing_protocol::FocusConfig {
+        mode: thatthing_protocol::FocusMode::Active,
+        sync_enabled: true,
+        ..Default::default()
+    };
+    focus_cfg.projects.restricted_repos = vec!["thatthing".into()];
+    focus_cfg.commitments[0].daily_target = 2;
+    let (code, _) = send_json(
+        &app_a,
+        "PUT",
+        "/api/focus/config",
+        Some(serde_json::to_value(&focus_cfg).unwrap()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(thatthing_core::synced_focus_config_path(&paths_a).exists());
+
+    // Push config to E2EE server.
+    let (code, _) = send_json(&app_a, "POST", "/api/sync", Some(serde_json::json!({}))).await;
+    assert_eq!(code, StatusCode::OK);
+
+    // Device B ("Decocereus") registers against the same E2EE vault and pulls config.
+    let tmp_b = TempDir::new().unwrap();
+    let mut cfg_b = init_vault(tmp_b.path()).unwrap();
+    cfg_b.device_name = "Decocereus".into();
+    let paths_b = VaultPaths::from_root(&cfg_b.vault_dir);
+    save_config(&paths_b, &cfg_b).unwrap();
+    let state_b = test_state(paths_b.root.clone(), None);
+    let app_b = build_app(state_b.clone());
+
+    let (code, reg_b) = send_json(
+        &app_b,
+        "POST",
+        "/api/sync/register",
+        Some(serde_json::json!({
+            "server_url": base,
+            "passphrase": passphrase,
+            "vault_id": vault_id
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{reg_b}");
+    let (code, status_b) = send_json(&app_b, "GET", "/api/focus/status", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(status_b["sync_enabled"], true);
+    assert_eq!(status_b["mode"], "active");
+
+    // Both devices concurrently write turns, commitments, and a pass to their own per-device JSONL.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (code, _) = send_json(
+        &app_a,
+        "POST",
+        "/api/focus/turn",
+        Some(serde_json::json!({
+            "event_id": "astra-turn-1",
+            "harness": "claude",
+            "session_id": "s-a",
+            "actor": "human",
+            "canonical_repo_id": "thatthing",
+            "observed_at_ms": now_ms - 15 * 60_000
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = send_json(
+        &app_a,
+        "POST",
+        "/api/focus/log",
+        Some(serde_json::json!({ "action": "done", "delta": 1, "event_id": "outreach-a-1" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let (code, _) = send_json(
+        &app_b,
+        "POST",
+        "/api/focus/turn",
+        Some(serde_json::json!({
+            "event_id": "deco-turn-1",
+            "harness": "codex",
+            "session_id": "s-b",
+            "actor": "human",
+            "canonical_repo_id": "thatthing",
+            "observed_at_ms": now_ms - 2 * 60_000
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = send_json(
+        &app_b,
+        "POST",
+        "/api/focus/log",
+        Some(serde_json::json!({ "action": "done", "delta": 1, "event_id": "outreach-b-1" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = send_json(
+        &app_b,
+        "POST",
+        "/api/focus/pass",
+        Some(serde_json::json!({
+            "scope": "repo",
+            "target": "character-studio",
+            "duration_minutes": 90,
+            "reason": "Demo prep"
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    // Sync A -> server, B <-> server, A <- server: zero conflicts because logs are per-device.
+    let (code, rep_a1) = send_json(&app_a, "POST", "/api/sync", Some(serde_json::json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{rep_a1}");
+    assert!(
+        rep_a1["conflicts"].as_array().unwrap().is_empty(),
+        "{rep_a1}"
+    );
+    let (code, rep_b) = send_json(&app_b, "POST", "/api/sync", Some(serde_json::json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{rep_b}");
+    assert!(rep_b["conflicts"].as_array().unwrap().is_empty(), "{rep_b}");
+    let (code, rep_a2) = send_json(&app_a, "POST", "/api/sync", Some(serde_json::json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{rep_a2}");
+    assert!(
+        rep_a2["conflicts"].as_array().unwrap().is_empty(),
+        "{rep_a2}"
+    );
+
+    // Astra now sees 2/2 completed, Decocereus's pass, and turns from both devices.
+    let (code, status_a) = send_json(&app_a, "GET", "/api/focus/status", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(status_a["commitments"][0]["state"], "completed");
+    assert_eq!(status_a["commitments"][0]["count"], 2);
+    assert_eq!(status_a["active_passes"].as_array().unwrap().len(), 1);
+    assert_eq!(status_a["active_passes"][0]["target"], "character-studio");
+
+    let (code, diag_a) = send_json(&app_a, "GET", "/api/focus/diagnostics?limit=10", None).await;
+    assert_eq!(code, StatusCode::OK);
+    let devices: std::collections::BTreeSet<String> = diag_a["recent_turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["device_name"].as_str().map(str::to_string))
+        .collect();
+    assert!(devices.contains("Astra"), "{diag_a}");
+    assert!(devices.contains("Decocereus"), "{diag_a}");
+
+    // A subsequent turn on Astra in restricted `thatthing` is now unlocked by Decocereus's Done.
+    let (code, turn_a2) = send_json(
+        &app_a,
+        "POST",
+        "/api/focus/turn",
+        Some(serde_json::json!({
+            "event_id": "astra-turn-2",
+            "harness": "claude",
+            "session_id": "s-a",
+            "actor": "human",
+            "canonical_repo_id": "thatthing",
+            "observed_at_ms": now_ms
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(turn_a2["decision"], "all_commitments_completed");
+    assert!(turn_a2["directive"].is_null());
+}
+
+#[tokio::test]
+async fn remote_api_enforces_user_configurable_per_client_space_and_write_policy() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = init_vault(tmp.path()).unwrap();
+    let paths = VaultPaths::from_root(&cfg.vault_dir);
+    cfg.mcp_http_token = Some("eng_mcp_owner0123456789abcdef0123456789".into());
+    save_config(&paths, &cfg).unwrap();
+
+    let state = test_state(paths.root.clone(), None);
+    let app = build_app(state.clone());
+
+    // Put one capture in `personal` and one in `agency` (both default spaces).
+
+    let (code, personal_item) = send_json(
+        &app,
+        "POST",
+        "/api/v1/capture",
+        Some(serde_json::json!({
+            "content": "Private journal note",
+            "intent": "private",
+            "space": "personal",
+            "skip_enrich": true
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let personal_id = personal_item["frontmatter"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, agency_item) = send_json(
+        &app,
+        "POST",
+        "/api/v1/capture",
+        Some(serde_json::json!({
+            "content": "Agency client proposal",
+            "intent": "agency",
+            "space": "agency",
+            "skip_enrich": true
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let agency_id = agency_item["frontmatter"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create named client `decocereus` with read-only access restricted to `agency` and no profile.
+    let deco_tok = thatthing_core::create_remote_client(&paths, "decocereus").unwrap();
+    let mut policy = thatthing_mcp::policy::AgentPolicyFile::default();
+    policy.profiles.insert(
+        "decocereus".into(),
+        thatthing_mcp::policy::AgentRule {
+            read: true,
+            write: false,
+            delete: false,
+            video: true,
+            profile: thatthing_mcp::policy::ProfileAccess::None,
+            spaces: vec!["agency".into()],
+        },
+    );
+    thatthing_mcp::policy::save_policy_file(&paths, &policy).unwrap();
+
+    let call_remote = |method: &str, uri: &str, token: &str, body: Option<serde_json::Value>| {
+        let app = app.clone();
+        let method = method.to_string();
+        let uri = uri.to_string();
+        let token = token.to_string();
+        async move {
+            let mut b = HttpRequest::builder()
+                .method(method.as_str())
+                .uri(&uri)
+                .header("host", "mcp.thatthing.app")
+                .header("authorization", format!("Bearer {token}"));
+            let req = if let Some(val) = body {
+                b = b.header("content-type", "application/json");
+                b.body(Body::from(val.to_string())).unwrap()
+            } else {
+                b.body(Body::empty()).unwrap()
+            };
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, json)
+        }
+    };
+
+    // Scoped client sees only `agency` captures & spaces, never `personal`.
+    let (status, captures) = call_remote("GET", "/api/v1/captures", &deco_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = captures
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![agency_id.as_str()]);
+
+    let (status, _) = call_remote(
+        "GET",
+        &format!("/api/v1/captures/{personal_id}"),
+        &deco_tok,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call_remote(
+        "GET",
+        &format!("/api/v1/captures/{agency_id}"),
+        &deco_tok,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, daemon_status) = call_remote("GET", "/api/v1/status", &deco_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let slugs: Vec<&str> = daemon_status["space_counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["slug"].as_str())
+        .collect();
+    assert_eq!(slugs, vec!["agency"]);
+    assert_eq!(daemon_status["capture_count"], 1);
+
+    // Scoped client blocked from profile, settings, and writes.
+    assert_eq!(
+        call_remote("GET", "/api/v1/profile", &deco_tok, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_remote("GET", "/api/v1/config/settings", &deco_tok, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_remote(
+            "POST",
+            "/api/v1/capture",
+            &deco_tok,
+            Some(serde_json::json!({"content": "blocked", "intent": "blocked", "space": "agency", "skip_enrich": true}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Scoped client CAN report Focus turns (attributed to `decocereus`) and view Focus status.
+    let (status, _) = call_remote(
+        "POST",
+        "/api/v1/focus/turn",
+        &deco_tok,
+        Some(serde_json::json!({
+            "event_id": "remote-deco-1",
+            "harness": "claude",
+            "session_id": "s-deco",
+            "actor": "human",
+            "canonical_repo_id": "thatthing",
+            "observed_at_ms": chrono::Utc::now().timestamp_millis()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, diag) =
+        call_remote("GET", "/api/v1/focus/diagnostics?limit=5", &deco_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(diag["recent_turns"][0]["device_name"], "decocereus");
+
+    // Owner token sees everything (both spaces, profile, settings).
+    let owner_tok = "eng_mcp_owner0123456789abcdef0123456789";
+    let (status, all_captures) = call_remote("GET", "/api/v1/captures", owner_tok, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all_captures.as_array().unwrap().len(), 2);
+    assert_eq!(
+        call_remote("GET", "/api/v1/profile", owner_tok, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call_remote("GET", "/api/v1/config/settings", owner_tok, None)
+            .await
+            .0,
+        StatusCode::OK
     );
 }

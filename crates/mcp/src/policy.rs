@@ -403,11 +403,7 @@ impl EffectivePolicy {
         if self.scope().allows(space) {
             Ok(())
         } else {
-            Err(deny(format!(
-                "agent profile `{}` cannot access space `{}`",
-                self.profile,
-                normalize_space(space)
-            )))
+            Err(deny("this agent cannot access the requested space"))
         }
     }
 

@@ -1,4 +1,5 @@
 pub mod auto_group;
+pub(crate) mod focus;
 pub(crate) mod import;
 pub mod mcp_http;
 pub mod routes;
@@ -135,6 +136,7 @@ fn local_api_routes() -> Router<DaemonState> {
             "/health",
             get(|| async { Json(serde_json::json!({"ok": true})) }),
         )
+        .route("/context", get(routes::context::api_context))
         .route("/status", get(routes::harnesses::api_status))
         .route("/events", get(routes::harnesses::api_events))
         .route("/scan", get(routes::harnesses::api_scan))
@@ -291,12 +293,44 @@ fn local_api_routes() -> Router<DaemonState> {
             post(routes::onboarding::api_apply_import_groups),
         )
         .route("/import/{id}", get(routes::onboarding::api_import_job))
+        .route("/focus/turn", post(routes::focus::api_focus_turn))
+        .route("/focus/status", get(routes::focus::api_focus_status))
+        .route(
+            "/focus/config",
+            get(routes::focus::api_focus_get_config).put(routes::focus::api_focus_put_config),
+        )
+        .route("/focus/mode", post(routes::focus::api_focus_mode))
+        .route("/focus/sync", post(routes::focus::api_focus_set_sync))
+        .route("/focus/log", post(routes::focus::api_focus_log))
+        .route("/focus/pass", post(routes::focus::api_focus_create_pass))
+        .route(
+            "/focus/pass/{id}",
+            delete(routes::focus::api_focus_revoke_pass),
+        )
+        .route("/focus/feedback", post(routes::focus::api_focus_feedback))
+        .route(
+            "/focus/diagnostics",
+            get(routes::focus::api_focus_diagnostics),
+        )
+        .route("/focus/hooks", get(routes::focus::api_focus_hooks_status))
+        .route(
+            "/focus/hooks/install",
+            post(routes::focus::api_focus_hooks_install),
+        )
+        .route(
+            "/focus/hooks/remove",
+            post(routes::focus::api_focus_hooks_remove),
+        )
 }
 
 pub fn build_app(state: DaemonState) -> Router {
-    let api = local_api_routes()
-        .nest("/v1", local_api_routes())
-        .layer(middleware::from_fn(state::require_localhost_and_origin));
+    let api =
+        local_api_routes()
+            .nest("/v1", local_api_routes())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                state::require_api_auth,
+            ));
     Router::new()
         .nest("/api", api)
         .route(

@@ -21,9 +21,25 @@ Permissions follow the **launch profile**, not the name the client reports.
 Apps connected before this change have no `--profile` in their config. Run `thing connect all` again to
 give each one its own profile.
 
-## Turning permissions on
+## Session startup and CLI context
 
-With no policy file, every agent has full access, the same as before. To start with safe defaults:
+`thing context` and the Claude Code session-start hook print nothing unless the process receives
+`THING_CONTEXT_TOKEN` for a named client with its own entry in the local policy file. Existing hooks
+without this credential stay silent after the upgrade. The shared token and default rule cannot grant
+startup access. A missing daemon, invalid policy or revoked token also produces no output.
+
+The daemon checks the bearer token on each request to `/api/context`. It includes the profile only
+with profile read or write permission. Project saves require `read` and come only from allowed Spaces.
+Hook input can identify the project but cannot choose a permission profile.
+
+This token also grants the client's MCP permissions. Use a dedicated read-only client and pass its
+token only to the trusted hook process. Keep it out of command arguments, hook files and agent prompts.
+These controls govern context output. An app with unrestricted local shell or filesystem access can
+still read local files or use the desktop app's local APIs.
+
+## Turning MCP permissions on
+
+With no policy file, MCP agents have full access. To start with safe defaults:
 
 ```sh
 thing agents set default

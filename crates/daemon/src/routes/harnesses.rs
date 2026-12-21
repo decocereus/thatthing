@@ -1,7 +1,7 @@
-use crate::state::{ApiError, ApiResult, DaemonState};
+use crate::state::{ApiCaller, ApiError, ApiResult, DaemonState};
 use crate::{build_status, connect_harnesses};
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
@@ -73,12 +73,22 @@ pub(crate) async fn api_events(
     )
 }
 
-pub(crate) async fn api_status(State(st): State<DaemonState>) -> ApiResult<DaemonStatus> {
+pub(crate) async fn api_status(
+    State(st): State<DaemonState>,
+    Extension(caller): Extension<ApiCaller>,
+) -> ApiResult<DaemonStatus> {
+    caller.require_read()?;
     let cfg = st.store.load_config()?;
     let semantic = st.semantic();
     let decisions_provider = st.decisions().provider_name().to_string();
     let status = st.store.read(|idx| {
         let mut status = build_status(&cfg, idx, &st.sync_engine);
+        if caller.is_scoped() {
+            status
+                .space_counts
+                .retain(|sc| caller.allows_space(&sc.slug));
+            status.capture_count = status.space_counts.iter().map(|sc| sc.count).sum();
+        }
         if let Some(engine) = &semantic {
             status.embedded_count = Some(idx.embedding_count(engine.model_id())?);
             status.embedding_model = Some(engine.model_id().to_string());
