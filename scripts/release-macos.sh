@@ -19,7 +19,7 @@ Options:
   --force          Replace an existing dist/<version>/.
 
 Environment:
-  NOTARY_PROFILE               notarytool keychain profile (default: thatthing-notary).
+  NOTARY_PROFILE               notarytool keychain profile (default: decocereus-notary).
   SPARKLE_KEY_ACCOUNT          Keychain account of the Sparkle EdDSA key (default: thatthing).
   THATTHING_CODESIGN_IDENTITY  Developer ID Application identity to sign with.
 EOF
@@ -48,7 +48,7 @@ done
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 MAC_DIR="$ROOT_DIR/apps/macos"
 GITHUB_REPO="decocereus/thatthing"
-NOTARY_PROFILE="${NOTARY_PROFILE:-thatthing-notary}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-decocereus-notary}"
 SPARKLE_KEY_ACCOUNT="${SPARKLE_KEY_ACCOUNT:-thatthing}"
 
 version_value() {
