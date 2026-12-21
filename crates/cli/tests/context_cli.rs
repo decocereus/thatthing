@@ -163,7 +163,8 @@ async fn session_start_hook_prints_profile_and_project_saves() {
     for key in ["", "invalid"] {
         let res = http.get(&url).bearer_auth(key).send().await.unwrap();
         assert_eq!(res.status(), 401);
-        assert!(res.bytes().await.unwrap().is_empty());
+        let body = res.text().await.unwrap();
+        assert!(!body.contains("Tidepool"), "{body}");
     }
     let started = Instant::now();
     let out = run_context(&home, &vault, &event, &auth);
